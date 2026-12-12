@@ -1,7 +1,7 @@
-name: PS5LM 95dc512 Stability v2
+name: PS5LM 95dc512 Stability v3 without PR 162
 on:
   push:
-    branches: ['ci/ps5lm-95dc512-stability-v2']
+    branches: ['ci/ps5lm-95dc512-stability-v3']
   workflow_dispatch:
 permissions:
   contents: read
@@ -66,17 +66,16 @@ jobs:
           mkdir -p third_party/llama.cpp/ui/apps/chat/dist
           tar -xzf /tmp/ui.tar.gz -C third_party/llama.cpp/ui/apps/chat/dist
           test -s third_party/llama.cpp/ui/apps/chat/dist/index.html
-      - name: Preflight pinned PRs 137, 157, 159 and selected 162 changes
+      - name: Preflight pinned PRs 137, 157 and 159 only
         working-directory: ps5lm
         run: |
           set -euo pipefail
           up=https://github.com/cobanov/PS5LM.git
           plan=830ad75abdd7808ac2ef15958fce33bd72ae311e
           base=dc46c95999e7a263bfaed2b31854f519547d40c3
-          gpu=3354cfac179bce201b6867770fd488615a580a79
           state=41205dbda952551f7b9788c9e3db4fcadf92d0b5
           prefix=805c6727f10da68bf087e0a8359c8ad2e04df807
-          git fetch --no-tags --depth=1 "$up" "$base" "$plan" "$gpu" "$state" "$prefix"
+          git fetch --no-tags --depth=1 "$up" "$base" "$plan" "$state" "$prefix"
           git diff "$base" "$plan" -- ps5/app/main.cpp ps5/app/model_plan{.cpp,.hpp,_test.cpp} | git apply -
           c++ -std=c++17 -O1 ps5/app/model_plan{_test,}.cpp -o /tmp/check-plan
           /tmp/check-plan
@@ -89,28 +88,8 @@ jobs:
               done
           }
           extract "$plan" 0046
-          extract "$gpu" '0047|0049|0050'
           extract "$state" 0094
           extract "$prefix" '009[5-9]|010[1-6]'
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          p = next(Path('patches').glob('0047-*.patch'))
-          parts = []
-          for part in re.split(r'(?=^diff --git )', p.read_text(), flags=re.M):
-              if not part.startswith('diff --git '):
-                  continue
-              name = part.split()[2][2:]
-              if name not in {'src/llama-context.cpp','src/llama-context.h','src/llama-model.cpp','src/llama-model.h','src/llama-graph.cpp'}:
-                  continue
-              if name == 'src/llama-context.cpp':
-                  part = part[:part.index('@@ -633,')] + part[part.index('@@ -1332,'):]
-              if name == 'src/llama-graph.cpp':
-                  part = part[:part.index('@@ -352,')]
-              parts.append(part)
-          assert len(parts) == 5
-          p.write_text(''.join(parts))
-          PY
           llama="$PWD/third_party/llama.cpp"
           scripts/apply-patches.sh "$llama" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
           cd "$llama"
@@ -153,7 +132,7 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-95dc512-Stability-v2-WebUI
+          name: PS5LM-95dc512-Stability-v3-No162-WebUI
           path: |
             ps5lm/build/app-ps5/title/PPSA99575
             ps5lm/build/native-ci/result.json
