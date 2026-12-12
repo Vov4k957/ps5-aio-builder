@@ -1,7 +1,7 @@
-name: PS5LM 95dc512 context fix
+name: PS5LM 95dc512 Vulkan fallback v1 + context
 on:
   push:
-    branches: ['ci/ps5lm-95dc512-context']
+    branches: ['ci/ps5lm-95dc512-vk-fallback']
   workflow_dispatch:
 permissions:
   contents: read
@@ -66,13 +66,58 @@ jobs:
           mkdir -p third_party/llama.cpp/ui/apps/chat/dist
           tar -xzf /tmp/ui.tar.gz -C third_party/llama.cpp/ui/apps/chat/dist
           test -s third_party/llama.cpp/ui/apps/chat/dist/index.html
+      - name: Install Vulkan fallback fix after upstream patch application
+        working-directory: ps5lm
+        run: |
+          cat > scripts/fix-vk.py <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          def replace_once(before, after):
+              global source
+              if source.count(before) != 1:
+                  raise SystemExit(f"Unexpected Vulkan source around {before!r}")
+              source = source.replace(before, after)
+
+          replace_once("bool prerec_aborted {};", """bool prerec_aborted {};
+              unsigned prerec_fallback_logs {};""")
+          replace_once("""    if (!ok || ctx->prerec_aborted) {
+                  ctx->compute_ctx.reset();""", r"""    if (!ok || ctx->prerec_aborted) {
+                  // The abort belongs to this speculative recording only.
+                  ctx->prerec_aborted = false;
+                  if (ctx->prerec_fallback_logs < 4) {
+                      ++ctx->prerec_fallback_logs;
+                      GGML_LOG_WARN("PS5LM vk-fallback-v1: prerecord discarded, nodes=%d\n", cgraph->n_nodes);
+                  }
+                  ctx->compute_ctx.reset();""")
+          guard = "if (ctx->prerec_aborted) { return; }"
+          if source.count(guard) != 24:
+              raise SystemExit("Vulkan guard count changed")
+          guarded = "if (ctx->prerec_recording && ctx->prerec_aborted) { return; }"
+          source = source.replace(guard, guarded)
+          assert source.count(guarded) == 24 and guard not in source
+          path.write_text(source)
+          print("vk-fallback-v1 applied: scoped 24 guards, reset abort and bounded diagnostics")
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          script = Path("scripts/build-app.sh")
+          text = script.read_text()
+          anchor = '"$root/scripts/apply-patches.sh" "$llama" "$root"/patches/*.patch "$root"/patches/fleet/*.patch'
+          assert text.count(anchor) == 1
+          hook = 'python3 "$root/scripts/fix-vk.py" "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"'
+          script.write_text(text.replace(anchor, anchor + "\n" + hook))
+          PY
+          bash -n scripts/build-app.sh
       - name: Build patched RADV and title, inspect ELF and FSELF
         working-directory: ps5lm
         run: scripts/test-native-build.sh
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-95dc512-context-WebUI
+          name: PS5LM-95dc512-VK-Fallback-v1-context-WebUI
           path: |
             ps5lm/build/app-ps5/title/PPSA99575
             ps5lm/build/native-ci/result.json
