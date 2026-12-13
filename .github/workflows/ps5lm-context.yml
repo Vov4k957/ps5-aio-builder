@@ -1,7 +1,7 @@
-name: PS5LM Q4 - PPSA99576 APR V5
+name: PS5LM Q4 - PPSA99578 APR V5
 on:
   push:
-    branches: ['ci/ps5lm-q4-99576-v5']
+    branches: ['ci/ps5lm-q4-99578-v5']
   workflow_dispatch:
 permissions:
   contents: read
@@ -423,9 +423,9 @@ jobs:
           meta=root/'sce_sys/param.json'
           obj=json.loads(meta.read_text())
           assert obj['titleId']=='PPSA99575'
-          obj['titleId']='PPSA99576'
-          obj['conceptId']='99576'
-          obj['contentId']=obj['contentId'].replace('PPSA99575','PPSA99576')
+          obj['titleId']='PPSA99578'
+          obj['conceptId']='99578'
+          obj['contentId']=obj['contentId'].replace('PPSA99575','PPSA99578')
           for loc in obj['localizedParameters'].values():
               if isinstance(loc,dict) and 'titleName' in loc:
                   loc['titleName']='PS5LM Q4'
@@ -433,7 +433,7 @@ jobs:
           for path in root.rglob('*'):
               if path.suffix in ('.hpp','.h','.cpp','.c','.cc') and path.is_file():
                   src=path.read_bytes()
-                  dst=src.replace(b'PPSA99575',b'PPSA99576').replace(b'/data/PS5LM',b'/data/PS5LM-Q4')
+                  dst=src.replace(b'PPSA99575',b'PPSA99578').replace(b'/data/PS5LM',b'/data/PS5LM-Q4')
                   if src!=dst: path.write_bytes(dst)
           assert '/data/PS5LM-Q4"' in (root/'storage.hpp').read_text()
           PY5
@@ -476,7 +476,7 @@ jobs:
         working-directory: ps5lm
         run: |
           set -euo pipefail
-          dest=build/app-ps5/title/PPSA99576
+          dest=build/app-ps5/title/PPSA99578
           test -s "$dest/eboot.bin"
           cmp ps5/app/sce_sys/icon0.png "$dest/sce_sys/icon0.png"
           grep -q 'PS5LM Q4' "$dest/sce_sys/param.json"
@@ -488,8 +488,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-Q4-PPSA99576-V5
+          name: PS5LM-Q4-PPSA99578-V5
           path: |
-            ps5lm/build/app-ps5/title/PPSA99576
+            ps5lm/build/app-ps5/title/PPSA99578
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
