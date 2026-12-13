@@ -1,4 +1,4 @@
-name: PS5LM Q2 PPSA99575 V7 - checkpoint recovery
+name: PS5LM Q2 PPSA99575 V7.1 - optional package configs
 on:
   push:
     branches: ['ci/ps5lm-q2-99575-v7']
@@ -252,6 +252,7 @@ jobs:
           #include <string>
           #include <unistd.h>
           #include <cerrno>
+          #include <fcntl.h>
           namespace v5 {
           inline bool allowed(int n) {
               return n==8192 || n==16384 || n==32768 || n==65536 || n==98304 || n==131072 || n==262144;
@@ -265,6 +266,28 @@ jobs:
               f.seekg(0);
               if (!f.read(s.data(), n)) return {};
               return s;
+          }
+          // 1 imported, 0 already present or absent in package, -1 import error.
+          inline int import_missing(const std::string &src, const std::string &dst) {
+              if (::access(dst.c_str(), F_OK)==0) return 0;
+              if (errno!=ENOENT) return -1;
+              if (::access(src.c_str(), F_OK)!=0) return errno==ENOENT ? 0 : -1;
+              const auto data=read_config(src);
+              if (data.empty()) return -1;
+              int fd=::open(dst.c_str(), O_WRONLY|O_CREAT|O_EXCL, 0644);
+              if (fd<0) return errno==EEXIST ? 0 : -1;
+              size_t off=0;
+              while (off<data.size()) {
+                  const auto n=::write(fd,data.data()+off,data.size()-off);
+                  if (n<0 && errno==EINTR) continue;
+                  if (n<=0) break;
+                  off+=static_cast<size_t>(n);
+              }
+              if (::close(fd)!=0 || off!=data.size()) {
+                  ::unlink(dst.c_str());
+                  return -1;
+              }
+              return 1;
           }
           inline bool save(const std::string &path, const std::string &s) {
               if (s.empty()) return false;
@@ -343,6 +366,14 @@ jobs:
                   notify("PS5LM: could not recover context. Check app-args.txt.");
               }
               const bool trial_boot5 = authorized5 && access(trial5.c_str(), F_OK)==0;
+              const auto config_dir7 = sandbox_path("/app0/config/");
+              const auto import7 = [&](const char *name, const std::string &dst) {
+                  const int result=v5::import_missing(config_dir7+name,dst);
+                  if (result>0) ps5lm::log_line("V7.1: imported %s from package\n",name);
+                  if (result<0) ps5lm::log_line("V7.1: config import failed for %s\n",name);
+              };
+              import7("env.txt",g_files.env);
+              import7("app-args.txt",g_files.args);
 
               if (full) mkdir("/data/PS5LM/slot-test-1213",0777);
               ps5lm::log_line("V5: context selector enabled, trial=%d\n",int(trial_boot5));
@@ -469,13 +500,23 @@ jobs:
                   put(l, f.regular, "It runs on the PS5's GPU and answers every device on your network.", kLeft, 400, 24, kInk2);
                   put(l, f.regular, format("%.0f models on this PS5", (double) live_.models.size()), kLeft, 444, 24, kInk3);""",'''        put(l, f.regular, "PS5LM Q2", kLeft, 340, 64, kInk);
                   put(l, f.regular, "Check /data/PS5LM/app-args.txt and the model in /app0/models/.", kLeft, 400, 24, kInk2);''')
-          assert 'v5::seed(' not in (root/'main.cpp').read_text()
+          assert (root/'main.cpp').read_text().count('v5::import_missing(')==1
           PY5
           cat >/tmp/check-v5.cpp <<'CPP5'
           #include "context_v5.hpp"
           #include <cassert>
           int main() {
               const std::string file = "v5-test.args";
+              const std::string src="v71.fixture", dst="v71.local";
+              std::remove(src.c_str()); std::remove(dst.c_str());
+              assert(v5::import_missing(src,dst)==0 && access(dst.c_str(),F_OK)!=0);
+              assert(v5::save(src,"-c\r\n98304\r\n"));
+              assert(v5::import_missing(src,dst)==1 && v5::read_config(dst)=="-c\r\n98304\r\n");
+              assert(v5::save(src,"new\n"));
+              assert(v5::import_missing(src,dst)==0 && v5::read_config(dst)=="-c\r\n98304\r\n");
+              std::ofstream(dst,std::ios::trunc).close();
+              assert(v5::import_missing(src,dst)==0 && v5::read_config(dst).empty());
+              std::remove(src.c_str()); std::remove(dst.c_str());
               std::remove(file.c_str());
               assert(v5::save(file,"-c\n98304\n"));
               auto original=v5::read_config(file);
@@ -517,22 +558,25 @@ jobs:
           from zipfile import ZipFile, ZIP_DEFLATED
           root=Path('build/app-ps5/title/PPSA99575')
           (root/'models').mkdir(exist_ok=True)
+          (root/'config').mkdir(exist_ok=True)
+          assert not list((root/'config').iterdir())
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-Q2-V7.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-Q2-V7.1.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-Q2-V7.zip') as z:
+          with ZipFile('PS5LM-Q2-V7.1.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
+              assert z.getinfo('PPSA99575/config/').is_dir()
               assert z.getinfo('PPSA99575/eboot.bin').file_size>0
           ARCHIVE
 
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-Q2-PPSA99575-V7
+          name: PS5LM-Q2-PPSA99575-V7.1
           path: |
-            ps5lm/PS5LM-Q2-V7.zip
+            ps5lm/PS5LM-Q2-V7.1.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
