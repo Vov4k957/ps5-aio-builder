@@ -1,7 +1,7 @@
-name: PS5LM 95dc512 APR V5 - context picker and bundled configs
+name: PS5LM Q4 - PPSA99576 APR V5
 on:
   push:
-    branches: ['ci/ps5lm-95dc512-apr-v5']
+    branches: ['ci/ps5lm-q4-99576-v5']
   workflow_dispatch:
 permissions:
   contents: read
@@ -182,7 +182,7 @@ jobs:
           conf=Path('v5-defaults')
           conf.mkdir(exist_ok=True)
           (conf/'app-args.txt').write_text("""-m
-          /app0/models/Qwen4-35B-A3B-abliterated-UD-Q2_K_XL-00001-of-00002.gguf
+          /app0/models/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf
           -ngl
           999
           -fit
@@ -193,9 +193,9 @@ jobs:
           off
           --moe-stream
           --moe-cache-mib
-          7680
+          6144
           -c
-          98304
+          32768
           -fa
           on
           -ctk
@@ -218,7 +218,7 @@ jobs:
           --checkpoint-min-step
           2048
           --slot-save-path
-          /data/PS5LM/slot-test-1213/
+          /data/PS5LM-Q4/slot-test-1213/
           """)
           (conf/'env.txt').write_text("LLAMA_STREAM_ROWS=1\nLLAMA_STREAM_TOK_EMBD=1\nGGML_VK_PRERECORD=0\n")
           (root/'context_v5.hpp').write_text(r'''#pragma once
@@ -419,6 +419,23 @@ jobs:
                   }
                   // Mirrors draw_picker() dropdown geometry and row pitch.''')
 
+          import json
+          meta=root/'sce_sys/param.json'
+          obj=json.loads(meta.read_text())
+          assert obj['titleId']=='PPSA99575'
+          obj['titleId']='PPSA99576'
+          obj['conceptId']='99576'
+          obj['contentId']=obj['contentId'].replace('PPSA99575','PPSA99576')
+          for loc in obj['localizedParameters'].values():
+              if isinstance(loc,dict) and 'titleName' in loc:
+                  loc['titleName']='PS5LM Q4'
+          meta.write_text(json.dumps(obj,indent=2)+'\n')
+          for path in root.rglob('*'):
+              if path.suffix in ('.hpp','.h','.cpp','.c','.cc') and path.is_file():
+                  src=path.read_bytes()
+                  dst=src.replace(b'PPSA99575',b'PPSA99576').replace(b'/data/PS5LM',b'/data/PS5LM-Q4')
+                  if src!=dst: path.write_bytes(dst)
+          assert '/data/PS5LM-Q4"' in (root/'storage.hpp').read_text()
           PY5
           cat >/tmp/check-v5.cpp <<'CPP5'
           #include "context_v5.hpp"
@@ -428,20 +445,20 @@ jobs:
               std::remove(file.c_str());
               assert(v5::seed("v5-defaults/app-args.txt",file));
               auto original=v5::read_config(file);
-              assert(v5::context(original)==98304);
+              assert(v5::context(original)==32768);
               for (int n : {8192,16384,32768,65536,98304,131072,262144}) {
                   std::string sample="# comment\r\n-c\r\n65536\r\n-x\r\n";
                   assert(v5::context(sample,n)==65536);
                   assert(sample=="# comment\r\n-c\r\n"+std::to_string(n)+"\r\n-x\r\n");
-                  if (n==98304) continue;
-                  assert(v5::begin(file,n,98304));
+                  if (n==32768) continue;
+                  assert(v5::begin(file,n,32768));
                   auto now=v5::read_config(file);
                   assert(v5::context(now)==n);
                   assert(v5::seed("v5-defaults/app-args.txt",file) && v5::read_config(file)==now);
                   assert(v5::recover(file) && v5::read_config(file)==original);
               }
-              assert(!v5::begin(file,1000,98304));
-              assert(v5::begin(file,8192,98304));
+              assert(!v5::begin(file,1000,32768));
+              assert(v5::begin(file,8192,32768));
               assert(std::remove("v5-test.args.v5-trial")==0);
               assert(v5::recover(file));
               auto now=v5::read_config(file);
@@ -459,8 +476,10 @@ jobs:
         working-directory: ps5lm
         run: |
           set -euo pipefail
-          dest=build/app-ps5/title/PPSA99575
+          dest=build/app-ps5/title/PPSA99576
           test -s "$dest/eboot.bin"
+          cmp ps5/app/sce_sys/icon0.png "$dest/sce_sys/icon0.png"
+          grep -q 'PS5LM Q4' "$dest/sce_sys/param.json"
           mkdir -p "$dest/config"
           for file in app-args.txt env.txt; do
             install -m 0644 "v5-defaults/$file" "$dest/config/$file"
@@ -469,8 +488,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-95dc512-APR-V5-Context-WebUI
+          name: PS5LM-Q4-PPSA99576-V5
           path: |
-            ps5lm/build/app-ps5/title/PPSA99575
+            ps5lm/build/app-ps5/title/PPSA99576
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
