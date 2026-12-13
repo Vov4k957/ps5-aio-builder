@@ -1,7 +1,7 @@
-name: PS5LM 95dc512 APR v4 + SSD prefix cache + IQ Vulkan
+name: PS5LM 95dc512 APR V5 - context picker and bundled configs
 on:
   push:
-    branches: ['ci/ps5lm-95dc512-apr-v4']
+    branches: ['ci/ps5lm-95dc512-apr-v5']
   workflow_dispatch:
 permissions:
   contents: read
@@ -172,13 +172,304 @@ jobs:
           grep -q 'ps5lm_prerec_logs' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'GGML_VK_PREALLOC_X' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'sys-cache-dir' "$llama/common/arg.cpp"
+      - name: Apply V5 settings and test context persistence
+        working-directory: ps5lm
+        run: |
+          set -euo pipefail
+          python3 - <<'PY5'
+          from pathlib import Path
+          root=Path('ps5/app')
+          conf=Path('v5-defaults')
+          conf.mkdir(exist_ok=True)
+          (conf/'app-args.txt').write_text("""-m
+          /app0/models/Qwen4-35B-A3B-abliterated-UD-Q2_K_XL-00001-of-00002.gguf
+          -ngl
+          999
+          -fit
+          off
+          -lm
+          none
+          -lzm
+          off
+          --moe-stream
+          --moe-cache-mib
+          7680
+          -c
+          98304
+          -fa
+          on
+          -ctk
+          q8_0
+          -ctv
+          q4_0
+          -ub
+          256
+          --port
+          8081
+          --host
+          0.0.0.0
+          --no-cache-idle-slots
+          --cache-ram
+          0
+          -np
+          1
+          --ctx-checkpoints
+          8
+          --checkpoint-min-step
+          2048
+          --slot-save-path
+          /data/PS5LM/slot-test-1213/
+          """)
+          (conf/'env.txt').write_text("LLAMA_STREAM_ROWS=1\nLLAMA_STREAM_TOK_EMBD=1\nGGML_VK_PRERECORD=0\n")
+          (root/'context_v5.hpp').write_text(r'''#pragma once
+          #include <cstdio>
+          #include <fstream>
+          #include <string>
+          #include <unistd.h>
+          #include <cerrno>
+          namespace v5 {
+          inline bool allowed(int n) {
+              return n==8192 || n==16384 || n==32768 || n==65536 || n==98304 || n==131072 || n==262144;
+          }
+          inline std::string read_config(const std::string &name) {
+              std::ifstream f(name, std::ios::binary | std::ios::ate);
+              if (!f) return {};
+              const std::streamoff n = f.tellg();
+              if (n <= 0 || n > 65536) return {};
+              std::string s(static_cast<size_t>(n), '\0');
+              f.seekg(0);
+              if (!f.read(s.data(), n)) return {};
+              return s;
+          }
+          inline bool save(const std::string &path, const std::string &s) {
+              if (s.empty()) return false;
+              const auto temp = path + ".v5-new";
+              std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+              out << s;
+              out.close();
+              if (!out || read_config(temp)!=s || std::rename(temp.c_str(), path.c_str())!=0) {
+                  std::remove(temp.c_str());
+                  return false;
+              }
+              return true;
+          }
+          inline bool seed(const std::string &src, const std::string &dst) {
+              if (access(dst.c_str(), F_OK)==0) return true;
+              return errno==ENOENT && save(dst,read_config(src));
+          }
+          // Change only the numeric token, preserving comments, CRLF and all other arguments.
+          inline int context(std::string &s, int next=0) {
+              if (next && !allowed(next)) return -1;
+              size_t at=0, len=0;
+              int value=0;
+              bool want=false;
+              for (size_t i=0;i<s.size();) {
+                  const size_t j=s.find('\n',i);
+                  std::string line=s.substr(i,j-i);
+                  const size_t start=i;
+                  i=j==std::string::npos ? s.size() : j+1;
+                  while (!line.empty() && (line.back()=='\r'||line.back()==' ')) line.pop_back();
+                  if (line.empty() || line[0]=='#') continue;
+                  if (want) {
+                      if (line.size()>8 || line.find_first_not_of("0123456789")!=std::string::npos) return -1;
+                      for (char c:line) value=value*10+c-'0';
+                      at=start; len=line.size(); want=false;
+                  } else if (line=="-c" || line=="--ctx-size") {
+                      if (len) return -1;
+                      want=true;
+                  } else if (line.find("--ctx-size=")==0 || line.find("-c=")==0) return -1;
+              }
+              if (want || !len) return -1;
+              if (next) s.replace(at,len,std::to_string(next));
+              return value;
+          }
+          // A trial is committed at Ready. If startup crashes, the next launch restores the previous size.
+          inline bool begin(const std::string &path, int next, int expected) {
+              auto before=read_config(path), after=before;
+              if (!allowed(next) || context(after,next)!=expected || before==after) return false;
+              const auto backup=path+".v5-backup", trial=path+".v5-trial";
+              if (!save(backup,before) || !save(trial,after)) return false;
+              if (read_config(path)==before && save(path,after)) return true;
+              std::remove(trial.c_str());
+              return false;
+          }
+          inline bool recover(const std::string &path) {
+              const auto trial=path+".v5-trial";
+              const auto candidate=read_config(trial);
+              if (candidate.empty()) return true;
+              if (read_config(path)==candidate && !save(path,read_config(path+".v5-backup"))) return false;
+              return std::remove(trial.c_str())==0;
+          }
+          }
+          ''')
+          def sub(file,a,b):
+              p=root/file
+              s=p.read_text()
+              assert s.count(a)==1,(file,a,s.count(a))
+              p.write_text(s.replace(a,b))
+          def main(a,b):sub('main.cpp',a,b)
+          def ui(a,b):sub('dashboard.cpp',a,b)
+          def hdr(a,b):sub('dashboard.hpp',a,b)
+          main('#include "settings.hpp"', '#include "settings.hpp"\n#include "context_v5.hpp"')
+          main('    // Driver and backend switches to measure with,',r'''    const std::string config5 = sandbox_path("/app0/config/");
+              const std::string trial5 = g_files.args + ".v5-trial";
+              const std::string ticket5 = g_files.args + ".v5-restart";
+              const bool authorized5 = access(ticket5.c_str(), F_OK)==0;
+              if (authorized5) {
+                  unlink(ticket5.c_str());
+              } else if (!v5::recover(g_files.args)) {
+                  notify("PS5LM: could not recover context. Check app-args.txt.");
+              }
+              const bool trial_boot5 = authorized5 && access(trial5.c_str(), F_OK)==0;
+              if (!v5::seed(config5+"env.txt",g_files.env))
+                  ps5lm::log_line("V5: bundled env unavailable\n");
+              const auto selection5=read_lines(g_files.choice);
+              if ((selection5.empty() || selection5.front()=="none") && !v5::seed(config5+"app-args.txt",g_files.args))
+                  ps5lm::log_line("V5: bundled arguments unavailable\n");
+              if (full) mkdir("/data/PS5LM/slot-test-1213",0777);
+              ps5lm::log_line("V5: context selector enabled, trial=%d\n",int(trial_boot5));
+              // Driver and backend switches to measure with,''')
+          main('    models.settings = load_settings(g_files.settings.c_str());',r'''    models.settings = load_settings(g_files.settings.c_str());
+              auto profile5 = v5::read_config(g_files.args);
+              const int initial5 = v5::context(profile5);
+              if (initial5>0) models.settings.ctx_cap=static_cast<uint32_t>(initial5);
+              dash.use_context_profile(!profile5.empty());''')
+          main('        if (serving && !was_serving) {',r'''        if (trial_boot5 && serving && !was_serving) {
+                      if (unlink(trial5.c_str())!=0) notify("PS5LM: context change could not be committed");
+                      else ps5lm::log_line("V5: context accepted at Ready\n");
+                  }
+                  if (serving && !was_serving) {''')
+          main('        Dashboard::Request req = dash.take_request();',r'''        Dashboard::Request req = dash.take_request();
+                  if (req.kind == Dashboard::Request::apply_context) {
+                      if (live.state != ServerState::ready || restart_at != 0 || rescanning) {
+                          notify("PS5LM: wait for Ready before changing context");
+                      } else if (req.repo == initial5) {
+                          notify("PS5LM: context unchanged");
+                      } else if (initial5 <= 0 || v5::read_config(g_files.args)!=profile5 ||
+                                 !v5::begin(g_files.args,req.repo,initial5)) {
+                          notify("PS5LM: check app-args.txt and storage. Context unchanged.");
+                      } else if (!v5::save(ticket5,"restart\n")) {
+                          v5::recover(g_files.args);
+                          notify("PS5LM: cannot schedule restart");
+                      } else {
+                          ps5lm::log_line("V5: context %d -> %d, restarting\n",initial5,req.repo);
+                          dash.set_busy("Restarting model",std::to_string(req.repo/1024)+"K context");
+                          restart_at=n+3;
+                      }
+                  }''')
+          main('if (n % 60 == 30 && req.kind == Dashboard::Request::none)', 'if (restart_at == 0 && n % 60 == 30 && req.kind == Dashboard::Request::none)')
+          hdr('debug_report, storage_app, restart }','debug_report, storage_app, restart, apply_context }')
+          hdr('    Settings settings_;','    bool context_profile_ = false, context_confirm_ = false;\n    Settings settings_;')
+          hdr('const Settings & settings() const', 'void use_context_profile(bool on) { context_profile_ = on; }\n    const Settings & settings() const')
+          ui('4096, 8192, 16384, 32768, 65536, 131072, 196608, 262144','8192, 16384, 32768, 65536, 98304, 131072, 262144')
+          ui('"Longest context", "The longest that fits, up to this; applies at the next load"', '"Context length", "Choose a size and confirm to restart the configured model"')
+          ui('format("%.0fk tokens", c / 1024.0), ""', 'format("%.0fK", c / 1024.0), c == 262144 ? "High memory use" : ""')
+          ui('format("%.0fk tokens", s.ctx_cap / 1024.0)', 'format("%.0fK", s.ctx_cap / 1024.0)')
+          ui('    walk(input, picker_cursor_, (int) all.size(), feedback);',r'''    if (context_confirm_) {
+                  if (input.is_pressed(Action::back)) {
+                      context_confirm_ = false;
+                      feedback.play(Cue::modal_close);
+                  } else if (input.is_pressed(Action::confirm) && !all.empty()) {
+                      context_confirm_ = picker_ = false;
+                      request_ = { Request::apply_context, "", static_cast<int>(all[(size_t) picker_cursor_].value.ctx_cap) };
+                      feedback.play(Cue::select);
+                  }
+                  return;
+              }
+              walk(input, picker_cursor_, (int) all.size(), feedback);''')
+          ui('        settings_ = all[(size_t) picker_cursor_].value;',r'''        if (context_profile_ && kCategories[setting_category_].rows[setting_row_].id == Setting::ctx_cap) {
+                      if (all[(size_t) picker_cursor_].current) {
+                          picker_ = false;
+                          feedback.play(Cue::modal_close);
+                      } else {
+                          context_confirm_ = true;
+                          feedback.play(Cue::modal_open);
+                      }
+                      return;
+                  }
+                  settings_ = all[(size_t) picker_cursor_].value;''')
+          ui('    if (market_confirm_ || market_space_ || report_dialog_ || storage_dialog_ || prompt_.visible()) {','    if (context_confirm_ || market_confirm_ || market_space_ || report_dialog_ || storage_dialog_ || prompt_.visible()) {')
+          ui('    const int   n = (int) all.size(), shown = std::min(n, 7);',r'''    if (context_confirm_ && picker_cursor_ >= 0 && picker_cursor_ < (int)all.size()) {
+                  const Choice &choice = all[(size_t)picker_cursor_];
+                  const Rect card{590, 382, 740, 316};
+                  l.shadow({590,394,740,316}, 24, 48, kBlack.with_alpha(0.55f));
+                  l.rounded_rect(card, 24, kSurface);
+                  put(l, f.semibold, std::string("Restart with ") + choice.label + " context?", 640, 456, 34, kInk);
+                  put(l, f.regular, choice.value.ctx_cap == 262144 ? "High memory use. Unsaved context will be cleared." :
+                      "The model will reload and clear unsaved context.", 640, 512, 23, kInk2);
+                  l.rounded_rect({640,568,300,76}, 16, kRaised);
+                  l.rounded_rect({980,568,300,76}, 16, kBlue);
+                  put(l, f.semibold, "Cancel", 790, 615, 24, kInk, gfx::Align::center);
+                  put(l, f.semibold, "OK", 1130, 615, 24, kInk, gfx::Align::center);
+                  ui::HintLayout layout;
+                  layout.size = 24;
+                  layout.text_size = 18;
+                  layout.cy = 668;
+                  const ui::Hint hints[] = { {ui::Button::circle, "Cancel"}, {ui::Button::cross, "OK"} };
+                  draw_action_hints(l,hints,2,1280,layout);
+                  return;
+              }
+              const int   n = (int) all.size(), shown = std::min(n, 7);''')
+          ui('        // Mirrors draw_picker() dropdown geometry and row pitch.',r'''        if (context_confirm_) {
+                      if (pointer.left_pressed) {
+                          if (in_rect(px,py,Rect{980,568,300,76})) press(Action::confirm);
+                          else if (in_rect(px,py,Rect{640,568,300,76})) press(Action::back);
+                      }
+                      return;
+                  }
+                  // Mirrors draw_picker() dropdown geometry and row pitch.''')
+
+          PY5
+          cat >/tmp/check-v5.cpp <<'CPP5'
+          #include "context_v5.hpp"
+          #include <cassert>
+          int main() {
+              const std::string file = "v5-test.args";
+              std::remove(file.c_str());
+              assert(v5::seed("v5-defaults/app-args.txt",file));
+              auto original=v5::read_config(file);
+              assert(v5::context(original)==98304);
+              for (int n : {8192,16384,32768,65536,98304,131072,262144}) {
+                  std::string sample="# comment\r\n-c\r\n65536\r\n-x\r\n";
+                  assert(v5::context(sample,n)==65536);
+                  assert(sample=="# comment\r\n-c\r\n"+std::to_string(n)+"\r\n-x\r\n");
+                  if (n==98304) continue;
+                  assert(v5::begin(file,n,98304));
+                  auto now=v5::read_config(file);
+                  assert(v5::context(now)==n);
+                  assert(v5::seed("v5-defaults/app-args.txt",file) && v5::read_config(file)==now);
+                  assert(v5::recover(file) && v5::read_config(file)==original);
+              }
+              assert(!v5::begin(file,1000,98304));
+              assert(v5::begin(file,8192,98304));
+              assert(std::remove("v5-test.args.v5-trial")==0);
+              assert(v5::recover(file));
+              auto now=v5::read_config(file);
+              assert(v5::context(now)==8192);
+              std::string bad="-c\n8192\n-c\n16384\n";
+              assert(v5::context(bad,32768)==-1);
+          }
+          CPP5
+          c++ -std=c++17 -Ips5/app /tmp/check-v5.cpp -o /tmp/check-v5
+          /tmp/check-v5
       - name: Build patched RADV and title, inspect ELF and FSELF
         working-directory: ps5lm
         run: scripts/test-native-build.sh
+      - name: Install bundled configuration without model weights
+        working-directory: ps5lm
+        run: |
+          set -euo pipefail
+          dest=build/app-ps5/title/PPSA99575
+          test -s "$dest/eboot.bin"
+          mkdir -p "$dest/config"
+          for file in app-args.txt env.txt; do
+            install -m 0644 "v5-defaults/$file" "$dest/config/$file"
+            cmp "v5-defaults/$file" "$dest/config/$file"
+          done
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-95dc512-APR-v4-No162-WebUI
+          name: PS5LM-95dc512-APR-V5-Context-WebUI
           path: |
             ps5lm/build/app-ps5/title/PPSA99575
             ps5lm/build/native-ci/result.json
