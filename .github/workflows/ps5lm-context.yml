@@ -1,7 +1,7 @@
-name: PS5LM 95dc512 APR V5 - context picker and bundled configs
+name: PS5LM Q2 PPSA99575 V7 - checkpoint recovery
 on:
   push:
-    branches: ['ci/ps5lm-95dc512-apr-v5']
+    branches: ['ci/ps5lm-q2-99575-v7']
   workflow_dispatch:
 permissions:
   contents: read
@@ -164,6 +164,72 @@ jobs:
           assert 'LLAMA_LOG_WARN("llama_model: PS5 APR active' in updated
           assert 'LLAMA_LOG_WARN("llama_model: PS5 APR unavailable' in updated
           change(model, src, updated)
+          server=Path('tools/server/server-context.cpp')
+          before=server.read_text()
+          s=before
+          def once(old,new):
+              global s
+              assert s.count(old)==1,old
+              s=s.replace(old,new)
+          start='                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {'
+          i=s.index(start)
+          j=s.index('\n                    }',i)+len('\n                    }')
+          s=s[:i]+r'''                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
+                                  bool recovered = false;
+                                  auto & points = slot.prompt.checkpoints;
+                                  SLT_WRN(slot, "V7 rewind failed at %d, %zu candidates\n", (int)p0, points.size());
+                                  // Only rewind a shared text prefix before processing any new tokens.
+                                  // Do not touch draft, multimodal or shared-batch state here.
+                                  if (p0 > 0 && !ctx_dft && !input_tokens.has_mtmd &&
+                                      slot.stats.n_prompt_processed == 0 && !slot.task->n_tokens_shared &&
+                                      slot.task->type == SERVER_TASK_TYPE_COMPLETION && n_swa_reuse == 0) {
+                                      while (!points.empty()) {
+                                          const auto & cp = *points.back();
+                                          const auto n = cp.n_tokens;
+                                          if (n > 0 && n < p0 && n <= (int64_t)slot.prompt.n_tokens() &&
+                                              cp.pos_max == n - 1 && cp.pos_min == cp.pos_max &&
+                                              slot.prompt.tokens.pos_next(n) == n &&
+                                              cp.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
+                                              slot.mem.try_seq_rm(slot.id, (llama_pos)n, -1)) {
+                                              common_speculative_set_state(spec.get(), slot.id, cp.data_spec);
+                                              slot.prompt.tokens.keep_first(n);
+                                              slot.stats.n_prompt_cached = n;
+                                              recovered = true;
+                                              SLT_WRN(slot, "V7 rewind recovered at %d tokens\n", (int)n);
+                                              break;
+                                          }
+                                          SLT_WRN(slot, "V7 skipped or failed checkpoint %d\n", (int)n);
+                                          points.pop_back();
+                                      }
+                                  }
+                                  if (!recovered) {
+                                      SLT_WRN(slot, "V7 full prompt replay after failed rewind at %d\n", (int)p0);
+                                      slot.mem.seq_rm(slot.id, -1, -1);
+                                      slot.prompt.tokens.keep_first(0);
+                                      points.clear();
+                                      slot.stats.n_prompt_cached = 0;
+                                      slot.stats.n_prompt_processed = 0;
+                                  }
+                              }'''+s[j:]
+          once('SLT_TRC(slot, "restored context checkpoint (pos_min', 'SLT_WRN(slot, "V7 restored context checkpoint (pos_min')
+          once('SLT_TRC(slot,\n                "created context checkpoint', 'SLT_WRN(slot,\n                "V7 created context checkpoint')
+          anchor='                    // TODO: do the same for all models, then remove process_mtmd_chunk()'
+          once(anchor,r'''                    // Record the reused prefix on resume before decoding the new input.
+                              if (do_checkpoint && !ctx_dft && !input_tokens.has_mtmd && !slot.task->n_tokens_shared &&
+                                  slot.stats.n_prompt_processed == 0 && slot.stats.n_prompt_cached > 0 &&
+                                  params_base.n_ctx_checkpoints > 1 && n_swa_reuse == 0) {
+                                  const auto n = (int64_t)slot.prompt.n_tokens();
+                                  const auto lo = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                  const auto hi = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                                  const auto & points = slot.prompt.checkpoints;
+                                  if (n > 0 && lo == hi && hi == n - 1 &&
+                                      (points.empty() || points.back()->n_tokens < n)) {
+                                      create_checkpoint(slot, 0, lo, hi);
+                                      SLT_WRN(slot, "V7 resume checkpoint at %d tokens\n", (int)n);
+                                  }
+                              }
+          '''+anchor)
+          change(server,before,s)
           Path('/tmp/ps5lm-guards.patch').write_text(''.join(out))
           PY
           cd ../..
@@ -172,55 +238,14 @@ jobs:
           grep -q 'ps5lm_prerec_logs' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'GGML_VK_PREALLOC_X' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'sys-cache-dir' "$llama/common/arg.cpp"
-      - name: Apply V5 settings and test context persistence
+      - name: Configure fixed model dashboard and test manual settings
         working-directory: ps5lm
         run: |
           set -euo pipefail
           python3 - <<'PY5'
           from pathlib import Path
           root=Path('ps5/app')
-          conf=Path('v5-defaults')
-          conf.mkdir(exist_ok=True)
-          (conf/'app-args.txt').write_text("""-m
-          /app0/models/Qwen4-35B-A3B-abliterated-UD-Q2_K_XL-00001-of-00002.gguf
-          -ngl
-          999
-          -fit
-          off
-          -lm
-          none
-          -lzm
-          off
-          --moe-stream
-          --moe-cache-mib
-          7680
-          -c
-          98304
-          -fa
-          on
-          -ctk
-          q8_0
-          -ctv
-          q4_0
-          -ub
-          256
-          --port
-          8081
-          --host
-          0.0.0.0
-          --no-cache-idle-slots
-          --cache-ram
-          0
-          -np
-          1
-          --ctx-checkpoints
-          8
-          --checkpoint-min-step
-          2048
-          --slot-save-path
-          /data/PS5LM/slot-test-1213/
-          """)
-          (conf/'env.txt').write_text("LLAMA_STREAM_ROWS=1\nLLAMA_STREAM_TOK_EMBD=1\nGGML_VK_PRERECORD=0\n")
+
           (root/'context_v5.hpp').write_text(r'''#pragma once
           #include <cstdio>
           #include <fstream>
@@ -253,10 +278,7 @@ jobs:
               }
               return true;
           }
-          inline bool seed(const std::string &src, const std::string &dst) {
-              if (access(dst.c_str(), F_OK)==0) return true;
-              return errno==ENOENT && save(dst,read_config(src));
-          }
+
           // Change only the numeric token, preserving comments, CRLF and all other arguments.
           inline int context(std::string &s, int next=0) {
               if (next && !allowed(next)) return -1;
@@ -311,7 +333,7 @@ jobs:
           def ui(a,b):sub('dashboard.cpp',a,b)
           def hdr(a,b):sub('dashboard.hpp',a,b)
           main('#include "settings.hpp"', '#include "settings.hpp"\n#include "context_v5.hpp"')
-          main('    // Driver and backend switches to measure with,',r'''    const std::string config5 = sandbox_path("/app0/config/");
+          main('    // Driver and backend switches to measure with,',r'''
               const std::string trial5 = g_files.args + ".v5-trial";
               const std::string ticket5 = g_files.args + ".v5-restart";
               const bool authorized5 = access(ticket5.c_str(), F_OK)==0;
@@ -321,11 +343,7 @@ jobs:
                   notify("PS5LM: could not recover context. Check app-args.txt.");
               }
               const bool trial_boot5 = authorized5 && access(trial5.c_str(), F_OK)==0;
-              if (!v5::seed(config5+"env.txt",g_files.env))
-                  ps5lm::log_line("V5: bundled env unavailable\n");
-              const auto selection5=read_lines(g_files.choice);
-              if ((selection5.empty() || selection5.front()=="none") && !v5::seed(config5+"app-args.txt",g_files.args))
-                  ps5lm::log_line("V5: bundled arguments unavailable\n");
+
               if (full) mkdir("/data/PS5LM/slot-test-1213",0777);
               ps5lm::log_line("V5: context selector enabled, trial=%d\n",int(trial_boot5));
               // Driver and backend switches to measure with,''')
@@ -418,7 +436,40 @@ jobs:
                       return;
                   }
                   // Mirrors draw_picker() dropdown geometry and row pitch.''')
-
+          hdr('kPages = 5;', 'kPages = 4;')
+          hdr('kModelsPage = 1, kApiPage = 2, kConsolePage = 3, kSettingsPage = 4','kModelsPage = -1, kApiPage = 1, kConsolePage = 2, kSettingsPage = 3')
+          ui('"Home", "Models", "API"', '"Home", "API"')
+          ui('''void Dashboard::open_library() {
+              page_from_ = page_;
+              page_ = kModelsPage;
+              page_age_ = 0;
+              section_ = kLocal;
+              in_list_ = true;
+              local_cursor_ = 0;
+              for (int i = 0; i < (int) live_.models.size(); ++i) {
+                  if (live_.models[(size_t) i].current) {
+                      local_cursor_ = i;
+                  }
+              }
+          }
+          
+          void Dashboard::show_downloads() {
+              go_to(kModelsPage, nullptr);
+              section_ = kDownloads;
+              in_list_ = true;
+          }''','''void Dashboard::open_library() { go_to(kHomePage, nullptr); }
+          void Dashboard::show_downloads() { go_to(kHomePage, nullptr); }''')
+          ui('''        h.push_back({ { ui::Button::cross, live_.model_label.empty() ? "Choose a model" : "Change model" },
+                                Action::confirm });''','')
+          ui('''    if (input.is_pressed(Action::confirm)) {
+                  open_library();
+                  feedback.play(Cue::select);
+              } else if ((input.is_pressed(Action::west) || input.is_pressed(Action::north)) && !serving) {''','''    if ((input.is_pressed(Action::west) || input.is_pressed(Action::north)) && !serving) {''')
+          ui("""        put(l, f.regular, "Choose a model", kLeft, 340, 64, kInk);
+                  put(l, f.regular, "It runs on the PS5's GPU and answers every device on your network.", kLeft, 400, 24, kInk2);
+                  put(l, f.regular, format("%.0f models on this PS5", (double) live_.models.size()), kLeft, 444, 24, kInk3);""",'''        put(l, f.regular, "PS5LM Q2", kLeft, 340, 64, kInk);
+                  put(l, f.regular, "Check /data/PS5LM/app-args.txt and the model in /app0/models/.", kLeft, 400, 24, kInk2);''')
+          assert 'v5::seed(' not in (root/'main.cpp').read_text()
           PY5
           cat >/tmp/check-v5.cpp <<'CPP5'
           #include "context_v5.hpp"
@@ -426,7 +477,7 @@ jobs:
           int main() {
               const std::string file = "v5-test.args";
               std::remove(file.c_str());
-              assert(v5::seed("v5-defaults/app-args.txt",file));
+              assert(v5::save(file,"-c\n98304\n"));
               auto original=v5::read_config(file);
               assert(v5::context(original)==98304);
               for (int n : {8192,16384,32768,65536,98304,131072,262144}) {
@@ -437,7 +488,7 @@ jobs:
                   assert(v5::begin(file,n,98304));
                   auto now=v5::read_config(file);
                   assert(v5::context(now)==n);
-                  assert(v5::seed("v5-defaults/app-args.txt",file) && v5::read_config(file)==now);
+                  assert(v5::read_config(file)==now);
                   assert(v5::recover(file) && v5::read_config(file)==original);
               }
               assert(!v5::begin(file,1000,98304));
@@ -455,22 +506,33 @@ jobs:
       - name: Build patched RADV and title, inspect ELF and FSELF
         working-directory: ps5lm
         run: scripts/test-native-build.sh
-      - name: Install bundled configuration without model weights
+      - name: Verify and archive title with empty models directory
         working-directory: ps5lm
         run: |
           set -euo pipefail
           dest=build/app-ps5/title/PPSA99575
           test -s "$dest/eboot.bin"
-          mkdir -p "$dest/config"
-          for file in app-args.txt env.txt; do
-            install -m 0644 "v5-defaults/$file" "$dest/config/$file"
-            cmp "v5-defaults/$file" "$dest/config/$file"
-          done
+          python3 - <<'ARCHIVE'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          root=Path('build/app-ps5/title/PPSA99575')
+          (root/'models').mkdir(exist_ok=True)
+          assert not list((root/'models').iterdir())
+          assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
+          with ZipFile('PS5LM-Q2-V7.zip','w',ZIP_DEFLATED) as z:
+              for p in sorted(root.rglob('*')):
+                  z.write(p,p.relative_to(root.parent))
+          with ZipFile('PS5LM-Q2-V7.zip') as z:
+              assert z.testzip() is None
+              assert z.getinfo('PPSA99575/models/').is_dir()
+              assert z.getinfo('PPSA99575/eboot.bin').file_size>0
+          ARCHIVE
+
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-95dc512-APR-V5-Context-WebUI
+          name: PS5LM-Q2-PPSA99575-V7
           path: |
-            ps5lm/build/app-ps5/title/PPSA99575
+            ps5lm/PS5LM-Q2-V7.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
