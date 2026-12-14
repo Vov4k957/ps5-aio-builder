@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V11 - SSD checkpoints and config menu
+name: PS5LM PPSA99575 NEXT - native requests and cache diagnostics
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -712,6 +712,9 @@ jobs:
           grep -Fq 'V11 config confirmed' ps5/app/main.cpp
           grep -Fq 'Настройки конфига' ps5/app/dashboard.cpp
           bash "$v11/check.sh" ps5/app "$llama" "$tmp"
+      - name: Trace native requests and verify unchanged cache selection
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/next/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -751,10 +754,10 @@ jobs:
           assert not list((root/'config').iterdir())
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-V11.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-NEXT.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-V11.zip') as z:
+          with ZipFile('PS5LM-NEXT.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert z.getinfo('PPSA99575/config/').is_dir()
@@ -764,8 +767,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-PPSA99575-V11
+          name: PS5LM-PPSA99575-NEXT
           path: |
-            ps5lm/PS5LM-V11.zip
+            ps5lm/PS5LM-NEXT.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error

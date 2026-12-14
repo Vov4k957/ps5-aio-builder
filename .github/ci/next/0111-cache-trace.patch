@@ -1,0 +1,258 @@
+diff --git a/tools/server/ps5lm-trace.hpp b/tools/server/ps5lm-trace.hpp
+new file mode 100644
+index 0000000..f419633
+--- /dev/null
++++ b/tools/server/ps5lm-trace.hpp
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstddef>
++#include <string>
++#include <string_view>
++
++namespace ps5lm_trace {
++// Only classify native client markers. Never return arbitrary request data.
++// Qwen Code 0.30 can wrap message text in an array of typed parts.
++inline std::string_view trim(std::string_view s) {
++    auto p = s.find_first_not_of(" \t\r\n");
++    return p == std::string_view::npos ? std::string_view{} : s.substr(p);
++}
++template<class Json> std::string_view first_text(const Json & value) {
++    if (value.is_string()) return trim(value.template get_ref<const std::string &>());
++    if (value.is_array()) for (const auto & part : value) {
++        if (!part.is_object() || !part.contains("text") || !part.at("text").is_string()) continue;
++        auto t = trim(part.at("text").template get_ref<const std::string &>());
++        if (!t.empty()) return t;
++    }
++    return {};
++}
++inline bool starts(std::string_view s, std::string_view prefix) {
++    return s.substr(0,prefix.size()) == prefix;
++}
++template<class Json> const char * kind(const Json & body) {
++    if (!body.is_object() || !body.contains("messages") || !body.at("messages").is_array()) return "unknown";
++    const auto & messages = body.at("messages");
++    bool memory = false;
++    bool suggestion = false;
++    for (const auto & msg : messages) {
++        if (!msg.is_object() || !msg.contains("role")) continue;
++        const auto & role = msg.at("role");
++        if (role != "user" && role != "system" && role != "developer") continue;
++        auto text = msg.contains("content") ? first_text(msg.at("content")) : std::string_view{};
++        if (role == "user") {
++            // Never attribute an old suggestion in history to the current request.
++            suggestion = starts(text,"[SUGGESTION MODE: Suggest what the user might naturally type next.]") ||
++                         (starts(text,"[SUGGESTION MODE: Offer ") &&
++                          text.substr(0,128).find("follow-up questions the user is most likely to ask next.]") != std::string_view::npos);
++            if (starts(text,"Managed memory has TWO directories. Choose which one to write each memory into"))
++                memory = true;
++        } else if (starts(text,"You are now acting as the managed memory extraction subagent")) {
++            memory = true;
++        }
++    }
++    return memory && suggestion ? "ambiguous" : memory ? "memory_hint" :
++           suggestion ? "suggestion_hint" : "unclassified";
++}
++
++// Observe the native selector in a single pass. No prompt or path is retained.
++struct Lookup {
++    size_t ssd = 0, incompatible = 0, best_size = 0;
++    int best_prefix = -1;
++    const char * reason = "no_ssd_entry";
++    void consider(size_t size, int prefix, bool too_short, bool preferred) {
++        ++ssd;
++        if (prefix < best_prefix || (prefix == best_prefix && !preferred)) return;
++        best_prefix = prefix;
++        best_size = size;
++        reason = prefix == 0 ? "no_common_prefix" : too_short ? "below_25pct" :
++                 preferred ? "candidate" : "not_better_than_current";
++    }
++    const char * outcome(bool from_disk, int selected_prefix) const {
++        if (from_disk && best_prefix == selected_prefix) return "selected";
++        if (!ssd && incompatible) return "lora_mismatch";
++        return reason;
++    }
++};
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 68409e7..820cf7b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -46,4 +46,5 @@ inline Pins schedule(int64_t total, int64_t cached, int64_t batch, int64_t gap,
+ #include "server-schema.h"
+ #include "server-slot-sched.h"
++#include "ps5lm-trace.hpp"
+ #include "server-stream.h"
+ 
+@@ -684,6 +685,6 @@ struct server_slot {
+     }
+ 
+-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
++    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, int trace_id) {
++        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, trace_id);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+@@ -984,4 +985,9 @@ struct server_slot {
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
++            if (task->type == SERVER_TASK_TYPE_COMPLETION) {
++                SLT_INF(*this, "PS5TRACE end task=%d cached=%lld evaluated=%lld generated=%lld truncated=%d\n",
++                        task->id, (long long)stats.n_prompt_cached, (long long)stats.n_prompt_processed,
++                        (long long)stats.n_gen, (int)truncated);
++            }
+             t_last_used = ggml_time_us();
+ 
+@@ -2295,7 +2301,12 @@ private:
+         const int64_t t_start = ggml_time_us();
+ 
+-        slot.prompt_save(*prompt_cache);
+-
+-        if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task))) {
++        const bool saved = slot.prompt_save(*prompt_cache);
++        const int64_t after_save = ggml_time_us();
++        const bool ok = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), task.id);
++        SRV_INF("PS5TRACE switch task=%d slot=%d stored=%d save_ms=%.1f lookup_ok=%d lookup_ms=%.1f disk_mib=%.1f budget_mib=%.1f\n",
++                task.id, slot.id, (int)saved, (after_save-t_start)/1000.0, (int)ok,
++                (ggml_time_us()-after_save)/1000.0, prompt_cache->disk_size()/1048576.0,
++                prompt_cache->limit_disk_size/1048576.0);
++        if (!ok) {
+             slot.prompt_clear();
+         }
+@@ -3685,4 +3696,9 @@ private:
+ 
+                     // the task is not deferred past this point
++                    if (task.type == SERVER_TASK_TYPE_COMPLETION) {
++                        SRV_INF("PS5TRACE route task=%d slot=%d live=%zu lookup=%s\n",
++                                id_task, slot->id, (size_t)slot->prompt.n_tokens(),
++                                !prompt_cache ? "disabled" : plan.update_cache ? "search" : "live_only");
++                    }
+                     if (plan.update_cache && prompt_cache) {
+                         update_prompt_cache(*slot, task);
+@@ -4840,4 +4856,6 @@ private:
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
++                                SLT_INF(slot, "PS5TRACE prefix task=%d common=%lld points=%zu\n",
++                                        slot.task->id, (long long)n_past, slot.prompt.checkpoints.size());
+ 
+                                 // the children start from the shared prefix, do not go past it
+@@ -4988,4 +5006,7 @@ private:
+                                     reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                 }
++                                SLT_INF(slot, "PS5TRACE rewind task=%d prefix_limit=%lld chosen=%lld reusable=%lld\n",
++                                        slot.task->id, (long long)n_past, read11 ? (long long)read11->n_tokens : -1LL,
++                                        (long long)reuse.n_past);
+                                 if (read11) {
+                                     const auto & cur = *read11;
+@@ -6505,5 +6526,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             const std::vector<raw_buffer> & files,
+             task_response_type res_type,
+-            const common_chat_session & chat_session) {
++            const common_chat_session & chat_session,
++            const char * trace_kind) {
+     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+ 
+@@ -6600,4 +6622,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             task.params.res_type          = res_type;
+             task.params.oaicompat_cmpl_id = completion_id;
++            if (trace_kind) {
++                // This ID was generated by the server, never taken from a request header.
++                SRV_INF("PS5TRACE request task=%d response=%s kind=%s input=%zu cache=%d\n",
++                        task.id, completion_id.c_str(), trace_kind, (size_t)task.n_tokens(), (int)task.params.cache_prompt);
++            }
+             task.params.oaicompat_model   = meta->model_name;
+ 
+@@ -7294,4 +7321,5 @@ void server_routes::init_routes() {
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
++        const char * trace_kind = ps5lm_trace::kind(body);
+         common_chat_session session;
+         json body_parsed = oaicompat_chat_params_parse(
+@@ -7307,5 +7335,6 @@ void server_routes::init_routes() {
+             files,
+             TASK_RESPONSE_TYPE_OAI_CHAT,
+-            session);
++            session,
++            trace_kind);
+     };
+ 
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 2c91d53..4fc10c7 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -155,5 +155,6 @@ private:
+             const std::vector<raw_buffer> & files,
+             task_response_type res_type,
+-            const common_chat_session & chat_session = {});
++            const common_chat_session & chat_session = {},
++            const char * trace_kind = nullptr);
+     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
+     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 76af187..74553ec 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1,3 +1,4 @@
+ #include "server-slot-sched.h"
++#include "ps5lm-trace.hpp"
+ 
+ #include "common.h"
+@@ -1153,5 +1154,5 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+ }
+ 
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int trace_id) {
+     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+@@ -1165,8 +1166,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+ 
+     auto it_best = states.end();
++    const int live_prefix = lcp_best;
++    ps5lm_trace::Lookup trace;
+ 
+     // find the most similar cached prompt, that would also preserve the most context
+     for (auto it = states.begin(); it != states.end(); ++it) {
+         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
++            if (it->on_disk()) ++trace.incompatible;
+             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+             continue;
+@@ -1181,10 +1185,16 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur, it->on_disk() ? "disk" : "ram");
+ 
++        // Observe the same predicates used by the selector.
++        const bool below = f_keep_cur < 0.25f;
++        const bool better = f_keep_best < f_keep_cur && f_sim_best < f_sim_cur;
++        if (it->on_disk()) {
++            trace.consider(it->prompt.tokens.size(), lcp_cur, below, !below && better);
++        }
+         // don't trash large prompts
+-        if (f_keep_cur < 0.25f) {
++        if (below) {
+             continue;
+         }
+ 
+-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
++        if (better) {
+             f_keep_best = f_keep_cur;
+             f_sim_best  = f_sim_cur;
+@@ -1195,4 +1205,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+     }
+ 
++    const bool disk = it_best != states.end() && it_best->on_disk();
++    SRV_INF("PS5TRACE lookup task=%d slot=%d live_prefix=%d ssd_seen=%zu incompatible=%zu best_ssd_prefix=%d best_ssd_size=%zu reason=%s selected=%s selected_prefix=%d\n",
++            trace_id, (int)id_slot, live_prefix, trace.ssd, trace.incompatible, trace.best_prefix, trace.best_size,
++            trace.outcome(disk,lcp_best), disk ? "ssd" : it_best != states.end() ? "ram" : is_empty ? "empty" : "live", lcp_best);
++
+     if (it_best != states.end()) {
+         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f (%s)\n",
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 52a9006..68dfd61 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -139,5 +139,5 @@ struct server_prompt_cache {
+ 
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int trace_id = -1);
+ 
+     void update();
