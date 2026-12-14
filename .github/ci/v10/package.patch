@@ -1,0 +1,523 @@
+--- a/ps5/app/model_plan.hpp
++++ b/ps5/app/model_plan.hpp
+@@ -44,6 +44,9 @@
+     bool        ok              = false;
+     std::string error;
+ 
++    std::string pkg_kind;
++    uint64_t pkg_index = 0, pkg_count = 0, pkg_tensors = 0;
++
+     uint32_t n_kv_layers() const {
+         return n_attn_layers ? n_attn_layers : full_attn_every > 1 ? n_layer / full_attn_every : n_layer;
+     }
+@@ -60,6 +63,7 @@
+ // over for the next-best name.
+ std::string find_mmproj(const std::string & model_path, uint32_t n_embd = 0);
+ 
++ModelInfo read_package_header(const std::string & path);
+ ModelInfo read_model_info(const std::string & path);
+ 
+ // Bytes of KV cache per token of context, for a cache type ("f16", "q8_0", "q4_0"):
+--- a/ps5/app/model_plan.cpp
++++ b/ps5/app/model_plan.cpp
+@@ -245,6 +245,11 @@
+     }
+ 
+     m.arch = strs["general.architecture"];
++    m.pkg_kind = lower(strs["general.type"]);
++    if (!strs["adapter.type"].empty()) m.pkg_kind = "adapter";
++    m.pkg_index = ints["split.no"];
++    m.pkg_count = ints["split.count"];
++    m.pkg_tensors = ints["split.tensors.count"];
+     m.projector_type = strs["clip.projector_type"];
+     // A projector's output width, only from files convert_hf_to_gguf.py marks as
+     // "mmproj": older LLaVA-style ones (convert_image_encoder_to_gguf.py) store
+@@ -373,7 +378,7 @@
+ 
+ }  // namespace
+ 
+-ModelInfo read_model_info(const std::string & path) {
++ModelInfo read_package_header(const std::string & path) {
+     Reader r;
+     r.f = std::fopen(path.c_str(), "rb");
+     if (r.f) {
+@@ -381,7 +386,11 @@
+         // metadata. Small skips stay sequential in Reader::skip() above.
+         std::setvbuf(r.f, nullptr, _IOFBF, 1 << 20);
+     }
+-    ModelInfo m = parse_model_info(r, path, 0);
++    return parse_model_info(r, path, 0);
++}
++
++ModelInfo read_model_info(const std::string & path) {
++    ModelInfo m = read_package_header(path);
+     m.mmproj = find_mmproj(path, m.n_embd);
+     if (!m.mmproj.empty()) {
+         struct stat st = {};
+@@ -614,9 +623,9 @@
+                "-c", std::to_string(p.ctx), "-fa", "on", "-ctk", p.kv_type, "-ctv", p.kv_type,
+                "-b", std::to_string(causal_vision ? kVisionImageCap : std::max<uint32_t>(256, p.ubatch)),
+                "-ub", std::to_string(p.ubatch), "-np", "1",
+-               // One prompt checkpoint and no RAM cache: llama-server's defaults
++               // Two pinned checkpoints and no RAM cache: llama-server's defaults
+                // (32 checkpoints, 8 GiB) are for a PC, and the CPU shares this pool.
+-               "-ctxcp", "1", "-cram", "0",
++               "-ctxcp", "2", "-cram", "0",
+                "--host", "0.0.0.0", "--port", "8081" };
+     if (disk_enabled) {
+         p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -5,9 +5,8 @@
+ // and RADV turns it into Vulkan device memory, so the whole model sits on the
+ // GPU. llama-server runs on its own thread on port 8081 (chat page and OpenAI
+ // API); the main thread draws the dashboard, reads the controller and plays
+-// the interface sounds. Models come from /data/PS5LM/models and USB drives; the
+-// planner (model_plan.cpp) picks each one's context and cache for the memory
+-// free. /data/PS5LM/app-args.txt, one argument per line, overrides all of it.
++// the interface sounds. Load one main GGUF and its parts from /app0/models.
++// app-args.txt controls runtime settings. Package paths are resolved in memory.
+ // The app logs to /data/PS5LM/app.log and llama.log. When the HEN keeps /data
+ // closed, all of it lives in the app's own storage, /download0/PS5LM, instead.
+ //
+@@ -55,6 +54,7 @@
+ #include "display.hpp"
+ #include "ggml-backend.h"
+ #include "model_plan.hpp"
++#include "package.hpp"
+ #include "probes.hpp"
+ #include "report.hpp"
+ #include "settings.hpp"
+@@ -119,13 +119,13 @@
+ // The app's files, in /data/PS5LM with full storage, else in the app's own
+ // storage (storage.hpp). Set once at start, before any thread starts.
+ struct Files {
+-    std::string log, args, choice, env, text_only, quit, settings, scratch, llama_log, models;
++    std::string log, args, choice, env, text_only, quit, settings, scratch, llama_log;
+     explicit Files(const std::string & root)
+         : log(root + "/app.log"), args(root + "/app-args.txt"), choice(root + "/model.txt"),
+           env(root + "/env.txt"),              // driver and ggml switches, for measuring
+           text_only(root + "/text-only"),      // the last load's projector failed: load without it once
+           quit(root + "/quit"), settings(root + "/settings.json"), scratch(root + "/scratch"),
+-          llama_log(root + "/llama.log"), models(root + "/models") {}
++          llama_log(root + "/llama.log") {}
+ };
+ Files g_files(kFullRoot);
+ constexpr const char * kFleetWorker    = "/data/PS5LM/fleet-worker.txt";  // fleet needs full storage
+@@ -152,13 +152,6 @@
+ constexpr const char * kTools       = "read_file,write_file,edit_file,file_glob_search,grep_search,get_info";
+ constexpr const char * kAssets      = "/app0/assets";
+ constexpr int          kPort        = 8081;
+-// Both homes' models are listed: a model saved to the app's storage still
+-// loads once full storage opens.
+-std::vector<std::string> model_dirs() {
+-    return { "/data/PS5LM/models", sandbox_path("/download0/PS5LM/models"), "/mnt/ext0/PS5LM/models",
+-             "/mnt/usb0/PS5LM/models", "/mnt/usb1/PS5LM/models", "/mnt/usb0", "/mnt/usb1" };
+-}
+-
+ // The last lines of a log, up to about 64 KiB of it, oldest first.
+ std::vector<std::string> tail_lines(const std::string & path) {
+     std::vector<std::string> lines;
+@@ -195,15 +188,9 @@
+ // {"PID":n} in /download0/etahen_jailbreak, for a title on its app jailbreak
+ // allowlist. Every process asks, since the restart for a model (LoadExec)
+ // starts a new one, sandboxed again (#16, #23; from @abhi245y's PS5LM Plus).
+-// Open means the models folder lists and a file can be written there.
++// Check writable configuration storage without probing any models folder.
+ bool data_open() {
+     mkdir("/data/PS5LM", 0777);
+-    mkdir("/data/PS5LM/models", 0777);
+-    DIR * d = opendir("/data/PS5LM/models");
+-    if (!d) {
+-        return false;
+-    }
+-    closedir(d);
+     const int fd = open("/data/PS5LM/.probe", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+     if (fd < 0) {
+         return false;
+@@ -403,16 +390,6 @@
+         }
+     }
+     return out;
+-}
+-
+-// Free GiB on the drive whose models folder is `dir`, or -1 when unknown.
+-double free_gib(const std::string & dir) {
+-    for (const auto & d : mounted_drives()) {
+-        if (d.models == dir && d.total > 0) {
+-            return d.free;
+-        }
+-    }
+-    return -1;
+ }
+ 
+ std::string base_name(const std::string & path) {
+@@ -574,8 +551,7 @@
+     }
+     in.storage = job.storage;
+     for (const auto & d : job.live.drives) {
+-        in.drives.push_back(d.name + ": " + (d.total > 0 ? gib(d.free) + " free of " + gib(d.total) : "space unknown (ps5-exporter is not running)") +
+-                            ", models in " + d.models);
++        in.drives.push_back(d.name + ": " + (d.total > 0 ? gib(d.free) + " free of " + gib(d.total) : "space unknown (ps5-exporter is not running)"));
+     }
+     size_t flex = 0, flex_free = 0;
+     sceKernelConfiguredFlexibleMemorySize(&flex);
+@@ -697,7 +673,9 @@
+ 
+     const char * kv_force() const { return settings.kv_type == "auto" ? nullptr : settings.kv_type.c_str(); }
+ 
++    package10::Package pkg;
+     void scan(StatsCollector & stats) {
++        pkg = package10::discover(sandbox_path("/app0/models"));
+         rows = plan_rows(settings, budget_gib, running);
+         publish(stats);
+     }
+@@ -743,32 +721,17 @@
+         return scan_state != 0;
+     }
+ 
+-    static std::vector<ModelRow> plan_rows(const Settings & settings, double budget_gib, const std::string & running) {
++    std::vector<ModelRow> plan_rows(const Settings & settings, double budget_gib, const std::string & running) {
+         std::vector<ModelRow> rows;
+         const char * kv = settings.kv_type == "auto" ? nullptr : settings.kv_type.c_str();
+-        // Also every folder the downloads can go to: the M.2 slot or a USB drive is
+-        // not always ext0, usb0 or usb1 (#43).
+-        std::vector<std::string> dirs = model_dirs();
+-        std::vector<std::string> saves = { settings.download_dir };
+-        for (const auto & d : mounted_drives()) {
+-            saves.push_back(d.models);
+-        }
+-        for (const auto & d : saves) {
+-            if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) {
+-                dirs.push_back(d);
+-            }
+-        }
+-        for (const auto & path : find_models(dirs)) {
+-            const ModelInfo m = read_model_info(path);
++        if (!pkg.error.empty()) return rows;
++        const ModelInfo & m = pkg.model;
++        const auto & path = m.path;
++        {
+             ModelRow row;
+             row.file = path;
+             row.label = base_name(path);
+-            row.drive = drive_name(path);
+-            if (!m.ok) {
+-                row.plan = m.error;
+-                rows.push_back(row);
+-                continue;
+-            }
++            row.drive = "PKG";
+             const Plan p = plan_model(m, budget_gib, settings.ctx_cap, kv, kPromptUbatchAuto,
+                                       settings.disk_cache.c_str(), settings.disk_cache_mib, prompt_cache_dir().c_str());
+             const Preset * pre = find_preset(m);
+@@ -793,9 +756,9 @@
+         stats.set_models(out);
+     }
+ 
+-    // The arguments for a model: the planner's, or app-args.txt's verbatim.
++    // Use the detected header for every plan, including all split weights.
+     std::vector<std::string> args_for(const std::string & path, Live & model_part) {
+-        const ModelInfo m = read_model_info(path);
++        const ModelInfo & m = pkg.model;
+         const Plan p = plan_model(m, budget_gib, settings.ctx_cap, kv_force(), kPromptUbatchAuto,
+                                   settings.disk_cache.c_str(), settings.disk_cache_mib, prompt_cache_dir().c_str());
+         const Preset * pre = find_preset(m);
+@@ -899,7 +862,7 @@
+ }  // namespace
+ 
+ int main(int, char **) {
+-    // /data first: the log, the settings and the models live there when the
++    // /data first: logs and settings live there when the
+     // HEN opens it, else in the app's own storage, /download0/PS5LM.
+     const std::string title = title_id();
+     const std::string data = open_data(title);
+@@ -967,12 +930,17 @@
+         for (const char * prefix : { "RADV_", "MESA_", "ACO_", "GGML_", "LLAMA_", "PS5LM_" }) {
+             known = known || name.rfind(prefix, 0) == 0;
+         }
++        // Profiles cannot redirect packaged weights to a previous installation.
++        if (name == "LLAMA_SPLIT_FALLBACK_DIR" || name == "LLAMA_SPLIT_LAST_FILE" ||
++            name == "LLAMA_ARG_MODEL" || name == "LLAMA_ARG_MODEL_URL" ||
++            name == "LLAMA_ARG_HF_REPO" || name == "LLAMA_ARG_HF_FILE" ||
++            name == "LLAMA_ARG_MMPROJ" || name == "LLAMA_ARG_MMPROJ_URL" ||
++            name.rfind("PS5LM_PKG_PART_", 0) == 0) known = false;
+         if (known) {
+             setenv(name.c_str(), line.c_str() + eq + 1, 1);
+         }
+         ps5lm::log_line("env %s%s\n", line.c_str(), known ? "" : " (ignored)");
+     }
+-    mkdir(g_files.models.c_str(), 0777);
+     ps5lm::log_line("start\n");
+     // What the system gave the title, before the screen and the GPU take any
+     // of it: the pool size follows sce_sys/param.json.
+@@ -1203,26 +1171,8 @@
+     if (models.settings.disk_cache == "off") {
+         clear_prompt_cache_dir();
+     }
+-    // Without full storage, downloads go where the app can write.
+-    if (app_storage() && models.settings.download_dir.rfind(kFullRoot, 0) == 0) {
+-        models.settings.download_dir = g_files.models;
+-    }
+-    // The model about to load, by name, for Home while the GPU opens.
+-    {
+-        std::vector<std::string> next = read_lines(g_files.args);
+-        const auto m = std::find(next.begin(), next.end(), "-m");
+-        next = m != next.end() && m + 1 != next.end() ? std::vector<std::string>{ *(m + 1) } : read_lines(g_files.choice);
+-        if (next.empty() && models.settings.auto_load) {
+-            next = { models.settings.default_model };
+-        }
+-        if (!next.empty() && !next[0].empty() && next[0] != "none") {
+-            Live pending;
+-            pending.model_label = base_name(next[0]);
+-            stats.set_model(pending);
+-            stats.set_state(ServerState::loading);
+-        }
+-        stats.set_phase("Opening the GPU and reading the models");
+-    }
++    stats.set_state(ServerState::loading);
++    stats.set_phase("Opening the GPU and reading the packaged GGUF");
+ 
+     // The slow part on a thread of its own (the GPU opening, every model's
+     // header, the model's start) while the screen keeps moving: the splash
+@@ -1243,37 +1193,35 @@
+ 
+         models.scan(stats);
+ 
+-        // Which model: app-args.txt verbatim, else model.txt, which the library
+-        // writes just before restarting the app for a switch and which is used
+-        // once, else the default model when Settings asks for it at launch. A
+-        // plain launch otherwise loads nothing and opens the library.
+         Live model_part;
+-        std::vector<std::string> args = read_lines(g_files.args);
+-        std::string path;
+-        if (!args.empty()) {
+-            const auto m = std::find(args.begin(), args.end(), "-m");
+-            path = m != args.end() && m + 1 != args.end() ? *(m + 1) : "";
+-            model_part.model_label = base_name(path);
+-            const ModelInfo info = read_model_info(path);
+-            model_part.model_arch = info.arch;
+-            model_part.model_gib = info.file_bytes / 1073741824.0;
+-            model_part.model_file = path;
+-            model_part.args = args;
+-            ps5lm::log_line("app-args.txt overrides the planner\n");
+-        } else {
+-            auto chosen = read_lines(g_files.choice);
+-            unlink(g_files.choice.c_str());
+-            if (chosen.empty() && models.settings.auto_load && !models.settings.default_model.empty()) {
+-                chosen = { models.settings.default_model };  // "none" after an unload keeps it from coming back
+-            }
+-            for (const auto & r : models.rows) {
+-                if (r.fits && !chosen.empty() && r.file == chosen[0]) {
+-                    path = r.file;
+-                }
+-            }
+-            if (!path.empty()) {
++        const auto & pkg = models.pkg;
++        const auto & info = pkg.model;
++        const auto & path = info.path;
++        std::vector<std::string> args;
++        // Only a one-shot unload is honoured. Never follow a saved filesystem path.
++        const auto choice = read_lines(g_files.choice);
++        const bool unloaded = choice.size() == 1 && choice.front() == "none";
++        if (!choice.empty()) unlink(g_files.choice.c_str());
++        if (!pkg.error.empty()) {
++            ps5lm::log_line("V10 package: %s\n", pkg.error.c_str());
++            notify(("PS5LM: " + pkg.error).c_str());
++        } else if (!unloaded && package10::publish_parts(pkg)) {
++            const auto manual = read_lines(g_files.args);
++            if (manual.empty()) {
+                 args = models.args_for(path, model_part);
+-            }
++                if (args.empty()) notify("PS5LM: add an app-args.txt profile for this model.");
++            } else {
++                args = package10::resolve(manual, info);
++                model_part.model_label = base_name(path);
++                model_part.model_arch = info.arch;
++                model_part.model_gib = info.file_bytes / 1073741824.0;
++                model_part.model_file = path;
++                model_part.args = args;
++            }
++            ps5lm::log_line("V10 package: %s (%zu part(s)), %s\n", path.c_str(), pkg.parts.size(),
++                            manual.empty() ? "automatic plan" : "manual settings");
++        } else if (!unloaded) {
++            notify("PS5LM: cannot prepare packaged GGUF parts");
+         }
+         // A projector this llama.cpp cannot read stops the server (#15); the
+         // restart after it loads the same model text only, this once.
+@@ -1303,9 +1251,6 @@
+             models.start(path, args, stats, model_part);
+         } else {
+             stats.set_state(ServerState::no_model);
+-            if (models.rows.empty()) {
+-                notify(("PS5LM: no models; copy a .gguf to " + g_files.models + " or PS5LM/models on a USB drive").c_str());
+-            }
+         }
+         stats.set_phase("");
+     };
+@@ -1355,16 +1300,6 @@
+     dash.set_settings(models.settings);
+     dash.set_storage(!app_storage(), app_storage_size() / 1073741824.0, app_storage() && storage_choice().empty());
+     bool      scratch_warned = false;
+-    // Downloads left queued or running carry on, on their own page.
+-    unlink(data_path("download.txt").c_str());  // the queue file replaced this one (v0.7.0)
+-    market.load_queue();
+-    for (const auto & d : market.snapshot().downloads) {
+-        // Running already, maybe: the queue's thread starts it at once.
+-        if (d.state == DownloadState::queued || d.state == DownloadState::running) {
+-            dash.show_downloads();
+-            break;
+-        }
+-    }
+     hui::ui::Feedback feedback;
+     hui::PadSample samples[64];
+     int64_t last = hui::sys::monotonic_us();
+@@ -1601,48 +1536,6 @@
+         }
+         switch (req.kind) {
+             case Dashboard::Request::ask: ask_self(kPort, req.path, !live.decision.empty()); break;
+-            case Dashboard::Request::market_search: market.search(req.path); break;
+-            case Dashboard::Request::market_open: market.open_repo(req.repo); break;
+-            case Dashboard::Request::market_plan: market.plan_file(req.repo, req.file); break;
+-            case Dashboard::Request::market_download: {
+-                MarketJob job;
+-                if (market.job(req.repo, req.file, req.path.empty() ? models.settings.download_dir : req.path, &job) &&
+-                    !market.enqueue(job, free_gib(job.dir))) {
+-                    notify(("PS5LM: " + market.snapshot().note).c_str());
+-                }
+-                break;
+-            }
+-            case Dashboard::Request::suggested_download: {
+-                const Suggestion & s = kSuggestions[std::clamp(req.repo, 0, kSuggestionCount - 1)];
+-                const std::string dir = req.path.empty() ? models.settings.download_dir : req.path;
+-                std::vector<MarketJob> jobs;
+-                for (const SuggestedFile * f : { &s.model, &s.mmproj }) {
+-                    if (f->file) {
+-                        jobs.push_back({ s.repo, f->file, f->sha256, dir, f->bytes, f->save_as ? f->save_as : "", s.revision });
+-                    }
+-                }
+-                if (!market.enqueue(jobs, free_gib(dir))) {
+-                    notify(("PS5LM: " + market.snapshot().note).c_str());
+-                }
+-                dash.show_downloads();
+-                break;
+-            }
+-            case Dashboard::Request::download_pause: market.pause(req.repo); break;
+-            case Dashboard::Request::download_resume: market.resume(req.repo); break;
+-            case Dashboard::Request::download_remove: market.remove(req.repo); break;
+-            case Dashboard::Request::market_download_unload: {
+-                // Unload by restarting (as the library does); the queue,
+-                // saved to disk, starts the download in the new process.
+-                MarketJob job;
+-                if (market.job(req.repo, req.file, req.path.empty() ? models.settings.download_dir : req.path, &job) &&
+-                    market.enqueue(job, free_gib(job.dir))) {
+-                    std::ofstream(g_files.choice) << "none\n";
+-                    ps5lm::log_line("restarting to download %s/%s without a model\n", job.repo.c_str(), job.file.c_str());
+-                    dash.set_busy("Unloading " + base_name(models.running), "The app restarts without it, then the download starts");
+-                    restart_at = n + 3;
+-                }
+-                break;
+-            }
+             default: break;
+         }
+         if (req.kind == Dashboard::Request::clear_scratch) {
+@@ -1723,29 +1616,13 @@
+                 std::thread(probe_read, f).detach();
+             } else if (!take_request_file(data_path("bench-memory")).empty()) {
+                 std::thread(probe_memory, !models.running.empty()).detach();
+-            } else if (std::string q = take_request_file(data_path("search")); !q.empty()) {
+-                market.search(q == "-" ? std::string() : q);  // a query typed on the PC
+             }
+         }
+         if (req.kind == Dashboard::Request::unload || req.kind == Dashboard::Request::load) {
+-            // Unloading in place leaves part of the model's GPU memory held
+-            // (about 5 GiB of a 6.8 GiB model, measured), so a model change
+-            // restarts the app: the system replaces the process (LoadExec on
+-            // our own eboot.bin, "Kill for LoadExec" in the log) and the new
+-            // one starts from the whole pool, with model.txt saying what to load.
+-            std::ofstream(g_files.choice) << (req.kind == Dashboard::Request::load ? req.path : std::string("none")) << "\n";
+-            if (req.kind == Dashboard::Request::load) {
+-                unlink(g_files.args.c_str());  // the library's choice replaces a manual override
+-            }
+-            ps5lm::log_line("restarting for %s\n", req.kind == Dashboard::Request::load ? req.path.c_str() : "no model");
+-            const bool loaded = !models.running.empty();
+-            if (req.kind == Dashboard::Request::load) {
+-                dash.set_busy(loaded ? "Switching models" : "Loading " + base_name(req.path),
+-                              loaded ? "Unloading " + base_name(models.running) + ", then the app restarts with " + base_name(req.path)
+-                                     : "The app restarts to give the model the whole memory");
+-            } else {
+-                dash.set_busy("Unloading " + base_name(models.running), "The app restarts without a model, about 30 seconds");
+-            }
++            // Keep the manual profile across restarts. A load always opens this package.
++            const bool loading = req.kind == Dashboard::Request::load;
++            std::ofstream(g_files.choice) << (loading ? "package" : "none") << "\n";
++            dash.set_busy(loading ? "Reloading packaged model" : "Unloading model", "Restarting PS5LM");
+             restart_at = n + 3;  // three frames with the busy screen on the TV first
+         }
+ 
+--- a/ps5/app/settings.hpp
++++ b/ps5/app/settings.hpp
+@@ -21,7 +21,7 @@
+     bool        tools     = true;   // file tools in the browser chat, inside the scratch folder
+     bool        introspect = false;  // POST /v1/introspect: raw logits and activations (off by default)
+     uint32_t    scratch_limit_gib = 2;  // warn when the scratch folder grows past this
+-    std::string download_dir = "/data/PS5LM/models";  // where the market saves models
++    std::string download_dir;  // retained for compatibility with existing settings
+     bool        report_kernel_log = false;  // the debug report includes the kernel log
+     bool        report_explained  = false;  // what a debug report holds was shown before the first
+ 
+--- a/ps5/app/stats.cpp
++++ b/ps5/app/stats.cpp
+@@ -68,7 +68,7 @@
+ // not exported to titles, so the space comes from ps5-exporter, a payload.
+ // /data is /user/data. Without the exporter the space is unknown (total 0).
+ std::vector<Drive> drives_from_metrics(const std::string & text) {
+-    std::vector<Drive> out = { { "Internal storage", "/data/PS5LM/models" } };
++    std::vector<Drive> out = { { "Internal storage", "" } };
+     const std::string key = "ps5_filesystem_size_bytes{mountpoint=\"";
+     for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
+         const size_t from = at + key.size();
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -96,10 +96,6 @@
+ };
+ 
+ constexpr SettingCategory kCategories[] = {
+-    { "Startup",
+-      { { Setting::auto_load, "Load a model at launch", "Off: the app opens and waits for a choice" },
+-        { Setting::default_model, "Model to load", "One of the models on this PS5" } },
+-      2 },
+     { "Model",
+       { { Setting::ctx_cap, "Context length", "Choose a size and confirm to restart the configured model" },
+         { Setting::kv_type, "Context cache", "Auto picks the best that fits; a fixed type trades length for quality" },
+@@ -113,9 +109,8 @@
+       3 },
+     { "Sound and storage",
+       { { Setting::sounds, "Sounds", "Interface sounds on the TV" },
+-        { Setting::download_dir, "Save downloads to", "Internal storage, or PS5LM/models on an M.2 or USB drive" },
+         { Setting::storage, "Where PS5LM keeps its files", "Full storage, or its own while the HEN keeps /data closed" } },
+-      3 },
++      2 },
+     { "Developer",
+       { { Setting::introspect, "Logits and activations API",
+           "Off: /v1/introspect is closed. On: the raw numbers. A change restarts the model" } },
+@@ -126,8 +121,8 @@
+       2 },
+     { "Diagnostics", {}, 0 },
+ };
+-constexpr int kCategoryCount = 7;
+-constexpr int kDiagnostics = 6;
++constexpr int kCategoryCount = 6;
++constexpr int kDiagnostics = 5;
+ 
+ constexpr uint32_t     kCtxSteps[] = { 8192, 16384, 32768, 65536, 98304, 131072, 262144 };
+ constexpr const char * kKvSteps[] = { "auto", "f16", "q8_0", "q4_0" };
+@@ -1774,7 +1769,7 @@
+     const int rows = (int) live_.models.size();
+     if (rows == 0) {
+         put(l, f.regular, "No models yet", a.x + 28, a.y + 46, 30, kInk);
+-        put(l, f.regular, "Get one from Suggested, or copy a .gguf to /data/PS5LM/models.", a.x + 28, a.y + 90, 22, kInk2);
++        put(l, f.regular, "Package a GGUF under /app0/models/.", a.x + 28, a.y + 90, 22, kInk2);
+         return;
+     }
+     const int first = first_visible(local_cursor_, rows);

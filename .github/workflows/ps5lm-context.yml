@@ -1,4 +1,4 @@
-name: PS5LM Q2 PPSA99575 V9 - two pinned hybrid checkpoints (Fast CI)
+name: PS5LM PPSA99575 V10 - package GGUF and aligned checkpoints
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -73,7 +73,7 @@ jobs:
           mkdir -p third_party/llama.cpp/ui/apps/chat/dist
           tar -xzf /tmp/ui.tar.gz -C third_party/llama.cpp/ui/apps/chat/dist
           test -s third_party/llama.cpp/ui/apps/chat/dist/index.html
-      - name: Preflight pinned PRs 137, 157, 159, 165, 166 and APR selection
+      - name: Preflight pinned PRs 137, 157, 159, 165, 166 and package support
         working-directory: ps5lm
         run: |
           set -euo pipefail
@@ -108,33 +108,6 @@ jobs:
           hook = 'if (!g_warmup_fired.exchange(true))'
           assert s.count(hook) == 1
           s = s.replace(hook, 'if (access("/data/PS5LM/boot-warmup", F_OK) == 0 && !g_warmup_fired.exchange(true))')
-          key = '            model_part.model_label = base_name(path);'
-          assert key in s
-          s = s.replace(key, r'''            if (path.find("/data/PS5LM/models/") == 0 && access("/data/PS5LM/prefer-apr", F_OK) == 0) {
-                          const std::string name = path.substr(path.find_last_of('/') + 1);
-                          const std::string first = "-00001-of-00002.gguf";
-                          const std::string alt = "/app0/models/" + name;
-                          auto same_size = [](const std::string &a, const std::string &b) {
-                              struct stat x{}, y{};
-                              return stat(a.c_str(), &x) == 0 && stat(b.c_str(), &y) == 0 &&
-                                     x.st_size > 0 && x.st_size == y.st_size;
-                          };
-                          bool ok = same_size(path, alt);
-                          if (name.size() > first.size() && name.compare(name.size()-first.size(), first.size(), first) == 0) {
-                              const std::string second = "-00002-of-00002.gguf";
-                              ok = ok && same_size(path.substr(0,path.size()-first.size()) + second,
-                                                   alt.substr(0,alt.size()-first.size()) + second);
-                          } else if (name.find("-of-") != std::string::npos) {
-                              ok = false;
-                          }
-                          if (ok) {
-                              *(m + 1) = path = alt;
-                              ps5lm::log_line("APR candidate selected from /app0/models, check resolver result\n");
-                          } else {
-                              ps5lm::log_line("APR package missing or size mismatch, keeping original path\n");
-                          }
-                      }
-          ''' + key, 1)
           p.write_text(s)
           PY
           llama="$PWD/third_party/llama.cpp"
@@ -142,7 +115,10 @@ jobs:
           cd "$llama"
           python3 - <<'PY'
           from pathlib import Path
-          import difflib
+          import difflib, os
+          helpers = Path(os.environ["GITHUB_WORKSPACE"])/".github/ci/v10"
+          guard = Path("src/llama-memory-hybrid-idx.cpp").read_text()
+          assert "COMPACT_RAW_RING - kpool" in guard and "(p0 - pmin) %" in guard
           d = Path('ggml/src/ggml-vulkan')
           h = d/'ggml-vulkan-types.h'
           v = d/'ggml-vulkan.cpp'
@@ -176,13 +152,27 @@ jobs:
               old = path.read_text()
               assert old.count(anchor) == 1, (file, anchor)
               change(path, old, old.replace(anchor, block + '\n' + anchor))
-          insert_v8('include/llama.h', '    LLAMA_API bool llama_memory_seq_rm(', r'''    // PS5LM: retry a partial hybrid checkpoint after the standard rewind failed.
+          insert_v8('include/llama.h', '    LLAMA_API bool llama_memory_seq_rm(', r'''    LLAMA_API uint32_t llama_ps5lm_checkpoint_stride(
+                      llama_memory_t mem, llama_seq_id id, llama_pos * origin);
+
+              // PS5LM: retry a partial hybrid checkpoint after the standard rewind failed.
               // Failure may leave partial state. Caller must retry an earlier prefix or clear the slot.
               LLAMA_API bool llama_ps5lm_retry_checkpoint(
                       struct llama_context * ctx, llama_seq_id id, llama_pos n,
                       const uint8_t * data, size_t bytes);
           ''')
-          insert_v8('src/llama-context.cpp', 'bool llama_memory_seq_rm(', r'''bool llama_ps5lm_retry_checkpoint(
+          insert_v8('src/llama-context.cpp', 'bool llama_memory_seq_rm(', r'''#include "llama-memory-hybrid-idx.h"
+
+          uint32_t llama_ps5lm_checkpoint_stride(llama_memory_t mem, llama_seq_id id, llama_pos * origin) {
+              *origin = 0;
+              auto * hybrid = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+              if (!hybrid || !hybrid->is_compact_kpool() || !hybrid->get_mem_idx()) return 1;
+              const llama_pos low = hybrid->get_mem_idx()->seq_pos_min(id);
+              if (low >= 0) *origin = low;
+              return std::max<uint32_t>(1, hybrid->get_kpool());
+          }
+
+          bool llama_ps5lm_retry_checkpoint(
                   struct llama_context * ctx, llama_seq_id id, llama_pos n,
                   const uint8_t * data, size_t bytes) {
               if (!ctx || id < 0 || n <= 0 || !data || !bytes) {
@@ -201,11 +191,11 @@ jobs:
               const llama_pos end = n - 1;
               const auto lo = kv->seq_pos_min(id);
               const auto hi = kv->seq_pos_max(id);
-              LLAMA_LOG_WARN("V9 retry seq=%d n=%d before rec=[%d,%d] kv=[%d,%d]\n",
+              LLAMA_LOG_WARN("V10 retry seq=%d n=%d before rec=[%d,%d] kv=[%d,%d]\n",
                   (int)id, (int)n, (int)rec->seq_pos_min(id), (int)rec->seq_pos_max(id), (int)lo, (int)hi);
               // Partial snapshots contain no dense attention KV. Never rebuild from a missing prefix.
               if (lo != 0 || hi < end) {
-                  LLAMA_LOG_WARN("V9 missing KV prefix at %d\n", (int)n);
+                  LLAMA_LOG_WARN("V10 missing KV prefix at %d\n", (int)n);
                   return false;
               }
               // This is a retry after seq_rm refused a partial recurrent rollback.
@@ -213,7 +203,7 @@ jobs:
               // so Qwen4's indexer and pool bookkeeping are updated along with attention.
               if (!rec->seq_rm(id, -1, -1) || rec->seq_pos_max(id) != -1 ||
                   !mem->seq_rm(id, n, -1) || kv->seq_pos_min(id) != 0 || kv->seq_pos_max(id) != end) {
-                  LLAMA_LOG_WARN("V9 prefix trim failed n=%d rec=%d kv=%d\n",
+                  LLAMA_LOG_WARN("V10 prefix trim failed n=%d rec=%d kv=%d\n",
                       (int)n, (int)rec->seq_pos_max(id), (int)kv->seq_pos_max(id));
                   return false;
               }
@@ -221,12 +211,34 @@ jobs:
               const auto got = llama_state_seq_set_data_ext(ctx, data, bytes, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
               const bool valid = got == bytes && rec->seq_pos_min(id) == end && rec->seq_pos_max(id) == end &&
                                  kv->seq_pos_min(id) == 0 && kv->seq_pos_max(id) == end;
-              LLAMA_LOG_WARN("V9 retry seq=%d n=%d after rec=[%d,%d] kv=[%d,%d] bytes=%zu/%zu valid=%d\n",
+              LLAMA_LOG_WARN("V10 retry seq=%d n=%d after rec=[%d,%d] kv=[%d,%d] bytes=%zu/%zu valid=%d\n",
                   (int)id, (int)n, (int)rec->seq_pos_min(id), (int)rec->seq_pos_max(id),
                   (int)kv->seq_pos_min(id), (int)kv->seq_pos_max(id), got, bytes, (int)valid);
               return valid;
           }
           ''')
+          # Pass the real ordered file list instead of reconstructing names from a suffix.
+          loader = Path('src/llama-model-loader.cpp')
+          original = loader.read_text()
+          entry = 'static std::vector<std::string> llama_get_list_splits(const std::string & path, const int idx, const int n_split) {'
+          assert original.count(entry)==1
+          use_parts = r'''
+              const char * primary = std::getenv("PS5LM_PKG_PART_0");
+              if (primary && path == primary && idx == 0) {
+                  std::vector<std::string> parts;
+                  const auto dir = path.substr(0, path.find_last_of('/') + 1);
+                  for (int i = 0; i < n_split; ++i) {
+                      const auto key = "PS5LM_PKG_PART_" + std::to_string(i);
+                      const char * part = std::getenv(key.c_str());
+                      if (!part || !*part || std::string(part).substr(0, std::string(part).find_last_of('/') + 1) != dir) {
+                          throw std::runtime_error("missing split in the installed package");
+                      }
+                      parts.emplace_back(part);
+                  }
+                  return parts;
+              }
+          '''
+          change(loader, original, original.replace(entry, entry+use_parts))
           server=Path('tools/server/server-context.cpp')
           before=server.read_text()
           s=before
@@ -234,13 +246,14 @@ jobs:
               global s
               assert s.count(old)==1,old
               s=s.replace(old,new)
+          once('#include "server-context.h"', '#include "server-context.h"\n'+(helpers/'checkpoint.hpp').read_text())
           start='                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {'
           i=s.index(start)
           j=s.index('\n                    }',i)+len('\n                    }')
           s=s[:i]+r'''                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
                                   bool recovered = false;
                                   auto & points = slot.prompt.checkpoints;
-                                  SLT_WRN(slot, "V9 rewind failed at %d, %zu candidates\n", (int)p0, points.size());
+                                  SLT_WRN(slot, "V10 rewind failed at %d, %zu candidates\n", (int)p0, points.size());
                                   // Only rewind a shared text prefix before processing any new tokens.
                                   // Do not touch draft, multimodal or shared-batch state here.
                                   if (p0 > 0 && !ctx_dft && !input_tokens.has_mtmd &&
@@ -259,15 +272,15 @@ jobs:
                                               slot.prompt.tokens.keep_first(n);
                                               slot.stats.n_prompt_cached = n;
                                               recovered = true;
-                                              SLT_WRN(slot, "V9 rewind recovered at %d tokens\n", (int)n);
+                                              SLT_WRN(slot, "V10 rewind recovered at %d tokens\n", (int)n);
                                               break;
                                           }
-                                          SLT_WRN(slot, "V9 skipped or failed checkpoint %d\n", (int)n);
+                                          SLT_WRN(slot, "V10 skipped or failed checkpoint %d\n", (int)n);
                                           points.pop_back();
                                       }
                                   }
                                   if (!recovered) {
-                                      SLT_WRN(slot, "V9 full prompt replay after failed rewind at %d\n", (int)p0);
+                                      SLT_WRN(slot, "V10 full prompt replay after failed rewind at %d\n", (int)p0);
                                       slot.mem.seq_rm(slot.id, -1, -1);
                                       slot.prompt.tokens.keep_first(0);
                                       points.clear();
@@ -275,8 +288,8 @@ jobs:
                                       slot.stats.n_prompt_processed = 0;
                                   }
                               }'''+s[j:]
-          once('SLT_TRC(slot, "restored context checkpoint (pos_min', 'SLT_WRN(slot, "V9 restored context checkpoint (pos_min')
-          once('SLT_TRC(slot,\n                "created context checkpoint', 'SLT_WRN(slot,\n                "V9 created context checkpoint')
+          once('SLT_TRC(slot, "restored context checkpoint (pos_min', 'SLT_WRN(slot, "V10 restored context checkpoint (pos_min')
+          once('SLT_TRC(slot,\n                "created context checkpoint', 'SLT_WRN(slot,\n                "V10 created context checkpoint')
           # A v7/v8 app-args.txt can still say 4. Preserve explicit off/single-checkpoint mode.
           once('        params_base = params;', r'''        params_base = params;
                   if (params_base.n_ctx_checkpoints > 2) {
@@ -288,19 +301,19 @@ jobs:
                       }
                       checkpoints.push_back(std::move(ckpt));''')
           anchor='                    // TODO: do the same for all models, then remove process_mtmd_chunk()'
-          once(anchor,r'''                    // V9: one pin at the reusable prefix, one just before decoding.
+          once(anchor,r'''                    // V10: one pin at the reusable prefix, one just before decoding.
                               // A cold prompt has no prefix. Split a sufficiently long one near its midpoint.
                               const bool pin9 = do_checkpoint && params_base.n_ctx_checkpoints == 2 &&
                                   !ctx_dft && !input_tokens.has_mtmd && !slot.task->n_tokens_shared &&
                                   n_swa_reuse == 0 && llama_model_is_hybrid(model_tgt);
                               const int64_t total9 = (int64_t)slot.task->n_tokens();
                               const int64_t cached9 = (int64_t)slot.stats.n_prompt_cached;
-                              const int64_t tail9 = std::max<int64_t>(cached9, total9 - std::min<int64_t>(4, n_batch));
-                              const int64_t gap9 = std::max<int64_t>(1, params_base.checkpoint_min_step);
-                              const int64_t mid9 = total9 / 2;
-                              const int64_t first9 = cached9 > 0 ? cached9 :
-                                  (mid9 >= gap9 && tail9 - mid9 >= gap9 ? mid9 : 0);
-                              if (pin9 && tail9 > 0 && tail9 < total9) {
+                              llama_pos origin10 = 0;
+                              const uint32_t stride10 = pin9 ? llama_ps5lm_checkpoint_stride(llama_get_memory(ctx_tgt), slot.id, &origin10) : 1;
+                              const auto pins10 = ps5lm_v10::schedule(total9, cached9, n_batch,
+                                  std::max<int64_t>(1, params_base.checkpoint_min_step), stride10, origin10);
+                              const int64_t first9 = pins10.first, tail9 = pins10.tail;
+                              if (pin9 && (stride10 > 1 || tail9 > 0)) {
                                   // Called before this slot appends any new tokens to the batch.
                                   // The standard last-user and ubatch offsets must not evict either pin.
                                   do_checkpoint = false;
@@ -334,10 +347,10 @@ jobs:
                                               }
                                               create_checkpoint(slot, 0, lo, hi);
                                           }
-                                          SLT_WRN(slot, "V9 pin %s n=%d reused=%d count=%zu\n",
-                                              role, (int)here, (int)existing, points.size());
+                                          SLT_WRN(slot, "V10 pin %s n=%d reused=%d count=%zu stride=%u origin=%d\n",
+                                              role, (int)here, (int)existing, points.size(), (unsigned)stride10, (int)origin10);
                                       } else {
-                                          SLT_WRN(slot, "V9 skipped %s n=%d memory=[%d,%d]\n", role, (int)here, (int)lo, (int)hi);
+                                          SLT_WRN(slot, "V10 skipped %s n=%d memory=[%d,%d]\n", role, (int)here, (int)lo, (int)hi);
                                       }
                                   }
                               }
@@ -355,12 +368,12 @@ jobs:
           cp /tmp/ps5lm-guards.patch patches/0108-ps5lm-guards.patch
           scripts/apply-patches.sh "$llama" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
           grep -q 'llama_ps5lm_retry_checkpoint' "$llama/tools/server/server-context.cpp"
-          grep -q 'V9 pin %s' "$llama/tools/server/server-context.cpp"
-          grep -q 'V9 retry seq=' "$llama/src/llama-context.cpp"
+          grep -q 'V10 pin %s' "$llama/tools/server/server-context.cpp"
+          grep -q 'V10 retry seq=' "$llama/src/llama-context.cpp"
           grep -q 'ps5lm_prerec_logs' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'GGML_VK_PREALLOC_X' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'sys-cache-dir' "$llama/common/arg.cpp"
-      - name: Configure fixed model dashboard and test manual settings
+      - name: Configure package dashboard and test manual settings
         working-directory: ps5lm
         run: |
           set -euo pipefail
@@ -491,8 +504,8 @@ jobs:
               const auto config_dir7 = sandbox_path("/app0/config/");
               const auto import7 = [&](const char *name, const std::string &dst) {
                   const int result=v5::import_missing(config_dir7+name,dst);
-                  if (result>0) ps5lm::log_line("V9: imported %s from package\n",name);
-                  if (result<0) ps5lm::log_line("V9: config import failed for %s\n",name);
+                  if (result>0) ps5lm::log_line("V10: imported %s from package\n",name);
+                  if (result<0) ps5lm::log_line("V10: config import failed for %s\n",name);
               };
               import7("env.txt",g_files.env);
               import7("app-args.txt",g_files.args);
@@ -620,8 +633,8 @@ jobs:
               } else if ((input.is_pressed(Action::west) || input.is_pressed(Action::north)) && !serving) {''','''    if ((input.is_pressed(Action::west) || input.is_pressed(Action::north)) && !serving) {''')
           ui("""        put(l, f.regular, "Choose a model", kLeft, 340, 64, kInk);
                   put(l, f.regular, "It runs on the PS5's GPU and answers every device on your network.", kLeft, 400, 24, kInk2);
-                  put(l, f.regular, format("%.0f models on this PS5", (double) live_.models.size()), kLeft, 444, 24, kInk3);""",'''        put(l, f.regular, "PS5LM Q2", kLeft, 340, 64, kInk);
-                  put(l, f.regular, "Check /data/PS5LM/app-args.txt and the model in /app0/models/.", kLeft, 400, 24, kInk2);''')
+                  put(l, f.regular, format("%.0f models on this PS5", (double) live_.models.size()), kLeft, 444, 24, kInk3);""",'''        put(l, f.regular, "PS5LM", kLeft, 340, 64, kInk);
+                  put(l, f.regular, "Check the packaged GGUF in /app0/models/ and app-args.txt.", kLeft, 400, 24, kInk2);''')
           assert (root/'main.cpp').read_text().count('v5::import_missing(')==1
           PY5
           cat >/tmp/check-v5.cpp <<'CPP5'
@@ -666,6 +679,21 @@ jobs:
           CPP5
           c++ -std=c++17 -Ips5/app /tmp/check-v5.cpp -o /tmp/check-v5
           /tmp/check-v5
+      - name: Enable PKG-only weights and test model discovery and long rewinds
+        working-directory: ps5lm
+        run: |
+          set -euo pipefail
+          v10="$GITHUB_WORKSPACE/.github/ci/v10"
+          git apply --check "$v10/package.patch"
+          git apply "$v10/package.patch"
+          cp "$v10/package.hpp" ps5/app/
+          c++ -std=c++17 -O1 "$v10/test-pins.cpp" -o /tmp/test-pins
+          /tmp/test-pins
+          c++ -std=c++17 -O1 -Ips5/app "$v10/test-package.cpp" ps5/app/model_plan.cpp -o /tmp/test-package
+          /tmp/test-package
+          if grep -F '/data/PS5LM/models' ps5/app/{main.cpp,stats.cpp,settings.hpp,dashboard.cpp}; then exit 1; fi
+          grep -q 'llama_ps5lm_checkpoint_stride' third_party/llama.cpp/tools/server/server-context.cpp
+          grep -q 'PS5LM_PKG_PART_0' third_party/llama.cpp/src/llama-model-loader.cpp
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -705,10 +733,10 @@ jobs:
           assert not list((root/'config').iterdir())
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-Q2-V9.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-V10.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-Q2-V9.zip') as z:
+          with ZipFile('PS5LM-V10.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert z.getinfo('PPSA99575/config/').is_dir()
@@ -718,8 +746,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-Q2-PPSA99575-V9
+          name: PS5LM-PPSA99575-V10
           path: |
-            ps5lm/PS5LM-Q2-V9.zip
+            ps5lm/PS5LM-V10.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
