@@ -1,7 +1,7 @@
-name: PS5LM Q2 PPSA99575 V7.1 - optional package configs
+name: PS5LM Q2 PPSA99575 V8 - verified hybrid checkpoint recovery
 on:
   push:
-    branches: ['ci/ps5lm-q2-99575-v7']
+    branches: ['ci/ps5lm-q2-99575-v8']
   workflow_dispatch:
 permissions:
   contents: read
@@ -164,6 +164,62 @@ jobs:
           assert 'LLAMA_LOG_WARN("llama_model: PS5 APR active' in updated
           assert 'LLAMA_LOG_WARN("llama_model: PS5 APR unavailable' in updated
           change(model, src, updated)
+          def insert_v8(file, anchor, block):
+              path = Path(file)
+              old = path.read_text()
+              assert old.count(anchor) == 1, (file, anchor)
+              change(path, old, old.replace(anchor, block + '\n' + anchor))
+          insert_v8('include/llama.h', '    LLAMA_API bool llama_memory_seq_rm(', r'''    // PS5LM: retry a partial hybrid checkpoint after the standard rewind failed.
+              // Failure may leave partial state. Caller must retry an earlier prefix or clear the slot.
+              LLAMA_API bool llama_ps5lm_retry_checkpoint(
+                      struct llama_context * ctx, llama_seq_id id, llama_pos n,
+                      const uint8_t * data, size_t bytes);
+          ''')
+          insert_v8('src/llama-context.cpp', 'bool llama_memory_seq_rm(', r'''bool llama_ps5lm_retry_checkpoint(
+                  struct llama_context * ctx, llama_seq_id id, llama_pos n,
+                  const uint8_t * data, size_t bytes) {
+              if (!ctx || id < 0 || n <= 0 || !data || !bytes) {
+                  return false;
+              }
+              auto * mem = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));
+              if (!mem) {
+                  return false;
+              }
+              auto * kv = mem->get_mem_attn();
+              auto * rec = mem->get_mem_recr();
+              if (!kv || !rec || kv->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
+                  return false;
+              }
+              llama_synchronize(ctx);
+              const llama_pos end = n - 1;
+              const auto lo = kv->seq_pos_min(id);
+              const auto hi = kv->seq_pos_max(id);
+              LLAMA_LOG_WARN("V8 retry seq=%d n=%d before rec=[%d,%d] kv=[%d,%d]\n",
+                  (int)id, (int)n, (int)rec->seq_pos_min(id), (int)rec->seq_pos_max(id), (int)lo, (int)hi);
+              // Partial snapshots contain no dense attention KV. Never rebuild from a missing prefix.
+              if (lo != 0 || hi < end) {
+                  LLAMA_LOG_WARN("V8 missing KV prefix at %d\n", (int)n);
+                  return false;
+              }
+              // This is a retry after seq_rm refused a partial recurrent rollback.
+              // Drop only the stale recurrent state. Trim via the virtual hybrid method
+              // so Qwen4's indexer and pool bookkeeping are updated along with attention.
+              if (!rec->seq_rm(id, -1, -1) || rec->seq_pos_max(id) != -1 ||
+                  !mem->seq_rm(id, n, -1) || kv->seq_pos_min(id) != 0 || kv->seq_pos_max(id) != end) {
+                  LLAMA_LOG_WARN("V8 prefix trim failed n=%d rec=%d kv=%d\n",
+                      (int)n, (int)rec->seq_pos_max(id), (int)kv->seq_pos_max(id));
+                  return false;
+              }
+              // Reload AFTER trimming. Never roll the newly restored recurrent state back again.
+              const auto got = llama_state_seq_set_data_ext(ctx, data, bytes, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+              const bool valid = got == bytes && rec->seq_pos_min(id) == end && rec->seq_pos_max(id) == end &&
+                                 kv->seq_pos_min(id) == 0 && kv->seq_pos_max(id) == end;
+              LLAMA_LOG_WARN("V8 retry seq=%d n=%d after rec=[%d,%d] kv=[%d,%d] bytes=%zu/%zu valid=%d\n",
+                  (int)id, (int)n, (int)rec->seq_pos_min(id), (int)rec->seq_pos_max(id),
+                  (int)kv->seq_pos_min(id), (int)kv->seq_pos_max(id), got, bytes, (int)valid);
+              return valid;
+          }
+          ''')
           server=Path('tools/server/server-context.cpp')
           before=server.read_text()
           s=before
@@ -177,7 +233,7 @@ jobs:
           s=s[:i]+r'''                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
                                   bool recovered = false;
                                   auto & points = slot.prompt.checkpoints;
-                                  SLT_WRN(slot, "V7 rewind failed at %d, %zu candidates\n", (int)p0, points.size());
+                                  SLT_WRN(slot, "V8 rewind failed at %d, %zu candidates\n", (int)p0, points.size());
                                   // Only rewind a shared text prefix before processing any new tokens.
                                   // Do not touch draft, multimodal or shared-batch state here.
                                   if (p0 > 0 && !ctx_dft && !input_tokens.has_mtmd &&
@@ -186,24 +242,25 @@ jobs:
                                       while (!points.empty()) {
                                           const auto & cp = *points.back();
                                           const auto n = cp.n_tokens;
-                                          if (n > 0 && n < p0 && n <= (int64_t)slot.prompt.n_tokens() &&
+                                          if (n > 0 && n <= p0 && n < (int64_t)slot.task->n_tokens() &&
+                                              n <= (int64_t)slot.prompt.n_tokens() && !cp.data_tgt.empty() &&
                                               cp.pos_max == n - 1 && cp.pos_min == cp.pos_max &&
                                               slot.prompt.tokens.pos_next(n) == n &&
-                                              cp.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
-                                              slot.mem.try_seq_rm(slot.id, (llama_pos)n, -1)) {
+                                              llama_ps5lm_retry_checkpoint(ctx_tgt, slot.id, (llama_pos)n,
+                                                  cp.data_tgt.data(), cp.data_tgt.size())) {
                                               common_speculative_set_state(spec.get(), slot.id, cp.data_spec);
                                               slot.prompt.tokens.keep_first(n);
                                               slot.stats.n_prompt_cached = n;
                                               recovered = true;
-                                              SLT_WRN(slot, "V7 rewind recovered at %d tokens\n", (int)n);
+                                              SLT_WRN(slot, "V8 rewind recovered at %d tokens\n", (int)n);
                                               break;
                                           }
-                                          SLT_WRN(slot, "V7 skipped or failed checkpoint %d\n", (int)n);
+                                          SLT_WRN(slot, "V8 skipped or failed checkpoint %d\n", (int)n);
                                           points.pop_back();
                                       }
                                   }
                                   if (!recovered) {
-                                      SLT_WRN(slot, "V7 full prompt replay after failed rewind at %d\n", (int)p0);
+                                      SLT_WRN(slot, "V8 full prompt replay after failed rewind at %d\n", (int)p0);
                                       slot.mem.seq_rm(slot.id, -1, -1);
                                       slot.prompt.tokens.keep_first(0);
                                       points.clear();
@@ -211,8 +268,8 @@ jobs:
                                       slot.stats.n_prompt_processed = 0;
                                   }
                               }'''+s[j:]
-          once('SLT_TRC(slot, "restored context checkpoint (pos_min', 'SLT_WRN(slot, "V7 restored context checkpoint (pos_min')
-          once('SLT_TRC(slot,\n                "created context checkpoint', 'SLT_WRN(slot,\n                "V7 created context checkpoint')
+          once('SLT_TRC(slot, "restored context checkpoint (pos_min', 'SLT_WRN(slot, "V8 restored context checkpoint (pos_min')
+          once('SLT_TRC(slot,\n                "created context checkpoint', 'SLT_WRN(slot,\n                "V8 created context checkpoint')
           anchor='                    // TODO: do the same for all models, then remove process_mtmd_chunk()'
           once(anchor,r'''                    // Record the reused prefix on resume before decoding the new input.
                               if (do_checkpoint && !ctx_dft && !input_tokens.has_mtmd && !slot.task->n_tokens_shared &&
@@ -225,7 +282,7 @@ jobs:
                                   if (n > 0 && lo == hi && hi == n - 1 &&
                                       (points.empty() || points.back()->n_tokens < n)) {
                                       create_checkpoint(slot, 0, lo, hi);
-                                      SLT_WRN(slot, "V7 resume checkpoint at %d tokens\n", (int)n);
+                                      SLT_WRN(slot, "V8 resume checkpoint at %d tokens\n", (int)n);
                                   }
                               }
           '''+anchor)
@@ -235,6 +292,8 @@ jobs:
           cd ../..
           cp /tmp/ps5lm-guards.patch patches/0108-ps5lm-guards.patch
           scripts/apply-patches.sh "$llama" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
+          grep -q 'llama_ps5lm_retry_checkpoint' "$llama/tools/server/server-context.cpp"
+          grep -q 'V8 retry seq=' "$llama/src/llama-context.cpp"
           grep -q 'ps5lm_prerec_logs' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'GGML_VK_PREALLOC_X' "$llama/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
           grep -q 'sys-cache-dir' "$llama/common/arg.cpp"
@@ -369,8 +428,8 @@ jobs:
               const auto config_dir7 = sandbox_path("/app0/config/");
               const auto import7 = [&](const char *name, const std::string &dst) {
                   const int result=v5::import_missing(config_dir7+name,dst);
-                  if (result>0) ps5lm::log_line("V7.1: imported %s from package\n",name);
-                  if (result<0) ps5lm::log_line("V7.1: config import failed for %s\n",name);
+                  if (result>0) ps5lm::log_line("V8: imported %s from package\n",name);
+                  if (result<0) ps5lm::log_line("V8: config import failed for %s\n",name);
               };
               import7("env.txt",g_files.env);
               import7("app-args.txt",g_files.args);
@@ -562,10 +621,10 @@ jobs:
           assert not list((root/'config').iterdir())
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-Q2-V7.1.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-Q2-V8.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-Q2-V7.1.zip') as z:
+          with ZipFile('PS5LM-Q2-V8.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert z.getinfo('PPSA99575/config/').is_dir()
@@ -575,8 +634,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-Q2-PPSA99575-V7.1
+          name: PS5LM-Q2-PPSA99575-V8
           path: |
-            ps5lm/PS5LM-Q2-V7.1.zip
+            ps5lm/PS5LM-Q2-V8.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
