@@ -47,17 +47,31 @@ index a076acd..7e7bd33 100644
          }
 diff --git a/ps5/app/editor12.inc b/ps5/app/editor12.inc
 new file mode 100644
-index 0000000..b005021
+index 0000000..d470b7f
 --- /dev/null
 +++ b/ps5/app/editor12.inc
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,145 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Included inside profile11. A pending candidate gets one boot. Restore the
 +// previous file only if no one has changed the candidate since the trial.
-+static bool save12(const std::string &path,const std::string &body,const std::string &expected) {
++static bool save12(const std::string &path,const std::string &body,const std::string &expected,
++                   bool live_config=false) {
 +    if (body.empty() || body.size()>65536) return false;
++    // A replacement gets a new inode. Preserve the editable file's read/write
++    // bits across both a menu save and a rollback. Trial files stay private.
++    mode_t mode=0600;
++    if (live_config) {
++        struct stat st{};
++        if (::stat(path.c_str(),&st)==0) {
++            if (!S_ISREG(st.st_mode)) return false;
++            mode=st.st_mode & 0666;
++        } else if (errno==ENOENT && expected.empty()) {
++            mode=0644; // same access as import_missing()
++        } else return false;
++    }
 +    const auto tmp=path+".v12-write";
-+    int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
++    if (::unlink(tmp.c_str())!=0 && errno!=ENOENT) return false;
++    int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
 +    if(fd<0) return false;
 +    size_t i=0;
 +    while(i<body.size()) {
@@ -66,8 +80,9 @@ index 0000000..b005021
 +        if(n<=0) break;
 +        i+=size_t(n);
 +    }
++    const bool mode_ok=i==body.size() && (mode==0600 || ::fchmod(fd,mode)==0);
 +    const bool closed=::close(fd)==0;
-+    if(closed && i==body.size() && v5::read_config(tmp)==body &&
++    if(closed && mode_ok && v5::read_config(tmp)==body &&
 +       (expected.empty() ? !exists11(path) : v5::read_config(path)==expected) &&
 +       std::rename(tmp.c_str(),path.c_str())==0) return true;
 +    std::remove(tmp.c_str());
@@ -85,7 +100,7 @@ index 0000000..b005021
 +            if(prior.empty()) return false;
 +            if(prior=="-") {
 +                if(v5::read_config(path)!=candidate || std::remove(path.c_str())) return false;
-+            } else if(prior.front()!='+' || !save12(path,prior.substr(1),candidate)) return false;
++            } else if(prior.front()!='+' || !save12(path,prior.substr(1),candidate,true)) return false;
 +        }
 +        if(std::remove(mark.c_str())) return false;
 +    }
@@ -171,7 +186,7 @@ index 0000000..b005021
 +            if(!save12(backup,current.empty()?"-":"+"+current,v5::read_config(backup))) return false;
 +        }
 +        if(!save12(pending,output,previous)) return false;
-+        if(!save12(path,output,current)) {
++        if(!save12(path,output,current,true)) {
 +            if(previous.empty()) std::remove(pending.c_str());
 +            else save12(pending,previous,output);
 +            return false;
