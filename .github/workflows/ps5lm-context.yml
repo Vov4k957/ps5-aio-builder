@@ -1,7 +1,7 @@
-name: PS5LM Q2 PPSA99575 V9 - two pinned hybrid checkpoints
+name: PS5LM Q2 PPSA99575 V9 - two pinned hybrid checkpoints (Fast CI)
 on:
   push:
-    branches: ['ci/ps5lm-q2-99575-v9']
+    branches: ['ci/ps5lm-fast']
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,25 +13,30 @@ jobs:
     container:
       # Official Debian image; trixie supplies compatible LLVM19/SPIRV host tools.
       image: debian:trixie-20261020-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
-      options: --cpus 2
+      options: --cpus 4
     defaults:
       run:
         shell: bash
     env:
       DEBIAN_FRONTEND: noninteractive
-      BUILD_JOBS: '2'
+      BUILD_JOBS: '4'
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
       - name: Public cross-build prerequisites
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential git ca-certificates wget curl unzip rsync cmake ninja-build \
+            build-essential ccache zstd git ca-certificates wget curl unzip rsync cmake ninja-build \
             clang-19 llvm-19-dev lld-19 libclang-rt-19-dev libclang-19-dev libclang-cpp19-dev \
             libllvmspirvlib-19-dev libclc-19-dev spirv-tools spirv-headers glslang-tools \
             meson pkgconf flex bison python3 python3-mako python3-yaml python3-packaging python3-setuptools \
             zlib1g-dev libzstd-dev libffi-dev libedit-dev libxml2-dev libvulkan-dev glslc ffmpeg xxd
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Fetch CI helpers
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
       - name: Fetch exact upstream source
         run: |
           git init ps5lm
@@ -58,6 +63,8 @@ jobs:
               p.write_text(t.replace(old, new))
           replace('ps5/app/stats.cpp', 'if (!slots.empty()) {\n                live_.ctx_used =', 'if (!slots.empty()) {\n                const long capacity = json_int(slots, "n_ctx");\n                if (capacity > 0 && capacity <= UINT32_MAX) {\n                    live_.ctx = (uint32_t) capacity;\n                }\n                live_.ctx_used =')
           replace('ps5/app/dashboard.cpp', 'thousands(live_.ctx_used) + " of " + format("%.0fk", live_.ctx / 1024.0)', 'thousands(live_.ctx_used) + " of " + (live_.ctx > 0 ? thousands(live_.ctx) : std::string("—"))')
+          replace('scripts/test-native-build.sh', 'timeout 1800 bash "$vk/tools/build-radv.sh" release', 'timeout 1800 bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" radv "$vk" "$mesa_patched"')
+          replace('scripts/test-native-build.sh', 'timeout 1800 bash scripts/build-app.sh', 'timeout 1800 bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" title')
           replace('scripts/test-native-build.sh', 'export PS5LM_PREBUILT_UI=OFF', 'export PS5LM_PREBUILT_UI=ON')
           replace('scripts/test-native-build.sh', "'omitted; native console dashboard is built'", "'pinned b12641; embedded browser and native dashboard'")
           PY
@@ -659,6 +666,27 @@ jobs:
           CPP5
           c++ -std=c++17 -Ips5/app /tmp/check-v5.cpp -o /tmp/check-v5
           /tmp/check-v5
+      - name: Fingerprint the driver build inputs
+        id: toolchain
+        working-directory: ps5lm
+        run: |
+          abi=$(bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" key scripts/test-native-build.sh)
+          echo "abi=$abi" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiled RADV and Vulkan headers
+        uses: actions/cache@v5
+        with:
+          path: .ci-cache/radv
+          key: ps5lm-radv-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}
+
+      - name: Restore C and C++ compiler cache
+        uses: actions/cache@v5
+        with:
+          path: .ci-cache/objects
+          key: ps5lm-ccache-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-${{ github.sha }}
+          restore-keys: |
+            ps5lm-ccache-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-
+
       - name: Build patched RADV and title, inspect ELF and FSELF
         working-directory: ps5lm
         run: scripts/test-native-build.sh
