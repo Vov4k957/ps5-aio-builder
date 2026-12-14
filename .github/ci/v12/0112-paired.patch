@@ -1,14 +1,26 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index b40eb55..e9c2f27 100644
+index b6c2bc8..8fe21be 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -1117,5 +1117,5 @@ protected:
+@@ -1125,5 +1125,5 @@ protected:
          // turn on extraction of the target layers' input embeddings
          for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
 -            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
 +            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, (uint32_t) target_layer_ids[k], llama_model_dflash_variant(model_dft));
          }
  
+@@ -3084,4 +3084,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
+                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+     result.moe_cache_size = spec_mtp_moe ? params.moe_cache_size : 0;
++    if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
++                               COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end()) {
++        // The separate DFlash2 GGUF is dense. Only Qwen4 streams routed experts.
++        result.moe_stream = false;
++        LOG_INF("PS5TRACE dflash2 moe_stream target=%d draft=%d\n",
++                int(params.moe_stream), int(result.moe_stream));
++    }
+ 
+     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
 diff --git a/include/llama.h b/include/llama.h
 index 7122143..d09290b 100644
 --- a/include/llama.h
