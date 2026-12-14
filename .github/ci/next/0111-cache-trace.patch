@@ -1,9 +1,9 @@
 diff --git a/tools/server/ps5lm-trace.hpp b/tools/server/ps5lm-trace.hpp
 new file mode 100644
-index 0000000..f419633
+index 0000000..44b6515
 --- /dev/null
 +++ b/tools/server/ps5lm-trace.hpp
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include <cstddef>
@@ -17,12 +17,13 @@ index 0000000..f419633
 +    auto p = s.find_first_not_of(" \t\r\n");
 +    return p == std::string_view::npos ? std::string_view{} : s.substr(p);
 +}
-+template<class Json> std::string_view first_text(const Json & value) {
-+    if (value.is_string()) return trim(value.template get_ref<const std::string &>());
++// common_json returns an owning string. Keep it alive while inspecting the prefix.
++template<class Json> std::string first_text(const Json & value) {
++    if (value.is_string()) return value.template get<std::string>();
 +    if (value.is_array()) for (const auto & part : value) {
 +        if (!part.is_object() || !part.contains("text") || !part.at("text").is_string()) continue;
-+        auto t = trim(part.at("text").template get_ref<const std::string &>());
-+        if (!t.empty()) return t;
++        auto t = part.at("text").template get<std::string>();
++        if (!trim(t).empty()) return t;
 +    }
 +    return {};
 +}
@@ -38,7 +39,8 @@ index 0000000..f419633
 +        if (!msg.is_object() || !msg.contains("role")) continue;
 +        const auto & role = msg.at("role");
 +        if (role != "user" && role != "system" && role != "developer") continue;
-+        auto text = msg.contains("content") ? first_text(msg.at("content")) : std::string_view{};
++        const auto raw = msg.contains("content") ? first_text(msg.at("content")) : std::string{};
++        const auto text = trim(raw);
 +        if (role == "user") {
 +            // Never attribute an old suggestion in history to the current request.
 +            suggestion = starts(text,"[SUGGESTION MODE: Suggest what the user might naturally type next.]") ||

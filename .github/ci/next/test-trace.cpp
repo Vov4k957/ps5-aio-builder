@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "ps5lm-trace.hpp"
-#include <nlohmann/json.hpp>
+#include "json.h"
+#include "ggml.h"
+#include <cstdlib>
 #include <cassert>
 #include <iostream>
 #include <list>
-using json = nlohmann::ordered_json;
+// Use the server JSON wrapper and its real parser. Only the ggml fatal
+// assertion handler is replaced so the host test needs no GPU backend.
+extern "C" void ggml_abort(const char *, int, const char *, ...) { std::abort(); }
+using json = common_json;
 using namespace std::string_view_literals;
 
 struct Tokens {
@@ -53,6 +58,11 @@ int main() {
     assert(classify(R"({"messages":[{"role":"tool","content":"[SUGGESTION MODE: Suggest what the user might naturally type next.]"}]})")=="unclassified");
     assert(classify(R"({"messages":[null,{"role":"user","content":null}]})")=="unclassified");
     assert(classify("{}")=="unknown");
+    assert(classify(R"({"messages":[{"role":"developer","content":[{"text":"  \n "},{"text":false},{"text":"  You are now acting as the managed memory extraction subagent."}]}]})")=="memory_hint");
+    assert(classify(R"({"messages":[{"role":"user","content":[{"text":"  "},{"text":"private"},{"text":"[SUGGESTION MODE: Suggest what the user might naturally type next.]"}]}]})")=="unclassified");
+    assert(classify(R"({"messages":[{"role":"system","content":"You are now acting as the managed memory extraction subagent."},{"role":"user","content":"  [SUGGESTION MODE: Suggest what the user might naturally type next.]"}]})")=="ambiguous");
+    const auto large=std::string(R"({"messages":[{"role":"user","content":")")+std::string(131072,'a')+R"("}]})";
+    assert(classify(large.c_str())=="unclassified");
     std::string why;
     const Prompt empty={{0,0}};
     assert(observe(empty,{100,0},{{{{100,24}}}},&why)==-1 && why=="below_25pct");
