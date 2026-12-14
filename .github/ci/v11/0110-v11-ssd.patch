@@ -1,0 +1,868 @@
+diff --git a/common/common.h b/common/common.h
+index 39e8c54..4de2cdc 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -10,6 +10,7 @@
+ 
+ #include <array>
+ #include <list>
++#include <memory>
+ #include <set>
+ #include <sstream>
+ #include <string>
+@@ -1357,7 +1358,9 @@ struct common_no_init_allocator : std::allocator<T> {
+ // sequence state data, filled by llama_state_seq_get_data_ext()
+ using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+ 
++namespace ps5lm_ssd { struct Ticket; }
+ struct common_prompt_checkpoint {
++    std::shared_ptr<ps5lm_ssd::Ticket> ssd11;
+     int64_t n_tokens;
+ 
+     // never evict this checkpoint while processing a prompt: the one at the first user
+diff --git a/tools/server/ps5lm-ssd.hpp b/tools/server/ps5lm-ssd.hpp
+new file mode 100644
+index 0000000..238016e
+--- /dev/null
++++ b/tools/server/ps5lm-ssd.hpp
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: MIT
++// Per-cache immutable files. Only metadata follows server_prompt::clone().
++// No .chk payload is copied when the KV sequence changes owners.
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <list>
++#include <chrono>
++#include <iterator>
++#include <memory>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace ps5lm_ssd {
++// Publish the base state and both appendices together. Leave the old slot
++// untouched if writing the state, either appendix, or the rename fails.
++struct SlotWrite {
++    const std::string target, temp;
++    explicit SlotWrite(const std::string &path) :
++        target(path), temp(path+".v11-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".part") {}
++    bool publish() const { return std::rename(temp.c_str(),target.c_str()) == 0; }
++    ~SlotWrite() { std::remove(temp.c_str()); }
++};
++struct Ticket {
++    std::string path;
++    std::shared_ptr<std::atomic<size_t>> meter;
++    size_t sizes[3] = {};
++    uint64_t hash = 0;
++    std::atomic<int> state{0}; // pending, published (+1), invalid (-1)
++    size_t bytes() const { return sizes[0]+sizes[1]+sizes[2]; }
++    ~Ticket() {
++        if (meter) {
++            std::remove(path.c_str());
++            meter->fetch_sub(bytes());
++        }
++    }
++};
++inline uint64_t checksum(uint64_t h, const unsigned char *p, size_t n) {
++    for (size_t i=0;i<n;++i) h = (h ^ p[i]) * UINT64_C(1099511628211);
++    return h;
++}
++template<class V> bool transfer(FILE *f,V &v,bool reading,uint64_t &hash) {
++    if (v.empty()) return true;
++    if (reading ? std::fread(v.data(),1,v.size(),f)!=v.size()
++                : std::fwrite(v.data(),1,v.size(),f)!=v.size()) return false;
++    hash=checksum(hash,v.data(),v.size());
++    return true;
++}
++template<class C> bool io(const std::shared_ptr<Ticket>& t,C &c,bool read) {
++    std::string path=read?t->path:t->path+".part";
++    FILE *f=std::fopen(path.c_str(),read?"rb":"wb");
++    if (!f) return false;
++    uint64_t h=UINT64_C(14695981039346656037);
++    bool ok=transfer(f,c.data_tgt,read,h) && transfer(f,c.data_dft,read,h) && transfer(f,c.data_spec,read,h);
++    if (read) ok=ok && h==t->hash && std::fgetc(f)==EOF && !std::ferror(f);
++    if (std::fclose(f)) ok=false;
++    if (!read) {
++        if (!ok || std::rename(path.c_str(),t->path.c_str())!=0) {
++            std::remove(path.c_str());
++            return false;
++        }
++        t->hash=h;
++    }
++    return ok;
++}
++// One producer (the server loop), one outstanding writer. Drain before
++// capturing the next tensor so there is no queue of full snapshots.
++struct Writer {
++    std::shared_ptr<std::atomic<size_t>> meter=std::make_shared<std::atomic<size_t>>(0);
++    std::thread worker;
++    void finish(){ if(worker.joinable())worker.join(); }
++    ~Writer(){ finish(); }
++    size_t bytes() const {return meter->load();}
++    template<class C> bool post(C &cp,const std::string &path) {
++        finish();
++        if (cp.data_tgt.empty() || cp.ssd11) return false;
++        try {
++            auto t=std::make_shared<Ticket>();
++            t->path=path;
++            t->sizes[0]=cp.data_tgt.size();
++            t->sizes[1]=cp.data_dft.size();
++            t->sizes[2]=cp.data_spec.size();
++            t->meter=meter;
++            meter->fetch_add(t->bytes());
++            auto buf=std::make_shared<C>();
++            buf->data_tgt.swap(cp.data_tgt);
++            buf->data_dft.swap(cp.data_dft);
++            buf->data_spec.swap(cp.data_spec);
++            cp.ssd11=t;
++            auto run=[buf,t] {
++                bool ok=false;
++                try {ok=io(t,*buf,false);} catch (...) {}
++                t->state.store(ok?1:-1);
++                if (!ok) std::fprintf(stderr,"PS5LM V11 checkpoint write failed: %s\n", t->path.c_str());
++            };
++            try { worker=std::thread(run); } catch (...) { run(); }
++            return t->state.load()>=0;
++        } catch (...) { return false; }
++    }
++    template<class C> std::shared_ptr<const C> read(std::shared_ptr<const C> index) {
++        if (!index || !index->ssd11) return index;
++        finish();
++        auto t=index->ssd11;
++        if (t->state.load()!=1) return {};
++        try {
++            auto temp=std::make_shared<C>();
++            temp->n_tokens=index->n_tokens; temp->id_task=index->id_task;
++            temp->pos_min=index->pos_min; temp->pos_max=index->pos_max;
++            temp->pinned=index->pinned;
++            temp->data_tgt.resize(t->sizes[0]);
++            temp->data_dft.resize(t->sizes[1]);
++            temp->data_spec.resize(t->sizes[2]);
++            if (io(t,*temp,true)) return temp;
++            t->state.store(-1);
++        } catch (...) {}
++        return {};
++    }
++};
++template<class P> bool indexed(const P &points){
++    return !points.empty() && std::all_of(points.begin(),points.end(),[](const auto &p){return bool(p->ssd11);});
++}
++inline bool fits(size_t used, size_t incoming, size_t limit) {
++    return !limit || (used<=limit && incoming<=limit-used);
++}
++template<class P> void prune_failed(P &points) {
++    points.remove_if([](const auto &p){ return p->ssd11 && p->ssd11->state.load()<0; });
++}
++template<class P> void trim(P &points,size_t limit,int64_t prompt_end,int64_t resume=0) {
++    prune_failed(points);
++    while (points.size()>limit) {
++        auto pre=points.end();
++        for(auto it=points.begin();it!=points.end();++it) if((*it)->n_tokens<=prompt_end) pre=it;
++        auto victim=points.end();
++        int64_t closest=INT64_MAX;
++        // Protect the system boundary, the pre-generation point and the newest
++        // point. Thin dense clusters before dropping well-spaced older points.
++        for(auto i=points.begin();i!=points.end();++i) {
++            auto next=std::next(i);
++            if(i==pre || next==points.end() || (*i)->pinned || (*i)->n_tokens==resume) continue;
++            const auto distance=(*next)->n_tokens-(*i)->n_tokens;
++            if(distance<closest){closest=distance; victim=i;}
++        }
++        if(victim==points.end()) {
++            // With a small cap, prefer the latest resume and prompt tail.
++            victim=std::find_if(points.begin(),points.end(),[&](const auto &p){
++                return p!=points.back() && p->n_tokens!=resume && (pre==points.end() || p!=*pre);
++            });
++            if(victim==points.end()) victim=points.begin();
++        }
++        points.erase(victim);
++    }
++}
++struct Plan {
++    int64_t first,tail,step,origin,gap;
++    bool at(int64_t n) const {
++        return n>origin && (n==first || n==tail ||
++               (step>0 && n>first && n<=tail-gap && (n-std::max(origin,first))%step==0));
++    }
++};
++inline Plan plan(int64_t first,int64_t tail,int64_t gap,int64_t stride,int64_t origin,int limit,bool resumed) {
++    if (limit<=2 || tail<=origin) return {limit>1?first:0,tail,0,origin,gap};
++    first=resumed && first>origin ? first:origin;
++    stride=std::max<int64_t>(1,stride);
++    const auto slots=std::max(1,limit-(first>origin?1:0));
++    const auto raw=std::max(gap,(tail-first+slots-1)/slots);
++    return {first,tail,((raw+stride-1)/stride)*stride,origin,gap};
++}
++} // namespace ps5lm_ssd
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index dba8c68..68409e7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -575,6 +575,7 @@ struct server_batch {
+ 
+ struct server_slot {
+     int id;
++    int64_t resume11 = 0; // aligned prefix for this request, not shared with parked prompts
+ 
+     llama_context * ctx_tgt = nullptr;
+     llama_context * ctx_dft = nullptr;
+@@ -1577,8 +1578,8 @@ private:
+         const bool is_resume = sleeping;
+ 
+         params_base = params;
+-        if (params_base.n_ctx_checkpoints > 2) {
+-            params_base.n_ctx_checkpoints = 2;
++        if (params_base.n_ctx_checkpoints > 16) {
++            params_base.n_ctx_checkpoints = 16;
+         }
+         const auto output_limits = server_output_limits(params_base);
+         params_base.n_outputs_max = output_limits.total;
+@@ -2032,6 +2033,12 @@ private:
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` or `--cache-disk DIR` to enable it\n");
+         }
+ 
++        if (!disk_points11()) {
++            params_base.n_ctx_checkpoints = std::min<int32_t>(2, params_base.n_ctx_checkpoints);
++        }
++        SRV_INF("V11 checkpoint storage=%s cap=%d min_step=%d\n",
++            disk_points11() ? "SSD" : "RAM", params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
++
+         // the system/tools prefix cache, independent of the prompt cache: it survives restarts
+         if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
+             sys_cache = std::make_unique<server_sys_cache>(
+@@ -3226,47 +3233,71 @@ private:
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
++    bool disk_points11() const {
++        return !ctx_dft && prompt_cache && !prompt_cache->disk_disabled && params_base.n_ctx_checkpoints>0;
++    }
++
++    using ref11 = std::shared_ptr<const common_prompt_checkpoint>;
++    ref11 open_point11(const ref11 &cp) const {
++        if (!cp || !cp->ssd11) return cp;
++        const auto start=ggml_time_us();
++        auto temp=prompt_cache->writer11.read(cp);
++        if (temp) {
++            SRV_INF("V11 SSD restored one checkpoint n=%lld %.1f MiB in %.1f ms\n",
++                    (long long)cp->n_tokens, cp->ssd11->bytes()/1048576.0, (ggml_time_us()-start)/1000.0);
++        } else {
++            SRV_WRN("V11 cannot read checkpoint at %lld, trying earlier prefix\n",(long long)cp->n_tokens);
++        }
++        return temp;
++    }
++
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
+         const int id_task = slot.task->id;
+ 
+-        // evict checkpoints within min-step of a previous checkpoint, unless they were
+-        // created by the current task
+-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
+-        int64_t last = -1;
+-        for (auto it = slot.prompt.checkpoints.begin();
+-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
+-                it != slot.prompt.checkpoints.end(); ) {
+-            const auto & cur = **it;
+-            if (cur.id_task != id_task && !cur.pinned && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++        const bool disk11=disk_points11();
++        if (disk11) {
++            prompt_cache->writer11.finish();
++            ps5lm_ssd::prune_failed(slot.prompt.checkpoints);
++        } else {
++            // evict checkpoints within min-step of a previous checkpoint, unless they were
++            // created by the current task
++            // only when the list is full, otherwise short prompts keep just the oldest checkpoint
++            int64_t last = -1;
++            for (auto it = slot.prompt.checkpoints.begin();
++                    slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
++                    it != slot.prompt.checkpoints.end(); ) {
++                const auto & cur = **it;
++                if (cur.id_task != id_task && !cur.pinned && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
++                    SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-                it = slot.prompt.checkpoints.erase(it);
+-                continue;
++                    it = slot.prompt.checkpoints.erase(it);
++                    continue;
++                }
++
++                last = cur.n_tokens;
++                ++it;
+             }
+ 
+-            last = cur.n_tokens;
+-            ++it;
+-        }
++            while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
++                // make room for the new checkpoint, if needed
++                auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
++                        [](const auto & ckpt) { return !ckpt->pinned; });
++                if (it == slot.prompt.checkpoints.end()) {
++                    // only the pinned system/tools boundary is left, it is the point of this list
++                    break;
++                }
++                const auto & cur = **it;
+ 
+-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+-            // make room for the new checkpoint, if needed
+-            auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+-                    [](const auto & ckpt) { return !ckpt->pinned; });
+-            if (it == slot.prompt.checkpoints.end()) {
+-                // only the pinned system/tools boundary is left, it is the point of this list
+-                break;
+-            }
+-            const auto & cur = **it;
++                SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++                slot.prompt.checkpoints.erase(it);
++            }
+ 
+-            slot.prompt.checkpoints.erase(it);
+         }
+-
+-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+-        {
++        // Keep the existing SSD index until its replacement has been published.
++        if (!disk11) {
+             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                 if ((*it)->n_tokens == n_tokens_new) {
+@@ -3294,13 +3325,6 @@ private:
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+ 
+-        slot.prompt.checkpoints.push_back(std::move(ckpt));
+-
+-        SLT_WRN(slot,
+-                "V10 created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+-
+         // the state here covers exactly [0, n_tokens_start): keep it on disk so a restart
+         // can start a new conversation from the same system/tools prefix
+         const auto first_user_pos = slot.task ? slot.task->params.message_spans.first_user_message_pos() : -1;
+@@ -3316,6 +3340,33 @@ private:
+                 sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
+             }
+         }
++
++        const auto bytes11=cur.size();
++        if (disk11 && !prompt_cache->queue_checkpoint11(cur)) {
++            SLT_WRN(slot, "V11 SSD checkpoint skipped n=%lld, check disk space\n", (long long)cur.n_tokens);
++            return;
++        }
++        auto &points11=slot.prompt.checkpoints;
++        if (disk11) {
++            const auto same=[&](const auto &p){ return p->n_tokens==cur.n_tokens; };
++            if (points11.size()>=(size_t)params_base.n_ctx_checkpoints ||
++                    std::any_of(points11.begin(),points11.end(),same)) {
++                prompt_cache->writer11.finish();
++                if (cur.ssd11->state.load()!=1) return;
++                points11.remove_if(same);
++            }
++        }
++        const auto position11=std::find_if(points11.begin(),points11.end(),
++            [&](const auto &other){return other->n_tokens>cur.n_tokens;});
++        points11.insert(position11,ckpt);
++        if (disk11) {
++            ps5lm_ssd::trim(points11,(size_t)params_base.n_ctx_checkpoints,
++                            slot.task ? (int64_t)slot.task->n_tokens() : cur.n_tokens,slot.resume11);
++        }
++        SLT_INF(slot, "V11 %s checkpoint %zu/%d n=%lld %.3f MiB\n",
++            disk11 ? "queued SSD" : "RAM",points11.size(),params_base.n_ctx_checkpoints,
++            (long long)cur.n_tokens,(double)bytes11/1048576.0);
++
+     }
+ 
+     // checkpoints are appended to the slot save file, after the llama state payload
+@@ -3335,10 +3386,10 @@ private:
+     static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read) {
+         uint64_t n = 0;
+         // check the size against the bytes left in the file before allocating, the size field may be corrupted
+-        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
++        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n_read > n_avail || n > n_avail - n_read) {
+             return false;
+         }
+-        buf.resize(n);
++        try { buf.resize(n); } catch (...) { return false; }
+         return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
+     }
+ 
+@@ -3362,19 +3413,28 @@ private:
+         if (slot.prompt.checkpoints.empty()) {
+             return true;
+         }
+-        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
++        std::ofstream ofs(filepath, std::ios::binary | std::ios::in | std::ios::ate);
+         if (!ofs) {
+             SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+             return false;
+         }
+         const uint32_t magic   = SLOT_CKPT_MAGIC;
+         const uint32_t version = SLOT_CKPT_VERSION;
+-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
++        uint32_t count = 0;
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+         ckpt_write(ofs, &version, sizeof(version), n_written);
++        const auto count_at=ofs.tellp();
+         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+         for (const auto & ckpt : slot.prompt.checkpoints) {
+-            const auto & cur = *ckpt;
++            // Hibernation is self-contained, never serialize a transient path.
++            auto materialized11=open_point11(ckpt);
++            if (!materialized11) {
++                // A missing optional snapshot must not prevent saving a valid KV.
++                SLT_WRN(slot, "%s", "V11 omitting unavailable checkpoint from slot\n");
++                continue;
++            }
++            ++count;
++            const auto & cur = *materialized11;
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+@@ -3382,7 +3442,9 @@ private:
+             ckpt_write_buf(ofs, cur.data_dft,  n_written);
+             ckpt_write_buf(ofs, cur.data_spec, n_written);
+         }
+-        ofs.flush();
++        ofs.seekp(count_at);
++        ofs.write(reinterpret_cast<const char *>(&count),sizeof(count));
++        ofs.close();
+         if (!ofs) {
+             SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
+             return false;
+@@ -3413,14 +3475,30 @@ private:
+             return 0;
+         }
+         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
++        // Preserve the v10 layout. When lowering the cap, skip payloads in place
++        // and keep both endpoints (only the tail when the cap is one).
++        const uint32_t cap=std::min(count,(uint32_t)std::max(0,params_base.n_ctx_checkpoints));
++        uint32_t selected=0;
+         for (uint32_t i = 0; i < count; ++i) {
++            if (disk_points11()) prompt_cache->writer11.finish();
+             auto ckpt = std::make_shared<common_prompt_checkpoint>();
+             auto & cur = *ckpt;
+             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
+                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
+-                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
+-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
++                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read)) return 0;
++            const uint32_t wanted=cap<=1 ? count-1 : (uint32_t)((uint64_t)selected*(count-1)/(cap-1));
++            if (!cap || i!=wanted) {
++                for (int j=0;j<3;++j) {
++                    uint64_t len=0;
++                    if (!ckpt_read(ifs,&len,sizeof(len),n_read) || n_read>n_avail || len>n_avail-n_read ||
++                        !ifs.seekg((std::streamoff)len,std::ios::cur)) return 0;
++                    n_read+=len;
++                }
++                continue;
++            }
++            ++selected;
++            if (!ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
+                 !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
+                 !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
+                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+@@ -3431,13 +3509,15 @@ private:
+                 SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                 return 0;
+             }
+-            if (params_base.n_ctx_checkpoints == 2 && checkpoints.size() == 2) {
+-                checkpoints.pop_back();
++            if (disk_points11() && !prompt_cache->queue_checkpoint11(cur)) {
++                SLT_WRN(slot,"V11 could not import checkpoint %u from saved slot\n",i);
++                continue;
+             }
+             checkpoints.push_back(std::move(ckpt));
+-            if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
+-                checkpoints.pop_front();
+-            }
++        }
++        if (disk_points11()) {
++            prompt_cache->writer11.finish();
++            ps5lm_ssd::prune_failed(checkpoints);
+         }
+         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
+         if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
+@@ -3484,7 +3564,7 @@ private:
+         ckpt_write(ofs, &version, sizeof(version), n_written);
+         ckpt_write_buf(ofs, data_dft,  n_written);
+         ckpt_write_buf(ofs, data_spec, n_written);
+-        ofs.flush();
++        ofs.close();
+         if (!ofs) {
+             SLT_WRN(slot, "failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
+             return false;
+@@ -3813,8 +3893,9 @@ private:
+                     }
+ 
+                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
++                    const ps5lm_ssd::SlotWrite staged11(filepath);
+                     const size_t nwrite = llama_state_seq_save_file(
+-                        ctx_tgt, filepath.c_str(), slot->id,
++                        ctx_tgt, staged11.temp.c_str(), slot->id,
+                         reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+                     if (nwrite == 0) {
+                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
+@@ -3822,17 +3903,21 @@ private:
+                     }
+ 
+                     size_t nwrite_ckpt = 0;
+-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
++                    if (!save_slot_checkpoints(staged11.temp, *slot, nwrite_ckpt)) {
+                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
+                         break;
+                     }
+ 
+                     size_t nwrite_dft = 0;
+-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
++                    if (!save_slot_draft(staged11.temp, *slot, nwrite_dft)) {
+                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                         break;
+                     }
+ 
++                    if (!staged11.publish()) {
++                        send_error(task, "Unable to publish slot, previous save preserved", ERROR_TYPE_SERVER);
++                        break;
++                    }
+                     const int64_t t_end = ggml_time_us();
+                     const double t_save_ms = (t_end - t_start) / 1000.0;
+ 
+@@ -4433,6 +4518,7 @@ private:
+ 
+                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
+ 
++                slot.prompt.checkpoints.clear(); // shifted positions invalidate all prefix snapshots
+                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
+                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+ 
+@@ -4594,6 +4680,26 @@ private:
+ 
+         // update the batch with the sampled/drafted tokens
+         iterate(generating, [&](server_slot & slot) {
++            if (disk_points11() && params_base.n_ctx_checkpoints>2 &&
++                slot.task->type==SERVER_TASK_TYPE_COMPLETION && !slot.task->n_tokens_shared &&
++                !slot.task->tokens.has_mtmd && llama_model_is_hybrid(model_tgt) &&
++                slot.task->params.cache_prompt) {
++                const int64_t here=slot.prompt.n_tokens();
++                const int64_t gap=std::max<int64_t>(256,params_base.checkpoint_min_step);
++                const auto &points=slot.prompt.checkpoints;
++                const int64_t last=points.empty()?0:points.back()->n_tokens;
++                if (here >= (int64_t)slot.task->n_tokens()+gap && here >= last+gap) {
++                    const auto mem=llama_get_memory(ctx_tgt);
++                    llama_pos origin=0;
++                    const auto stride=llama_ps5lm_checkpoint_stride(mem,slot.id,&origin);
++                    if (stride>0 && here>origin && (here-origin)%stride==0 &&
++                        slot.prompt.tokens.pos_next()==here &&
++                        llama_memory_seq_pos_min(mem,slot.id)==here-1 &&
++                        llama_memory_seq_pos_max(mem,slot.id)==here-1) {
++                        create_checkpoint(slot,0,(llama_pos)(here-1),(llama_pos)(here-1));
++                    }
++                }
++            }
+             slot.handle_last_sampled_token(batch);
+         });
+ 
+@@ -4874,13 +4980,20 @@ private:
+ 
+                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+ 
+-                                if (reuse.ckpt) {
+-                                    const auto & cur = *reuse.ckpt;
++                                ref11 read11;
++                                while (reuse.ckpt) {
++                                    read11=open_point11(reuse.ckpt);
++                                    if (read11) break;
++                                    slot.prompt.checkpoints.remove(reuse.ckpt);
++                                    reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
++                                }
++                                if (read11) {
++                                    const auto & cur = *read11;
+ 
+                                     // restore the context checkpoint
+                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+-                                        if (cur.id_task != -1) {
++                                        if (cur.id_task != -1 && !reuse.ckpt->ssd11) {
+                                             GGML_ABORT("failed to restore context checkpoint\n");
+                                         }
+                                         // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
+@@ -4890,7 +5003,7 @@ private:
+                                         // restore the draft's speculative state
+                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+ 
+-                                        SLT_WRN(slot, "V10 restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
++                                        SLT_WRN(slot, "V11 restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                     }
+                                 }
+ 
+@@ -5095,8 +5208,17 @@ private:
+                             slot.stats.n_prompt_processed == 0 && !slot.task->n_tokens_shared &&
+                             slot.task->type == SERVER_TASK_TYPE_COMPLETION && n_swa_reuse == 0) {
+                             while (!points.empty()) {
+-                                const auto & cp = *points.back();
+-                                const auto n = cp.n_tokens;
++                                const auto & meta11 = *points.back();
++                                const auto n = meta11.n_tokens;
++                                if (n <= 0 || n > p0 || n >= (int64_t)slot.task->n_tokens() ||
++                                    n > (int64_t)slot.prompt.n_tokens() || meta11.pos_max != n-1 ||
++                                    meta11.pos_min != meta11.pos_max || slot.prompt.tokens.pos_next(n)!=n) {
++                                    points.pop_back();
++                                    continue;
++                                }
++                                auto read11=open_point11(points.back());
++                                if (!read11) { points.pop_back(); continue; }
++                                const auto & cp = *read11;
+                                 if (n > 0 && n <= p0 && n < (int64_t)slot.task->n_tokens() &&
+                                     n <= (int64_t)slot.prompt.n_tokens() && !cp.data_tgt.empty() &&
+                                     cp.pos_max == n - 1 && cp.pos_min == cp.pos_max &&
+@@ -5173,7 +5295,7 @@ private:
+ 
+                     // V10: one pin at the reusable prefix, one just before decoding.
+                     // A cold prompt has no prefix. Split a sufficiently long one near its midpoint.
+-                    const bool pin9 = do_checkpoint && params_base.n_ctx_checkpoints == 2 &&
++                    const bool pin9 = do_checkpoint && (disk_points11() || params_base.n_ctx_checkpoints == 2) &&
+                         !ctx_dft && !input_tokens.has_mtmd && !slot.task->n_tokens_shared &&
+                         n_swa_reuse == 0 && llama_model_is_hybrid(model_tgt);
+                     const int64_t total9 = (int64_t)slot.task->n_tokens();
+@@ -5182,17 +5304,21 @@ private:
+                     const uint32_t stride10 = pin9 ? llama_ps5lm_checkpoint_stride(llama_get_memory(ctx_tgt), slot.id, &origin10) : 1;
+                     const auto pins10 = ps5lm_v10::schedule(total9, cached9, n_batch,
+                         std::max<int64_t>(1, params_base.checkpoint_min_step), stride10, origin10);
+-                    const int64_t first9 = pins10.first, tail9 = pins10.tail;
++                    const auto plan11=ps5lm_ssd::plan(pins10.first,pins10.tail,
++                        std::max<int64_t>(1,params_base.checkpoint_min_step),stride10,origin10,
++                        params_base.n_ctx_checkpoints,cached9>0);
++                    const int64_t first9=plan11.first, tail9=plan11.tail;
++                    slot.resume11=pin9 && cached9>0 ? first9 : 0;
+                     if (pin9 && (stride10 > 1 || tail9 > 0)) {
+                         // Called before this slot appends any new tokens to the batch.
+                         // The standard last-user and ubatch offsets must not evict either pin.
+                         do_checkpoint = false;
+                         const int64_t here = (int64_t)slot.prompt.n_tokens();
+-                        if (here > 0 && (here == first9 || here == tail9)) {
++                        if (plan11.at(here)) {
+                             const auto lo = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                             const auto hi = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                             auto & points = slot.prompt.checkpoints;
+-                            const char * role = here == tail9 ? "pre-generation" : (cached9 > 0 ? "resume" : "midpoint");
++                            const char * role = here == tail9 ? "pre-generation" : (cached9 > 0 && here==first9 ? "resume" : "interior");
+                             if (lo == hi && hi == here - 1 && slot.prompt.tokens.pos_next() == here) {
+                                 // Prefer a valid, already restored snapshot over an identical copy.
+                                 // When both roles coincide, retain one older point if available.
+@@ -5200,9 +5326,9 @@ private:
+                                 for (auto it = points.begin(); it != points.end();) {
+                                     const auto & p = **it;
+                                     const bool same = p.n_tokens == here;
+-                                    const bool older = here == tail9 && p.n_tokens < here &&
+-                                        (first9 == here || first9 == 0 || p.n_tokens == first9);
+-                                    if (p.n_tokens <= 0 || p.data_tgt.empty() || p.pos_min != p.pos_max ||
++                                    const bool older = (disk_points11() && p.n_tokens < here) || (here == tail9 && p.n_tokens < here &&
++                                        (first9 == here || first9 == 0 || p.n_tokens == first9));
++                                    if (p.n_tokens <= 0 || (p.ssd11 ? p.ssd11->state.load()<0 : p.data_tgt.empty()) || p.pos_min != p.pos_max ||
+                                         p.pos_max != p.n_tokens - 1 || (!same && !older) || (same && existing)) {
+                                         it = points.erase(it);
+                                     } else {
+@@ -5212,12 +5338,12 @@ private:
+                                 }
+                                 if (!existing) {
+                                     // Never allocate the third snapshot, even transiently on a normal turn.
+-                                    while (points.size() >= 2) {
++                                    while (!disk_points11() && points.size() >= 2) {
+                                         points.pop_back();
+                                     }
+                                     create_checkpoint(slot, 0, lo, hi);
+                                 }
+-                                SLT_WRN(slot, "V10 pin %s n=%d reused=%d count=%zu stride=%u origin=%d\n",
++                                SLT_WRN(slot, "V11 pin %s n=%d reused=%d count=%zu stride=%u origin=%d\n",
+                                     role, (int)here, (int)existing, points.size(), (unsigned)stride10, (int)origin10);
+                             } else {
+                                 SLT_WRN(slot, "V10 skipped %s n=%d memory=[%d,%d]\n", role, (int)here, (int)lo, (int)hi);
+@@ -5360,8 +5486,7 @@ private:
+                             break;
+                         }
+ 
+-                        if (pin9 && ((int64_t)slot.prompt.n_tokens() == first9 ||
+-                                     (int64_t)slot.prompt.n_tokens() == tail9)) {
++                        if (pin9 && plan11.at((int64_t)slot.prompt.n_tokens())) {
+                             break;
+                         }
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index be7ad6a..76af187 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -49,6 +49,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
+         checkpoints.rend(),
+         [&](const auto & ckpt) {
+             const auto & cur = *ckpt;
++            if (cur.ssd11 && cur.ssd11->state.load() < 0) return false;
+             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
+             SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
+             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
+@@ -515,7 +516,7 @@ size_t server_prompt_cache::ram_size() const {
+ }
+ 
+ size_t server_prompt_cache::disk_size() const {
+-    size_t res = 0;
++    size_t res = writer11.bytes();
+ 
+     for (const auto & state : states) {
+         res += state.disk_size();
+@@ -779,7 +780,7 @@ void server_prompt_cache::evict_disk_for(size_t incoming_bytes) {
+         return;
+     }
+     size_t cur_disk = disk_size();
+-    while (cur_disk + incoming_bytes > limit_disk_size) {
++    while (!ps5lm_ssd::fits(cur_disk, incoming_bytes, limit_disk_size)) {
+         auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
+             return s.on_disk();
+         });
+@@ -791,7 +792,7 @@ void server_prompt_cache::evict_disk_for(size_t incoming_bytes) {
+                 evicted / (1024.0 * 1024.0));
+         remove_disk_file(*it);
+         states.erase(it);
+-        cur_disk = cur_disk >= evicted ? cur_disk - evicted : 0;
++        cur_disk = disk_size();
+     }
+ }
+ 
+@@ -830,17 +831,29 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes) {
+     return true;
+ }
+ 
++bool server_prompt_cache::queue_checkpoint11(common_prompt_checkpoint & cp) {
++    const size_t n = cp.data_tgt.size()+cp.data_dft.size()+cp.data_spec.size();
++    if (disk_disabled || n == 0 || !ps5lm_ssd::fits(0,n,limit_disk_size)) return false;
++    writer11.finish();
++    evict_disk_for(n);
++    if (!ps5lm_ssd::fits(disk_size(), n, limit_disk_size) || !ensure_disk_free_space(n)) return false;
++    const auto path=(std::filesystem::path(disk_dir) /
++        ("ps5lm_ckpt_v11_"+std::to_string(next_disk_id++)+".chk")).string();
++    return writer11.post(cp,path);
++}
++
+ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state) {
+     if (disk_disabled || state.on_disk()) {
+         return false;
+     }
+-    const size_t ckpt_est = estimate_checkpoints_bytes(state.prompt.checkpoints);
++    const bool indexed11 = ps5lm_ssd::indexed(state.prompt.checkpoints);
++    const size_t ckpt_est = indexed11 ? 0 : estimate_checkpoints_bytes(state.prompt.checkpoints);
+     const size_t total = state.data.size() + 28 + ckpt_est;
+     if (limit_disk_size > 0 && total > limit_disk_size) {
+         return false;
+     }
+     evict_disk_for(total);
+-    if (!ensure_disk_free_space(total)) {
++    if (!ps5lm_ssd::fits(disk_size(), total, limit_disk_size) || !ensure_disk_free_space(total)) {
+         return false;
+     }
+     const uint64_t fid = next_disk_id++;
+@@ -853,7 +866,7 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+     std::string ckpt_path;
+     size_t ckpt_bytes = 0;
+     uint64_t ckpt_hash = 0;
+-    if (!state.prompt.checkpoints.empty()) {
++    if (!indexed11 && !state.prompt.checkpoints.empty()) {
+         ckpt_path = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".chk")).string();
+         if (!write_checkpoints_file(ckpt_path, state.prompt.checkpoints, &ckpt_bytes, &ckpt_hash)) {
+             std::remove(path.c_str());
+@@ -875,7 +888,7 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+     state.data.main.shrink_to_fit();
+     state.data.drft.clear();
+     state.data.drft.shrink_to_fit();
+-    state.prompt.checkpoints.clear();
++    if (!indexed11) state.prompt.checkpoints.clear();
+     SRV_TRC(" - spilled prompt cache state to disk: %s (%.3f MiB)\n",
+             path.c_str(), state.disk_size() / (1024.0 * 1024.0));
+     return true;
+@@ -1014,7 +1027,9 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+         }
+     }
+ 
+-    const size_t ckpts_est = estimate_checkpoints_bytes(prompt.checkpoints);
++    writer11.finish();
++    const bool indexed11 = ps5lm_ssd::indexed(prompt.checkpoints);
++    const size_t ckpts_est = indexed11 ? 0 : estimate_checkpoints_bytes(prompt.checkpoints);
+     const size_t total_est = cur_size + 4096 + ckpts_est;
+     if (disk_disabled || (limit_disk_size > 0 && total_est > limit_disk_size)) {
+         return false;
+@@ -1039,7 +1054,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     }
+ 
+     evict_disk_for(total_est);
+-    if (!ensure_disk_free_space(total_est)) {
++    if (!ps5lm_ssd::fits(disk_size(), total_est, limit_disk_size) || !ensure_disk_free_space(total_est)) {
+         return false;
+     }
+ 
+@@ -1097,7 +1112,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     std::string path_chk;
+     size_t wrote_chk = 0;
+     uint64_t hash_chk = 0;
+-    if (!prompt.checkpoints.empty()) {
++    if (!indexed11 && !prompt.checkpoints.empty()) {
+         path_chk = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".chk")).string();
+         if (!write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk)) {
+             std::remove(path_tgt.c_str());
+@@ -1112,7 +1127,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     states.push_back({
+         /*.prompt =*/ {
+             /*.tokens      =*/ prompt.tokens.clone(),
+-            /*.checkpoints =*/ {},
++            /*.checkpoints =*/ indexed11 ? prompt.checkpoints : decltype(prompt.checkpoints){},
+             /*.lora        =*/ prompt.lora,
+         },
+         /*.data              =*/ {},
+@@ -1354,6 +1369,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+         }
+ 
+         prompt = std::move(it_best->prompt);
++        if (ps5lm_ssd::indexed(prompt.checkpoints)) {
++            SRV_INF("V11 restored index of %zu SSD checkpoints, payload reads deferred\n",prompt.checkpoints.size());
++        }
+         if (!loaded_ckpts.empty()) {
+             prompt.checkpoints = std::move(loaded_ckpts);
+         }
+@@ -1400,7 +1418,7 @@ void server_prompt_cache::update() {
+                     evicted / (1024.0 * 1024.0));
+             remove_disk_file(*it);
+             states.erase(it);
+-            cur_disk = cur_disk >= evicted ? cur_disk - evicted : 0;
++            cur_disk = disk_size();
+         }
+     }
+ 
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index af1fe8e..52a9006 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -2,6 +2,7 @@
+ 
+ #include "server-common.h"
+ #include "server-task.h"
++#include "ps5lm-ssd.hpp"
+ 
+ #include <filesystem>
+ #include <list>
+@@ -123,6 +124,8 @@ struct server_prompt_cache {
+     size_t limit_disk_size = 0;
+     bool   disk_disabled = true;
+     uint64_t next_disk_id = 1;
++    ps5lm_ssd::Writer writer11;
++    bool queue_checkpoint11(common_prompt_checkpoint & cp);
+ 
+     size_t size() const;
+     size_t ram_size() const;

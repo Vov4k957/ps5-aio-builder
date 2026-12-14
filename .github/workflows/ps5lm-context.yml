@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V10 - package GGUF and aligned checkpoints
+name: PS5LM PPSA99575 V11 - SSD checkpoints and config menu
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -694,6 +694,24 @@ jobs:
           if grep -F '/data/PS5LM/models' ps5/app/{main.cpp,stats.cpp,settings.hpp,dashboard.cpp}; then exit 1; fi
           grep -q 'llama_ps5lm_checkpoint_stride' third_party/llama.cpp/tools/server/server-context.cpp
           grep -q 'PS5LM_PKG_PART_0' third_party/llama.cpp/src/llama-model-loader.cpp
+      - name: Apply V11 SSD checkpoints and config menu, test slot compatibility
+        working-directory: ps5lm
+        run: |
+          set -euo pipefail
+          v11="$GITHUB_WORKSPACE/.github/ci/v11"
+          llama="$PWD/third_party/llama.cpp"
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          cp "$llama/tools/server/server-context.cpp" "$tmp/context-v10.cpp"
+          git apply --check "$v11/v11-profile.patch"
+          git apply "$v11/v11-profile.patch"
+          cp "$v11/0110-v11-ssd.patch" patches/
+          scripts/apply-patches.sh "$llama" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
+          grep -Fq 'V11 checkpoint storage=' "$llama/tools/server/server-context.cpp"
+          grep -Fq 'queue_checkpoint11' "$llama/tools/server/server-slot-sched.cpp"
+          grep -Fq 'V11 config confirmed' ps5/app/main.cpp
+          grep -Fq 'Настройки конфига' ps5/app/dashboard.cpp
+          bash "$v11/check.sh" ps5/app "$llama" "$tmp"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -733,10 +751,10 @@ jobs:
           assert not list((root/'config').iterdir())
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-V10.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-V11.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-V10.zip') as z:
+          with ZipFile('PS5LM-V11.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert z.getinfo('PPSA99575/config/').is_dir()
@@ -746,8 +764,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-PPSA99575-V10
+          name: PS5LM-PPSA99575-V11
           path: |
-            ps5lm/PS5LM-V10.zip
+            ps5lm/PS5LM-V11.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error

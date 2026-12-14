@@ -1,0 +1,751 @@
+diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
+index d158390..a076acd 100644
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -81,7 +81,7 @@ constexpr int          kMarketChipCount = 7;
+ // ---- Settings -------------------------------------------------------------------
+ 
+ enum class Setting : int { auto_load, default_model, ctx_cap, kv_type, disk_cache, disk_cache_mib, sounds, tools, introspect, scratch_limit, clear_scratch, download_dir,
+-                           storage, debug_report, report_kernel_log };
++                           storage, debug_report, report_kernel_log, config11=100 };
+ 
+ struct SettingRow {
+     Setting      id;
+@@ -91,17 +91,21 @@ struct SettingRow {
+ 
+ struct SettingCategory {
+     const char * name;
+-    SettingRow   rows[4];
++    SettingRow   rows[profile11::count];
+     int          count;
+ };
+ 
++constexpr int cfgIndex11(Setting id) {return int(id)-int(Setting::config11);}
++constexpr SettingCategory configRows11() {
++    SettingCategory c{"Настройки конфига",{},profile11::count};
++    for (int i=0;i<profile11::count;++i) {
++        const auto &e=profile11::entries[i];
++        c.rows[i]={Setting(int(Setting::config11)+i),e.label,e.key};
++    }
++    return c;
++}
+ constexpr SettingCategory kCategories[] = {
+-    { "Model",
+-      { { Setting::ctx_cap, "Context length", "Choose a size and confirm to restart the configured model" },
+-        { Setting::kv_type, "Context cache", "Auto picks the best that fits; a fixed type trades length for quality" },
+-        { Setting::disk_cache, "Disk cache spillover", "Save prompt cache to SSD so switched chats stay fast without using RAM" },
+-        { Setting::disk_cache_mib, "Disk cache limit", "SSD space reserved for saved prompt cache files (2 GB - 32 GB)" } },
+-      4 },
++    configRows11(),
+     { "Chat",
+       { { Setting::tools, "File tools", "The browser chat may read and write files in /data/PS5LM/scratch" },
+         { Setting::scratch_limit, "Warn above", "A notification when that folder grows past this" },
+@@ -123,6 +127,19 @@ constexpr SettingCategory kCategories[] = {
+ };
+ constexpr int kCategoryCount = 6;
+ constexpr int kDiagnostics = 5;
++constexpr int page11=7;
++int first11(int category,int row){
++    return std::clamp(row-3,0,std::max(0,kCategories[category].count-page11));
++}
++std::string value11(const Settings &s,int i){
++    const auto &e=profile11::entries[i];
++    const std::string key=e.key;
++    if (key=="--ctx-checkpoints") return std::to_string(s.config11.point_limit());
++    std::string fallback="auto";
++    if (key=="--mmproj" || key=="--moe-stream" || key=="--cache-disk" ||
++        key=="--slot-save-path" || key=="--sys-cache-dir") fallback="off";
++    return s.config11.value(key,fallback);
++}
+ 
+ constexpr uint32_t     kCtxSteps[] = { 8192, 16384, 32768, 65536, 98304, 131072, 262144 };
+ constexpr const char * kKvSteps[] = { "auto", "f16", "q8_0", "q4_0" };
+@@ -479,6 +496,7 @@ std::string download_line(const Download & d) {
+ // The value of a setting as its row shows it, and one step of it.
+ std::string setting_text(const Settings & s, Setting id, const std::vector<ModelRow> & models,
+                          const std::vector<Drive> & drives) {
++    if(cfgIndex11(id)>=0) return value11(s,cfgIndex11(id));
+     switch (id) {
+         case Setting::default_model: {
+             if (s.default_model.empty()) {
+@@ -559,6 +577,14 @@ std::vector<Choice> choices_of(const Settings & s, Setting id, const std::vector
+         set(c.value);
+         out.push_back(std::move(c));
+     };
++    if (cfgIndex11(id)>=0) {
++        const auto &entry=profile11::entries[cfgIndex11(id)];
++        const auto current=value11(s,cfgIndex11(id));
++        for (const auto &v : s.config11.choices(entry)) {
++            add(v,"",current==v,[&](Settings &a){a.config11.apply(entry.key,v);});
++        }
++        return out;
++    }
+     switch (id) {
+         case Setting::default_model:
+             add("None", "Wait for a choice", s.default_model.empty(), [](Settings & v) { v.default_model.clear(); });
+@@ -815,7 +841,7 @@ void Dashboard::update(const hui::InputFrame & raw, float dt, ui::Feedback & fee
+             target = kListY + (float) row * kRailPitch;
+         }
+     } else if (page_ == kSettingsPage) {
+-        target = in_rows_ && setting_category_ != kDiagnostics ? kListY + (float) setting_row_ * kRowPitch
++        target = in_rows_ && setting_category_ != kDiagnostics ? kListY + (float) (setting_row_-first11(setting_category_,setting_row_)) * kRowPitch
+                                                               : kListY + (float) setting_category_ * kRailPitch;
+     }
+     if (age_ <= dt) {
+@@ -1135,6 +1161,10 @@ void Dashboard::update_settings(const hui::InputFrame & input, ui::Feedback & fe
+     if (!input.is_pressed(Action::confirm)) {
+         return;
+     }
++    if (cfgIndex11(id)>=0 && settings_.config11.locked.count(c.rows[setting_row_].help)) {
++        feedback.play(Cue::error);
++        return;
++    }
+     // Cross does what the row is: clears, flips a switch, or opens its choices.
+     if (id == Setting::clear_scratch) {
+         request_ = { Request::clear_scratch, "" };
+@@ -1199,6 +1229,11 @@ void Dashboard::update_picker(const hui::InputFrame & input, ui::Feedback & feed
+             }
+             return;
+         }
++        if (setting_category_==0 && all[(size_t)picker_cursor_].current) {
++            picker_=false;
++            feedback.play(Cue::modal_close);
++            return;
++        }
+         settings_ = all[(size_t) picker_cursor_].value;
+         request_ = { Request::settings, "" };
+         picker_ = false;
+@@ -2107,9 +2142,39 @@ void Dashboard::draw_settings(gfx::DrawList & l) const {
+         return;
+     }
+     const SettingCategory & c = kCategories[setting_category_];
+-    for (int i = 0; i < c.count; ++i) {
++    const int offset11=first11(setting_category_,setting_row_);
++    if (setting_category_==0) {
++        put(l,f.regular,std::to_string(setting_row_+1)+" / "+std::to_string(c.count),kRight-28,kListY-30,22,kInk2,gfx::Align::right);
++        put(l,f.regular,"Изменения вступят в силу при следующем запуске",kListX+28,kListY-30,22,kInk2);
++    }
++    for (int i=offset11;i<std::min(c.count,offset11+page11);++i) {
+         const SettingRow & r = c.rows[i];
+-        const float y = kListY + kRowPitch * (float) i;
++        const float y = kListY + kRowPitch * (float) (i-offset11);
++        if (setting_category_==0) {
++            const bool locked=settings_.config11.locked.count(r.help)>0;
++            const auto value=value11(settings_,i);
++            const auto col=in_rows_ && i==setting_row_?kInk:kInk2;
++            put(l,f.regular,r.label,kListX+28,y+36,26,kInk);
++            std::string note=r.help;
++            if (settings_.config11.edit.count(r.help)) note+="  /  После перезапуска";
++            if (i==1 && settings_.config11.memory_only())
++                note+="  /  Без SSD до 2 точек";
++            put(l,f.regular,note,kListX+28,y+66,20,kInk3);
++            // Draw the padlock in geometry, independent of emoji font support.
++            if (locked) {
++                const float x=kRight-188;
++                l.rounded_rect({x,y+43,18,14},3,kInk2);
++                l.line(x+3,y+43,x+3,y+35,2,kInk2);
++                l.line(x+3,y+35,x+15,y+35,2,kInk2);
++                l.line(x+15,y+35,x+15,y+43,2,kInk2);
++                put(l,f.regular,"Из файла",kRight-28,y+51,22,kInk2,gfx::Align::right);
++            } else {
++                l.line(kRight-44,y+36,kRight-36,y+44,2.4f,col);
++                l.line(kRight-36,y+44,kRight-28,y+36,2.4f,col);
++            }
++            put(l,f.regular,f.regular.font->fit(value,23,kRight-kListX-700),kRight-(locked?220:70),y+50,23,col,gfx::Align::right);
++            continue;
++        }
+         put(l, f.regular, r.label, kListX + 28, y + 36, 26, kInk);
+         // The debug report's row says where the last one went, in place of its help.
+         const bool status = r.id == Setting::debug_report && !report_status_.empty();
+@@ -2162,7 +2227,7 @@ void Dashboard::draw_picker(gfx::DrawList & l) const {
+     }
+     const int   n = (int) all.size(), shown = std::min(n, 7);
+     const float pitch = 64, w = 700, h = (float) shown * pitch + 24;
+-    const float below = kListY + kRowPitch * (float) setting_row_ + kRowH + 8;
++    const float below = kListY + kRowPitch * (float) (setting_row_-first11(setting_category_,setting_row_)) + kRowH + 8;
+     const Rect  r{ kRight - w, std::min(below, kDockY - 24 - h), w, h };
+     l.shadow({ r.x, r.y + 12, r.w, r.h }, 20, 40, kBlack.with_alpha(0.55f));
+     l.rounded_rect({ r.x - 1.5f, r.y - 1.5f, r.w + 3, r.h + 3 }, 21.5f, kHair);
+@@ -2596,7 +2661,7 @@ void Dashboard::handle_pointer(const PointerInput & pointer, hui::InputFrame * i
+         const float pitch = 64.0f;
+         const float w     = 700.0f;
+         const float h     = (float) shown * pitch + 24.0f;
+-        const float below = kListY + kRowPitch * (float) setting_row_ + kRowH + 8.0f;
++        const float below = kListY + kRowPitch * (float) (setting_row_-first11(setting_category_,setting_row_)) + kRowH + 8.0f;
+         const Rect  r{ kRight - w, std::min(below, kDockY - 24.0f - h), w, h };
+ 
+         if (pointer.wheel != 0 && n > 0) {
+@@ -2930,8 +2995,9 @@ void Dashboard::handle_pointer(const PointerInput & pointer, hui::InputFrame * i
+ 
+         // Mirrors draw_settings() row list.
+         const SettingCategory & c = kCategories[setting_category_];
+-        for (int i = 0; i < c.count; ++i) {
+-            const Rect row{ kListX, kListY + kRowPitch * (float) i, kRight - kListX, kRowH };
++        const int offset11=first11(setting_category_,setting_row_);
++        for (int i=offset11;i<std::min(c.count,offset11+page11);++i) {
++            const Rect row{ kListX, kListY + kRowPitch * (float) (i-offset11), kRight - kListX, kRowH };
+             if (!in_rect(px, py, row)) {
+                 continue;
+             }
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+index 34f2adc..aad0077 100644
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -151,7 +151,7 @@ void clear_prompt_cache_dir() {
+ // The file tools only: a title cannot start processes (no shell command).
+ constexpr const char * kTools       = "read_file,write_file,edit_file,file_glob_search,grep_search,get_info";
+ constexpr const char * kAssets      = "/app0/assets";
+-constexpr int          kPort        = 8081;
++int kPort = 8081; // fixed before starting the server and dashboard threads
+ // The last lines of a log, up to about 64 KiB of it, oldest first.
+ std::vector<std::string> tail_lines(const std::string & path) {
+     std::vector<std::string> lines;
+@@ -910,20 +910,23 @@ int main(int, char **) {
+     }
+     const bool trial_boot5 = authorized5 && access(trial5.c_str(), F_OK)==0;
+     const auto config_dir7 = sandbox_path("/app0/config/");
+-    const auto import7 = [&](const char *name, const std::string &dst) {
+-        const int result=v5::import_missing(config_dir7+name,dst);
+-        if (result>0) ps5lm::log_line("V10: imported %s from package\n",name);
+-        if (result<0) ps5lm::log_line("V10: config import failed for %s\n",name);
+-    };
+-    import7("env.txt",g_files.env);
+-    import7("app-args.txt",g_files.args);
+-
++    profile11::Profile profile;
++    profile.open(g_files.args, g_files.env, config_dir7);
++    if (profile.args.read_error || profile.vars.read_error) {
++        notify("PS5LM: profile read error. Last working settings preserved.");
++    }
++    const auto boot11 = profile.page();
++    const int port11 = boot11.number("--port", 8081);
++    if (port11>0 && port11<=65535) kPort=port11;
++    bool commit11 = true;
++    if (full && boot11.value("--slot-save-path") == "/data/PS5LM/slots/")
++        mkdir("/data/PS5LM/slots",0777);
+     if (full) mkdir("/data/PS5LM/slot-test-1213",0777);
+-    ps5lm::log_line("V5: context selector enabled, trial=%d\n",int(trial_boot5));
++    ps5lm::log_line("V11: profile selector enabled, trial=%d\n",int(trial_boot5));
+     // Driver and backend switches to measure with, one NAME=value a line in
+     // env.txt, set before the GPU opens; only the driver's, ggml's, llama's and
+     // the app's own (PS5LM_SCREEN and PS5LM_WORKER_SCREEN, below).
+-    for (const auto & line : read_lines(g_files.env)) {
++    for (const auto & line : profile.vars.lines()) {
+         const size_t eq = line.find('=');
+         const std::string name = line.substr(0, eq == std::string::npos ? 0 : eq);
+         bool known = false;
+@@ -939,7 +942,7 @@ int main(int, char **) {
+         if (known) {
+             setenv(name.c_str(), line.c_str() + eq + 1, 1);
+         }
+-        ps5lm::log_line("env %s%s\n", line.c_str(), known ? "" : " (ignored)");
++        ps5lm::log_line("env %s%s\n", name.c_str(), known ? "" : " (ignored)");
+     }
+     ps5lm::log_line("start\n");
+     // What the system gave the title, before the screen and the GPU take any
+@@ -1164,10 +1167,14 @@ int main(int, char **) {
+     set_activity_sink(&stats);  // llama-server's request hooks (patches/0007) report here
+     Models models;
+     models.settings = load_settings(g_files.settings.c_str());
+-    auto profile5 = v5::read_config(g_files.args);
+-    const int initial5 = v5::context(profile5);
+-    if (initial5>0) models.settings.ctx_cap=static_cast<uint32_t>(initial5);
+-    dash.use_context_profile(!profile5.empty());
++    models.settings.config11=boot11;
++    const auto cap11=boot11.number("-c",0);
++    if (cap11>0) models.settings.ctx_cap=static_cast<uint32_t>(cap11);
++    if (boot11.effective.count("--cache-disk")) models.settings.disk_cache=boot11.value("--cache-disk")=="off" ? "off":"on";
++    models.settings.disk_cache_mib=boot11.number("--cache-disk-mib",models.settings.disk_cache_mib);
++    if (boot11.effective.count("-ctk") && boot11.value("-ctk")==boot11.value("-ctv"))
++        models.settings.kv_type=boot11.value("-ctk");
++    dash.use_context_profile(false);
+     if (models.settings.disk_cache == "off") {
+         clear_prompt_cache_dir();
+     }
+@@ -1203,22 +1210,30 @@ int main(int, char **) {
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V10 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V11 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+-            const auto manual = read_lines(g_files.args);
++            const auto &manual=profile.args.raw;
++            profile11::Lines runtime=manual;
+             if (manual.empty()) {
+-                args = models.args_for(path, model_part);
+-                if (args.empty()) notify("PS5LM: add an app-args.txt profile for this model.");
+-            } else {
+-                args = package10::resolve(manual, info);
++                runtime=models.args_for(path, model_part);
++                if (runtime.empty()) notify("PS5LM: add an app-args.txt profile for this model.");
++            }
++            if (!runtime.empty()) {
++                auto active=profile11::launch(runtime,profile.args.edits,manual.empty(),full);
++                const auto values=profile11::parse(active,false);
++                args=package10::resolve(active,info);
++                if (values.count("--mmproj") && values.at("--mmproj")=="on" && info.mmproj.empty()) {
++                    notify("PS5LM: missing projector in package. Keeping last working config.");
++                    commit11=false;
++                }
+                 model_part.model_label = base_name(path);
+                 model_part.model_arch = info.arch;
+                 model_part.model_gib = info.file_bytes / 1073741824.0;
+                 model_part.model_file = path;
+                 model_part.args = args;
+             }
+-            ps5lm::log_line("V10 package: %s (%zu part(s)), %s\n", path.c_str(), pkg.parts.size(),
++            ps5lm::log_line("V11 package: %s (%zu part(s)), %s\n", path.c_str(), pkg.parts.size(),
+                             manual.empty() ? "automatic plan" : "manual settings");
+         } else if (!unloaded) {
+             notify("PS5LM: cannot prepare packaged GGUF parts");
+@@ -1227,6 +1242,7 @@ int main(int, char **) {
+         // restart after it loads the same model text only, this once.
+         if (access(g_files.text_only.c_str(), F_OK) == 0) {
+             unlink(g_files.text_only.c_str());
++            commit11=false;
+             const auto mm = std::find(args.begin(), args.end(), "--mmproj");
+             if (mm != args.end()) {
+                 ps5lm::log_line("loading without %s\n", mm + 1 != args.end() ? (mm + 1)->c_str() : "the projector");
+@@ -1248,6 +1264,12 @@ int main(int, char **) {
+                 setenv("GGML_VK_PREALLOC_X", std::to_string(models.prealloc_x).c_str(), 0);
+                 ps5lm::log_line("attention scratch %s bytes, whole at the first prompt\n", getenv("GGML_VK_PREALLOC_X"));
+             }
++            models.settings.config11=profile.page(args);
++            auto &effective=models.settings.config11.effective;
++            effective.emplace("--cache-disk","off");
++            effective.emplace("--cache-disk-mib","4096");
++            effective.emplace("--checkpoint-min-step","8192");
++            effective.emplace("--sys-cache-mib","1024");
+             models.start(path, args, stats, model_part);
+         } else {
+             stats.set_state(ServerState::no_model);
+@@ -1339,6 +1361,11 @@ int main(int, char **) {
+             }
+         }
+         const bool serving = live.state == ServerState::ready || live.state == ServerState::generating;
++        if (commit11 && serving && !was_serving) {
++            commit11=false;
++            if (!profile.commit()) notify("PS5LM: cannot save one or more profile defaults");
++            else ps5lm::log_line("V11 config confirmed at Ready\n");
++        }
+         if (trial_boot5 && serving && !was_serving) {
+             if (unlink(trial5.c_str())!=0) notify("PS5LM: context change could not be committed");
+             else ps5lm::log_line("V5: context accepted at Ready\n");
+@@ -1490,48 +1517,44 @@ int main(int, char **) {
+         }
+ 
+         Dashboard::Request req = dash.take_request();
+-        if (req.kind == Dashboard::Request::apply_context) {
+-            if (live.state != ServerState::ready || restart_at != 0 || rescanning) {
+-                notify("PS5LM: wait for Ready before changing context");
+-            } else if (req.repo == initial5) {
+-                notify("PS5LM: context unchanged");
+-            } else if (initial5 <= 0 || v5::read_config(g_files.args)!=profile5 ||
+-                       !v5::begin(g_files.args,req.repo,initial5)) {
+-                notify("PS5LM: check app-args.txt and storage. Context unchanged.");
+-            } else if (!v5::save(ticket5,"restart\n")) {
+-                v5::recover(g_files.args);
+-                notify("PS5LM: cannot schedule restart");
+-            } else {
+-                ps5lm::log_line("V5: context %d -> %d, restarting\n",initial5,req.repo);
+-                dash.set_busy("Restarting model",std::to_string(req.repo/1024)+"K context");
+-                restart_at=n+3;
+-            }
+-        }
+         if (req.kind == Dashboard::Request::settings) {
+             // The planner's limits change every row's plan; the loaded model
+             // keeps its settings until it is loaded again.
+             // Only the context and cache limits change the plans; rescanning
+             // reads every model's header, seconds with a USB drive.
+             const Settings was = models.settings;
+-            models.settings = dash.settings();
+-            save_settings(g_files.settings.c_str(), models.settings);
+-            if (models.settings.disk_cache == "off" && models.running.empty()) {
+-                clear_prompt_cache_dir();
+-            }
+-            if (was.ctx_cap != models.settings.ctx_cap || was.kv_type != models.settings.kv_type ||
+-                was.disk_cache != models.settings.disk_cache || was.disk_cache_mib != models.settings.disk_cache_mib) {
+-                models.rescan(stats);
+-            }
+-            ps5lm::log_line("settings saved\n");
+-            // The server reads LLAMA_INTROSPECT only when it starts: restart with the
+-            // same model, so that the switch never says something the server does not do.
+-            if (was.introspect != models.settings.introspect && !models.running.empty() && restart_at == 0) {
+-                std::ofstream(g_files.choice) << models.running << "\n";
+-                ps5lm::log_line("restarting %s with the introspection API %s\n", models.running.c_str(),
+-                            models.settings.introspect ? "on" : "off");
+-                dash.set_busy(std::string(models.settings.introspect ? "Opening" : "Closing") + " the logits and activations API",
+-                              "The app restarts with " + base_name(models.running));
+-                restart_at = n + 3;
++            if (was.config11 != dash.settings().config11) {
++                if (live.state!=ServerState::ready || restart_at!=0) {
++                    notify("PS5LM: wait for Ready before editing settings");
++                    dash.set_settings(was);
++                } else if (!profile.stage(dash.settings().config11)) {
++                    notify("PS5LM: could not save the change");
++                    dash.set_settings(was);
++                } else {
++                    models.settings.config11=dash.settings().config11;
++                    notify("PS5LM: saved for the next app start");
++                }
++            } else {
++                models.settings = dash.settings();
++                save_settings(g_files.settings.c_str(), models.settings);
++                if (models.settings.disk_cache == "off" && models.running.empty()) {
++                    clear_prompt_cache_dir();
++                }
++                if (was.ctx_cap != models.settings.ctx_cap || was.kv_type != models.settings.kv_type ||
++                    was.disk_cache != models.settings.disk_cache || was.disk_cache_mib != models.settings.disk_cache_mib) {
++                    models.rescan(stats);
++                }
++                ps5lm::log_line("settings saved\n");
++                // The server reads LLAMA_INTROSPECT only when it starts: restart with the
++                // same model, so that the switch never says something the server does not do.
++                if (was.introspect != models.settings.introspect && !models.running.empty() && restart_at == 0) {
++                    std::ofstream(g_files.choice) << models.running << "\n";
++                    ps5lm::log_line("restarting %s with the introspection API %s\n", models.running.c_str(),
++                                models.settings.introspect ? "on" : "off");
++                    dash.set_busy(std::string(models.settings.introspect ? "Opening" : "Closing") + " the logits and activations API",
++                                  "The app restarts with " + base_name(models.running));
++                    restart_at = n + 3;
++                }
+             }
+         }
+         switch (req.kind) {
+diff --git a/ps5/app/profile11.hpp b/ps5/app/profile11.hpp
+new file mode 100644
+index 0000000..0e57b68
+--- /dev/null
++++ b/ps5/app/profile11.hpp
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <algorithm>
++#include <cstdlib>
++#include <cstdint>
++#include <map>
++#include <string>
++#include <vector>
++namespace profile11 {
++using Lines=std::vector<std::string>;
++using Map=std::map<std::string,std::string>;
++enum Kind { arg, flag, idle, vision, env };
++struct Entry {
++    const char *label,*key,*choices;
++    Kind kind=arg;
++    const char *alias="";
++    const char *other="";
++};
++// Keys, not indices, are persisted. Package names always come from GGUF discovery.
++inline constexpr Entry entries[]={
++    {"Контекст, токенов","-c","16384 32768 65536 98304 131072 262144",arg,"--ctx-size"},
++    {"Чекпоинты","--ctx-checkpoints","0 1 2 4 8 12 16",arg,"-ctxcp","--swa-checkpoints"},
++    {"Шаг чекпоинтов","--checkpoint-min-step","1024 2048 4096 8192 16384",arg,"-cms"},
++    {"Кэш SSD","--cache-disk","off /data/PS5LM/disk-cache/"},
++    {"Лимит SSD, МиБ","--cache-disk-mib","2048 4096 8192 16384 32768"},
++    {"Кэш запросов в ОЗУ, МиБ","--cache-ram","0 256 512 1024 2048",arg,"-cram"},
++    {"Кэш свободных слотов","--cache-idle-slots","off on",idle,"--no-cache-idle-slots"},
++    {"Системный кэш","--sys-cache-dir","off /data/PS5LM/sys-cache/"},
++    {"Лимит системного кэша, МиБ","--sys-cache-mib","256 512 1024 2048 4096"},
++    {"Гибернация","--slot-save-path","off /data/PS5LM/slot-test-1213/ /data/PS5LM/slots/"},
++    {"Параллельные слоты","-np","1 2 4",arg,"--parallel"},
++    {"Формат ключей KV","-ctk","q4_0 q8_0 f16",arg,"--cache-type-k"},
++    {"Формат значений KV","-ctv","q4_0 q8_0 f16",arg,"--cache-type-v"},
++    {"Flash Attention","-fa","on off auto",arg,"--flash-attn"},
++    {"Микропакет","-ub","32 64 128 256 512",arg,"--ubatch-size"},
++    {"Пакет","-b","256 512 1024 2048 4096",arg,"--batch-size"},
++    {"Потоковая загрузка MoE","--moe-stream","off on",flag},
++    {"Кэш MoE, МиБ","--moe-cache-mib","4096 5120 6144 7168 7680 8192"},
++    {"Слои GPU","-ngl","0 16 24 32 40 999",arg,"--gpu-layers","--n-gpu-layers"},
++    {"Подбор по памяти","-fit","off on",arg,"--fit"},
++    {"Загрузка весов","-lm","none auto mmap",arg,"--load-mode"},
++    {"Загрузка по запросу","-lzm","off auto on",arg,"--lazy-mode"},
++    {"Проектор из PKG","--mmproj","off on",vision,"-mm","--no-mmproj"},
++    {"Адрес сервера","--host","127.0.0.1 0.0.0.0"},
++    {"Порт сервера","--port","8080 8081 8082 8090"},
++    {"Загрузка строк","LLAMA_STREAM_ROWS","0 1",env},
++    {"Загрузка эмбеддингов","LLAMA_STREAM_TOK_EMBD","0 1",env},
++    {"Предзапись Vulkan","GGML_VK_PRERECORD","0 1",env}
++};
++inline constexpr int count=sizeof(entries)/sizeof(*entries);
++inline bool match(const Entry &e,const std::string &key) {
++    return !key.empty() && (key==e.key || key==e.alias || key==e.other);
++}
++inline bool takes_value(const Entry &e,const std::string &key) {
++    return e.kind==arg || (e.kind==vision && key!="--no-mmproj");
++}
++inline Map parse(const Lines &lines,bool environment) {
++    Map r;
++    for(size_t i=0;i<lines.size();++i){
++        auto eq=lines[i].find('=');
++        auto key=lines[i].substr(0,eq);
++        for (auto &e:entries) if((e.kind==env)==environment && match(e,key)){
++            std::string v;
++            if(eq!=std::string::npos) v=lines[i].substr(eq+1);
++            else if(takes_value(e,key) && i+1<lines.size()) v=lines[++i];
++            if (e.kind==flag || e.kind==idle || e.kind==vision)
++                v=(key=="--no-cache-idle-slots" || key=="--no-mmproj")?"off":"on";
++            r[e.key]=v;
++            break;
++        }
++    }
++    return r;
++}
++inline Lines merge(const Lines &src,const Map &overrides,bool environment){
++    Lines out;
++    for(size_t i=0;i<src.size();++i){
++        auto eq=src[i].find('=');
++        auto key=src[i].substr(0,eq);
++        bool skip=false;
++        for(auto &e:entries) if((e.kind==env)==environment && match(e,key) && overrides.count(e.key)){
++            if(takes_value(e,key) && eq==std::string::npos && i+1<src.size()) ++i;
++            skip=true;
++            break;
++        }
++        if(!skip) out.push_back(src[i]);
++    }
++    for(auto &e:entries) if((e.kind==env)==environment && overrides.count(e.key)){
++        const auto &v=overrides.at(e.key);
++        if(e.kind==env) out.push_back(std::string(e.key)+"="+v);
++        else if(e.kind==flag){if(v=="on") out.push_back(e.key);}
++        else if(e.kind==idle) out.push_back(v=="off"?"--no-cache-idle-slots":e.key);
++        else if(e.kind==vision) {
++            if(v=="off") out.push_back("--no-mmproj");
++            else out.insert(out.end(),{"--mmproj","package"});
++        } else if(v!="off" || (std::string(e.key)!="--cache-disk" &&
++                   std::string(e.key)!="--sys-cache-dir" && std::string(e.key)!="--slot-save-path")){
++            out.insert(out.end(),{e.key,v});
++        }
++    }
++    return out;
++}
++// Merge the final server arguments before package10 resolves model paths.
++// An explicit file value wins. Use the higher default only on SSD.
++inline Lines launch(const Lines &runtime,Map overrides,bool automatic,bool full) {
++    if (full && automatic && !overrides.count("--cache-disk")) {
++        overrides["--cache-disk"]="/data/PS5LM/disk-cache/";
++        overrides.emplace("--cache-disk-mib","8192");
++    }
++    auto active=merge(runtime,overrides,false);
++    const auto values=parse(active,false);
++    const bool disk=values.count("--cache-disk") &&
++        (!values.count("--cache-disk-mib") || values.at("--cache-disk-mib")!="-1");
++    if (disk && !overrides.count("--ctx-checkpoints") &&
++            (automatic || !values.count("--ctx-checkpoints"))) {
++        active=merge(active,{{"--ctx-checkpoints","16"}},false);
++    }
++    if (disk && !values.count("--checkpoint-min-step"))
++        active.insert(active.end(),{"--checkpoint-min-step","2048"});
++    if (!values.count("--port")) active.insert(active.end(),{"--port","8081"});
++    return active;
++}
++struct Page {
++    Map effective,locked,edit;
++    bool operator==(const Page &)const=default;
++    std::string value(const std::string &key,const std::string &def="auto")const{
++        if(edit.count(key))return edit.at(key);
++        return effective.count(key)?effective.at(key):def;
++    }
++    int number(const std::string &key,int def)const{
++        auto raw=value(key,"");
++        char *end=nullptr;
++        long n=std::strtol(raw.c_str(),&end,10);
++        return !raw.empty() && end && !*end && n>=0 && n<=2147483647L ? int(n):def;
++    }
++    bool memory_only() const {
++        return value("--cache-disk","off")=="off" || value("--cache-disk-mib")=="-1";
++    }
++    int point_limit() const {
++        const int cap=memory_only()?2:16;
++        return std::min(cap,number("--ctx-checkpoints",cap));
++    }
++    Lines choices(const Entry &e) const {
++        Lines result;
++        if (locked.count(e.key)) return result;
++        const std::string opts=e.choices;
++        for (size_t i=0;i<opts.size();) {
++            const auto j=opts.find(' ',i);
++            const auto v=opts.substr(i,j-i);
++            if (std::string(e.key)!="--ctx-checkpoints" || !memory_only() || std::atoi(v.c_str())<=2)
++                result.push_back(v);
++            if (j==std::string::npos) break;
++            i=j+1;
++        }
++        return result;
++    }
++    void apply(const std::string &key,const std::string &v){
++        if(!locked.count(key))edit[key]=v;
++    }
++};
++struct Source {
++    std::string path;
++    Lines raw;
++    Map edits,locked;
++    bool external=false,read_error=false,known=false;
++    bool environment=false;
++    void open(const std::string &path_,const std::string &pkg,bool is_env);
++    bool write(const std::string &suffix,const Map &updates)const;
++    Lines lines() const { return merge(raw,edits,environment); }
++};
++struct Profile {
++    Source args,vars;
++    void open(const std::string &a,const std::string &e,const std::string &pkg){
++        args.open(a,pkg+"app-args.txt",false);
++        vars.open(e,pkg+"env.txt",true);
++    }
++    Page page(const Lines &planned={})const{
++        Page p;
++        p.effective=parse(planned.empty()?args.lines():planned,false);
++        const auto values=parse(vars.lines(),true);
++        p.effective.insert(values.begin(),values.end());
++        for(auto *src:{&args,&vars}){
++            p.locked.insert(src->locked.begin(),src->locked.end());
++            for(auto &v:src->edits)p.effective[v.first]=v.second;
++        }
++        return p;
++    }
++    bool commit()const {
++        bool a=args.write(".v11-ok",{}), b=vars.write(".v11-ok",{});
++        return a && b;
++    }
++    bool stage(const Page &p)const {
++        bool a=false,b=false;
++        for(auto &e:entries) if(p.edit.count(e.key)) (e.kind==env?b:a)=true;
++        return (!a || args.write(".v11-next",p.edit)) && (!b || vars.write(".v11-next",p.edit));
++    }
++};
++} // namespace profile11
+diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
+new file mode 100644
+index 0000000..ccf7189
+--- /dev/null
++++ b/ps5/app/profile11.inc
+@@ -0,0 +1,95 @@
++// Included by settings.cpp. Snapshots are private to the application, not
++// part of settings.json, which may be included in exported diagnostics.
++#include "context_v5.hpp"
++#include <sstream>
++#include <sys/stat.h>
++namespace profile11 {
++inline bool exists11(const std::string &p){
++    return ::access(p.c_str(),F_OK)==0 || errno!=ENOENT;
++}
++static bool decode(const std::string &path,Lines &raw,Map &edits){
++    std::ifstream in(path,std::ios::binary);
++    if(!in)return false;
++    try {
++        auto j=nlohmann::json::parse(in,nullptr,false);
++        if(!j.is_object() || j.value("version",0)!=11)return false;
++        auto r=j.at("raw").get<Lines>();
++        auto e=j.at("edits").get<Map>();
++        raw=std::move(r);
++        edits=std::move(e);
++        return true;
++    } catch(...) {return false;}
++}
++void Source::open(const std::string &path_,const std::string &pkg,bool is_env){
++    *this=Source{};
++    path=path_;
++    environment=is_env;
++    const auto ok=path+".v11-ok", pending=path+".v11-next";
++    const bool saved=exists11(ok);
++    known=saved && decode(ok,raw,edits);
++    if(saved && !known) read_error=true;
++    // A staged change is tried once. A crash before Ready leaves .v11-ok intact.
++    if(exists11(pending)){
++        Lines trial;
++        Map changes;
++        if(!decode(pending,trial,changes) || std::remove(pending.c_str())!=0) read_error=true;
++        else if(!read_error) {
++            raw=std::move(trial);
++            edits=std::move(changes);
++        }
++    }
++    if(!saved && !read_error && raw.empty() && edits.empty() && !exists11(path) && !pkg.empty()){
++        if(v5::import_missing(pkg,path)<0) read_error=true;
++    }
++    if(!exists11(path))return;
++    std::string body=v5::read_config(path);
++    if(body.empty() || body.find('\0')!=std::string::npos){read_error=true;return;}
++    std::istringstream input(body);
++    Lines lines;
++    for(std::string line;std::getline(input,line);){
++        line.erase(0,line.find_first_not_of(" \t"));
++        line.erase(line.find_last_not_of(" \t\r")+1);
++        if(line.empty()||line[0]=='#')continue;
++        if(environment && (line.find('=')==std::string::npos || line[0]=='=')){
++            read_error=true;return;
++        }
++        lines.push_back(line);
++    }
++    if(lines.empty()){read_error=true;return;}
++    auto parsed=parse(lines,environment);
++    for(const auto &v:parsed){
++        if(v.second.empty()){read_error=true;return;}
++    }
++    raw=std::move(lines);
++    locked=std::move(parsed);
++    external=true;
++    for(auto &v:locked)edits.erase(v.first);
++}
++bool Source::write(const std::string &suffix,const Map &updates)const{
++    if(read_error)return false;
++    Map desired=edits;
++    for(auto &e:entries) if((e.kind==env)==environment && updates.count(e.key) && !locked.count(e.key))
++        desired[e.key]=updates.at(e.key);
++    if(raw.empty()&&desired.empty()&&!known)return true;
++    const std::string name=path+suffix, tmp=name+".tmp";
++    try {
++        std::string out=nlohmann::json{{"version",11},{"raw",raw},{"edits",desired}}.dump();
++        if(out.empty())return false;
++        int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
++        if(fd<0)return false;
++        size_t off=0;
++        while(off<out.size()){
++            auto n=::write(fd,out.data()+off,out.size()-off);
++            if(n<0 && errno==EINTR)continue;
++            if(n<=0)break;
++            off+=(size_t)n;
++        }
++        const bool closed=::close(fd)==0;
++        Lines check;Map e;
++        if(closed && off==out.size() && decode(tmp,check,e) && check==raw && e==desired &&
++            std::rename(tmp.c_str(),name.c_str())==0)return true;
++    }catch(...){}
++    std::remove(tmp.c_str());
++    return false;
++}
++}
+diff --git a/ps5/app/settings.cpp b/ps5/app/settings.cpp
+index 007f919..6532c1c 100644
+--- a/ps5/app/settings.cpp
++++ b/ps5/app/settings.cpp
+@@ -4,6 +4,7 @@
+ #include <nlohmann/json.hpp>
+ 
+ #include <fstream>
++#include "profile11.inc"
+ 
+ namespace ps5lm {
+ 
+diff --git a/ps5/app/settings.hpp b/ps5/app/settings.hpp
+index 607ef16..4cc9ac2 100644
+--- a/ps5/app/settings.hpp
++++ b/ps5/app/settings.hpp
+@@ -5,12 +5,14 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #pragma once
+ 
++#include "profile11.hpp"
+ #include <cstdint>
+ #include <string>
+ 
+ namespace ps5lm {
+ 
+ struct Settings {
++    profile11::Page config11; // session view only, not part of settings.json
+     bool        auto_load = false;  // load default_model at launch
+     std::string default_model;      // a path from the library, or empty
+     uint32_t    ctx_cap   = 65536;  // the planner's longest context
