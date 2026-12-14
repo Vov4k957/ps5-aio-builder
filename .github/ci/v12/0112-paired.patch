@@ -1,0 +1,556 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index b40eb55..e9c2f27 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1117,5 +1117,5 @@ protected:
+         // turn on extraction of the target layers' input embeddings
+         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
++            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, (uint32_t) target_layer_ids[k], llama_model_dflash_variant(model_dft));
+         }
+ 
+diff --git a/include/llama.h b/include/llama.h
+index 7122143..d09290b 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1193,4 +1193,6 @@ extern "C" {
+     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+ 
++    LLAMA_API void llama_set_embeddings_layer_inp_for_draft(struct llama_context * ctx, uint32_t lid, enum llama_dflash_variant variant);
++
+     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
+     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 7490cf3..eff9c8e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -204,5 +204,5 @@ llama_context::llama_context(
+ 
+     // +1: id n_layer() taps the output of the last layer ("input" of the head)
+-    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
++    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
+     cparams.embeddings_layer_inp_dev = false;
+     cparams.embeddings_nextn_dev     = false;
+@@ -1427,5 +1427,5 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+ }
+ 
+-void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
++void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input enable) {
+     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+ 
+@@ -4720,5 +4720,13 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+ 
+ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
+-    ctx->set_embeddings_layer_inp(lid, value);
++    ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
++}
++
++void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
++    const auto & target = ctx->get_model();
++    // d2bceda3 uses LLM_TYPE_A3B for the 48-layer Qwen4.
++    const bool mix = target.arch == LLM_ARCH_QWEN4EXP && target.hparams.n_layer() == 48 &&
++                     variant == LLAMA_DFLASH_VARIANT_DFLASH2;
++    ctx->set_embeddings_layer_inp(lid, mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
+ }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c..194c1a8 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -123,5 +123,5 @@ struct llama_context {
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
+-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
++    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input enable);
+     void set_embeddings_layer_inp_dev(bool value);
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index c93494f..1e56d4c 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -8,4 +8,8 @@
+ #define LLAMA_MAX_SEQ 256
+ 
++enum llama_layer_input : uint8_t {
++    LLAMA_LAYER_INPUT_NONE, LLAMA_LAYER_INPUT_DEFAULT, LLAMA_LAYER_INPUT_ATTN_MIX,
++};
++
+ struct llama_cparams {
+     uint32_t n_ctx;           // context size used during inference
+@@ -58,5 +62,5 @@ struct llama_cparams {
+     float  moe_cache_cpu_share;
+ 
+-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
++    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 1065304..2783dce 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -498,5 +498,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        const auto capture = (size_t) il < cparams.embeddings_layer_inp.size() ?
++                cparams.embeddings_layer_inp[il] : LLAMA_LAYER_INPUT_NONE;
++        if (capture == LLAMA_LAYER_INPUT_DEFAULT) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+@@ -516,4 +518,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
++        if (capture == LLAMA_LAYER_INPUT_ATTN_MIX) {
++            res->t_layer_inp[il] = cur;
++            cb(cur, "layer_inp", il);
++        }
+ 
+         ggml_build_forward_expand(gf, cur);
+diff --git a/tools/server/ps5lm-pair.hpp b/tools/server/ps5lm-pair.hpp
+new file mode 100644
+index 0000000..b41bd89
+--- /dev/null
++++ b/tools/server/ps5lm-pair.hpp
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ps5lm-ssd.hpp"
++namespace ps5lm_pair {
++constexpr uint32_t version = 0x1202;
++constexpr uint64_t max_draft_bytes = 32u << 20; // 2048 SWA + up to 4096 microbatch, F16
++// Replaying position n must still see the full causal window. A draft can
++// have evicted the requested prefix even though the target can still rewind.
++inline bool covers(int64_t n, int64_t lo, int64_t hi, int64_t window, bool exact) {
++    return n > 0 && window > 0 && lo >= 0 && lo <= std::max<int64_t>(0,n-window+1)
++        && hi >= n-1 && (!exact || hi == n-1);
++}
++template<class C> bool valid(const C & c) {
++    return c.n_tokens > 0 && c.pos_max == c.n_tokens-1 && c.pos_min == c.pos_max &&
++           !c.data_tgt.empty() && !c.data_dft.empty() && c.data_dft.size() <= max_draft_bytes;
++}
++template<class V> uint64_t digest(uint64_t seed, const V & v) {
++    const uint64_t size = v.size();
++    return ps5lm_ssd::checksum(ps5lm_ssd::checksum(seed,
++              reinterpret_cast<const unsigned char *>(&size),sizeof(size)),v.data(),v.size());
++}
++template<class C> uint64_t point_hash(uint64_t seed,const C & c) {
++    return digest(digest(digest(seed ^ uint64_t(c.n_tokens), c.data_tgt),c.data_dft),c.data_spec);
++}
++// A failed draft load must never overwrite the recurrent target state.
++// After any failure the caller must try an earlier pair or clear both.
++template<class C,class D,class T,class S>
++bool restore(const C &c,D draft,T target,S spec) {
++    if (!valid(c) || !draft() || !target()) return false;
++    spec();
++    return true;
++}
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 820cf7b..26055e6 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
+ #include "server-context.h"
++#include "ps5lm-pair.hpp"
+ // N is a count: removing [N, end) at a compact pool boundary only needs
+ // complete pooled keys. Raw keys for incomplete groups expire in the ring.
+@@ -986,4 +987,6 @@ struct server_slot {
+ 
+             if (task->type == SERVER_TASK_TYPE_COMPLETION) {
++                if (ctx_dft) SLT_INF(*this,"PS5TRACE draft task=%d proposed=%d accepted=%d rounds=%d\n",
++                       task->id,(int)stats.n_draft_tokens,(int)stats.n_draft_accepted,(int)stats.n_draft_verif_steps);
+                 SLT_INF(*this, "PS5TRACE end task=%d cached=%lld evaluated=%lld generated=%lld truncated=%d\n",
+                         task->id, (long long)stats.n_prompt_cached, (long long)stats.n_prompt_processed,
+@@ -1765,4 +1768,16 @@ private:
+                 }
+ 
++                if (std::find(params_base.speculative.types.begin(),params_base.speculative.types.end(),
++                             COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params_base.speculative.types.end()) {
++                    constexpr int32_t taps[] = {20,24,28,32,36};
++                    if (!paired12() || llama_model_n_layer(model_tgt)!=48 || llama_model_n_embd(model_tgt)!=2048 ||
++                        llama_model_n_layer(model_dft)!=5 || llama_model_n_embd(model_dft)!=2048 ||
++                        llama_model_n_swa(model_dft)!=2048 || llama_model_target_layer_ids_n(model_dft)!=5 ||
++                        !std::equal(taps,taps+5,llama_model_target_layer_ids(model_dft))) {
++                        SRV_ERR("%s", "V12 incompatible DFlash2, expected Qwen4 35B draft with five mixed attention inputs\n");
++                        return false;
++                    }
++                    SRV_INF("PS5TRACE dflash2 taps=20,24,28,32,36 window=2048 depth=%d\n",params_dft.speculative.draft.n_max);
++                }
+                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
+                 params_base.speculative.draft.ctx_dft = ctx_dft;
+@@ -1920,4 +1935,8 @@ private:
+             SRV_TRC("%s", "speculative decoding context initialized\n");
+         } else {
++            if (paired12()) {
++                SRV_ERR("%s", "V12 DFlash2 initialization failed\n");
++                return false;
++            }
+             spec_init.reset();
+             ctx_dft   = nullptr;
+@@ -2127,4 +2146,18 @@ private:
+             mix_u64((uint64_t) params_base.speculative.draft.cache_type_k);
+             mix_u64((uint64_t) params_base.speculative.draft.cache_type_v);
++            if (paired12()) {
++                mix_u64(ps5lm_pair::version);
++                mix_u64(llama_model_size(model_dft));
++                mix_u64(llama_model_n_swa(model_dft));
++                mix_u64(llama_n_ubatch(ctx_dft));
++                // Package mount paths can differ after restarting the console.
++                const auto & path = params_base.speculative.draft.mparams.path;
++                const auto file=path.substr(path.find_last_of('/')+1);
++                mix(file.data(),file.size());
++                for(const char * key:{"general.name","general.file_type","dflash.block_size"}) {
++                    char value[256]={};
++                    if(llama_model_meta_val_str(model_dft,key,value,sizeof(value)-1)>=0) mix(value,std::strlen(value));
++                }
++            }
+         }
+         return h;
+@@ -3244,13 +3277,40 @@ private:
+     }
+ 
+-    // n_tokens_cur: the number of tokens added to the batch for the current slot
++    bool paired12() const {
++        return ctx_dft && model_dft && llama_model_dflash_variant(model_dft)==LLAMA_DFLASH_VARIANT_DFLASH2;
++    }
++    bool draft_covers12(int id, int64_t n, bool exact=true) const {
++        if (!paired12()) return true;
++        auto mem=llama_get_memory(ctx_dft);
++        return mem && ps5lm_pair::covers(n,llama_memory_seq_pos_min(mem,id),
++                   llama_memory_seq_pos_max(mem,id),llama_model_n_swa(model_dft),exact);
++    }
++    bool restore_pair12(const common_prompt_checkpoint & cp, server_slot & slot, bool retry) {
++        const auto n=cp.n_tokens;
++        const bool ok=ps5lm_pair::restore(cp,[&] {
++            auto mem=llama_get_memory(ctx_dft);
++            return mem && llama_memory_seq_rm(mem,slot.id,-1,-1) &&
++                   cp.load_dft(ctx_dft,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE) && draft_covers12(slot.id,n);
++        },[&] {
++            if (retry) return llama_ps5lm_retry_checkpoint(ctx_tgt,slot.id,(llama_pos)n,cp.data_tgt.data(),cp.data_tgt.size());
++            return cp.load_tgt(ctx_tgt,slot.id,LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
++                   llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)==n-1;
++        },[&] { common_speculative_set_state(spec.get(),slot.id,cp.data_spec); });
++        SLT_INF(slot,"PS5TRACE pair task=%d n=%lld retry=%d ok=%d draft_bytes=%zu\n",
++                slot.task->id,(long long)n,(int)retry,(int)ok,cp.data_dft.size());
++        return ok;
++    }
++
+     bool disk_points11() const {
+-        return !ctx_dft && prompt_cache && !prompt_cache->disk_disabled && params_base.n_ctx_checkpoints>0;
++        return (!ctx_dft || paired12()) && prompt_cache && !prompt_cache->disk_disabled && params_base.n_ctx_checkpoints>0;
+     }
+ 
+     using ref11 = std::shared_ptr<const common_prompt_checkpoint>;
+-    ref11 open_point11(const ref11 &cp) const {
++    ref11 open_point11(const ref11 &cp, int task12=-1) const {
+         if (!cp || !cp->ssd11) return cp;
++        const auto t_wait=ggml_time_us();
++        prompt_cache->writer11.finish();
+         const auto start=ggml_time_us();
++        SRV_INF("PS5TRACE writer task=%d before=read source_task=%d wait_ms=%.3f\n",task12,cp->id_task,(start-t_wait)/1000.0);
+         auto temp=prompt_cache->writer11.read(cp);
+         if (temp) {
+@@ -3263,4 +3323,5 @@ private:
+     }
+ 
++    // n_tokens_cur is the number of tokens just added to the batch for this slot.
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
+         const int id_task = slot.task->id;
+@@ -3268,5 +3329,7 @@ private:
+         const bool disk11=disk_points11();
+         if (disk11) {
++            const auto t_wait=ggml_time_us();
+             prompt_cache->writer11.finish();
++            SLT_INF(slot,"PS5TRACE writer task=%d before=capture wait_ms=%.3f\n",id_task,(ggml_time_us()-t_wait)/1000.0);
+             ps5lm_ssd::prune_failed(slot.prompt.checkpoints);
+         } else {
+@@ -3332,6 +3395,16 @@ private:
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+ 
+-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        if (paired12() && (pos_max!=cur.n_tokens-1 || pos_min!=pos_max || !draft_covers12(slot.id,cur.n_tokens))) {
++            SLT_WRN(slot,"PS5TRACE pair_skip task=%d n=%lld unsynchronized\n",id_task,(long long)cur.n_tokens);
++            return;
++        }
++        try {
++            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++            cur.update_dft(ctx_dft, slot.id, paired12() ? LLAMA_STATE_SEQ_FLAGS_NONE : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        } catch (const std::bad_alloc &) {
++            SLT_WRN(slot,"%s","V12 checkpoint skipped, insufficient RAM\n");
++            return;
++        }
++        if (paired12() && !ps5lm_pair::valid(cur)) return;
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+@@ -3353,4 +3426,8 @@ private:
+         }
+ 
++        if (paired12()) {
++            SLT_INF(slot,"PS5TRACE pair_save task=%d n=%lld target=%zu draft=%zu spec=%zu\n",
++                 id_task,(long long)cur.n_tokens,cur.data_tgt.size(),cur.data_dft.size(),cur.data_spec.size());
++        }
+         const auto bytes11=cur.size();
+         if (disk11 && !prompt_cache->queue_checkpoint11(cur)) {
+@@ -3363,5 +3440,7 @@ private:
+             if (points11.size()>=(size_t)params_base.n_ctx_checkpoints ||
+                     std::any_of(points11.begin(),points11.end(),same)) {
++                const auto wait=ggml_time_us();
+                 prompt_cache->writer11.finish();
++                SLT_INF(slot,"PS5TRACE writer task=%d before=replace wait_ms=%.3f\n",id_task,(ggml_time_us()-wait)/1000.0);
+                 if (cur.ssd11->state.load()!=1) return;
+                 points11.remove_if(same);
+@@ -3395,8 +3474,8 @@ private:
+ 
+     template <typename Buf>
+-    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read) {
++    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read, uint64_t cap=UINT64_MAX) {
+         uint64_t n = 0;
+         // check the size against the bytes left in the file before allocating, the size field may be corrupted
+-        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n_read > n_avail || n > n_avail - n_read) {
++        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n_read > n_avail || n > n_avail - n_read || n > cap) {
+             return false;
+         }
+@@ -3431,5 +3510,5 @@ private:
+         }
+         const uint32_t magic   = SLOT_CKPT_MAGIC;
+-        const uint32_t version = SLOT_CKPT_VERSION;
++        const uint32_t version = paired12() ? ps5lm_pair::version : SLOT_CKPT_VERSION;
+         uint32_t count = 0;
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+@@ -3440,5 +3519,5 @@ private:
+             // Hibernation is self-contained, never serialize a transient path.
+             auto materialized11=open_point11(ckpt);
+-            if (!materialized11) {
++            if (!materialized11 || (paired12() && !ps5lm_pair::valid(*materialized11))) {
+                 // A missing optional snapshot must not prevent saving a valid KV.
+                 SLT_WRN(slot, "%s", "V11 omitting unavailable checkpoint from slot\n");
+@@ -3453,4 +3532,8 @@ private:
+             ckpt_write_buf(ofs, cur.data_dft,  n_written);
+             ckpt_write_buf(ofs, cur.data_spec, n_written);
++            if (paired12()) {
++                const auto hash=ps5lm_pair::point_hash(sys_cache_fingerprint(),cur);
++                ckpt_write(ofs,&hash,sizeof(hash),n_written);
++            }
+         }
+         ofs.seekp(count_at);
+@@ -3481,5 +3564,5 @@ private:
+             return 0;
+         }
+-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CKPT_VERSION ||
++        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != (paired12() ? ps5lm_pair::version : SLOT_CKPT_VERSION) ||
+             !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
+             SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+@@ -3507,13 +3590,24 @@ private:
+                     n_read+=len;
+                 }
++                uint64_t skipped=0;
++                if (paired12() && !ckpt_read(ifs,&skipped,sizeof(skipped),n_read)) return 0;
+                 continue;
+             }
+             ++selected;
+-            if (!ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
+-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
+-                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
++            if (!ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read,paired12() ? (128u<<20) : UINT64_MAX) ||
++                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read,paired12() ? ps5lm_pair::max_draft_bytes : UINT64_MAX) ||
++                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read,paired12() ? (1u<<20) : UINT64_MAX)) {
+                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                 return 0;
+             }
++            if (paired12()) {
++                uint64_t expected=0;
++                if (!ckpt_read(ifs,&expected,sizeof(expected),n_read)) return 0;
++                if (!ps5lm_pair::valid(cur) || cur.n_tokens>slot.prompt.n_tokens() ||
++                    expected!=ps5lm_pair::point_hash(sys_cache_fingerprint(),cur)) {
++                    SLT_WRN(slot,"V12 discarded incompatible checkpoint pair %u\n",i);
++                    continue;
++                }
++            }
+             // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
+             if (cur.data_tgt.empty()) {
+@@ -3532,5 +3626,5 @@ private:
+         }
+         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
+-        if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
++        if (!paired12() && ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
+             const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+@@ -3558,6 +3652,10 @@ private:
+         std::vector<uint8_t> data_spec;
+         if (ctx_dft != nullptr) {
+-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
++            const size_t bytes=llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
++            if (paired12() && (!bytes || bytes>ps5lm_pair::max_draft_bytes ||
++                 !draft_covers12(slot.id,slot.prompt.n_tokens()) ||
++                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)!=slot.prompt.n_tokens()-1)) return false;
++            try { data_dft.resize(bytes); } catch (...) { return false; }
++            if (llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), bytes, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE)!=bytes) return false;
+         }
+         common_speculative_get_state(spec.get(), slot.id, data_spec);
+@@ -3571,9 +3669,13 @@ private:
+         }
+         const uint32_t magic   = SLOT_DRAFT_MAGIC;
+-        const uint32_t version = SLOT_DRAFT_VERSION;
++        const uint32_t version = paired12() ? ps5lm_pair::version : SLOT_DRAFT_VERSION;
+         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+         ckpt_write(ofs, &version, sizeof(version), n_written);
+         ckpt_write_buf(ofs, data_dft,  n_written);
+         ckpt_write_buf(ofs, data_spec, n_written);
++        if (paired12()) {
++            const auto hash=ps5lm_pair::digest(ps5lm_pair::digest(sys_cache_fingerprint() ^ uint64_t(slot.prompt.n_tokens()),data_dft),data_spec);
++            ckpt_write(ofs,&hash,sizeof(hash),n_written);
++        }
+         ofs.close();
+         if (!ofs) {
+@@ -3605,10 +3707,15 @@ private:
+         std::vector<uint8_t> data_dft;
+         std::vector<uint8_t> data_spec;
+-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
+-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
+-            !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
++        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != (paired12() ? ps5lm_pair::version : SLOT_DRAFT_VERSION) ||
++            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read,paired12() ? ps5lm_pair::max_draft_bytes : UINT64_MAX) ||
++            !ckpt_read_buf(ifs, data_spec, n_avail, n_read,paired12() ? (1u<<20) : UINT64_MAX)) {
+             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
+             return 0;
+         }
++        if (paired12()) {
++            uint64_t expected=0;
++            if (data_dft.empty() || !ckpt_read(ifs,&expected,sizeof(expected),n_read) || n_read!=n_avail ||
++                expected!=ps5lm_pair::digest(ps5lm_pair::digest(sys_cache_fingerprint() ^ uint64_t(slot.prompt.n_tokens()),data_dft),data_spec)) return 0;
++        }
+         if (!data_dft.empty()) {
+             if (ctx_dft == nullptr ||
+@@ -3618,7 +3725,9 @@ private:
+                 }
+                 SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
+-                return n_read;
++                return paired12() ? 0 : n_read;
+             }
+         }
++        if (paired12() && (!draft_covers12(slot.id,slot.prompt.n_tokens()) ||
++            llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)!=slot.prompt.n_tokens()-1)) return 0;
+         if (!data_spec.empty()) {
+             common_speculative_set_state(spec.get(), slot.id, data_spec);
+@@ -4003,4 +4112,10 @@ private:
+                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
++                    if (paired12() && !nread_dft) {
++                        slot->prompt_clear();
++                        common_speculative_clear_state(spec.get(),slot->id);
++                        send_error(task,"Missing or incompatible DFlash2 state. Replay the prompt or use the original profile.",ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
+ 
+                     const int64_t t_end = ggml_time_us();
+@@ -4997,17 +5112,27 @@ private:
+                                 }
+ 
+-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
++                                // The live draft may already have evicted the requested prefix.
++                                const auto usable_min = paired12() && !draft_covers12(slot.id,n_past-(has_new_tokens?0:1),false)
++                                        ? INT32_MAX : pos_min;
++                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, usable_min);
+ 
+                                 ref11 read11;
+                                 while (reuse.ckpt) {
+-                                    read11=open_point11(reuse.ckpt);
+-                                    if (read11) break;
++                                    read11=open_point11(reuse.ckpt,slot.task->id);
++                                    if (read11 && (!paired12() ||
++                                          (read11->n_tokens==reuse.n_past && restore_pair12(*read11,slot,false)))) break;
++                                    read11.reset();
+                                     slot.prompt.checkpoints.remove(reuse.ckpt);
+-                                    reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
++                                    // Until another complete pair is loaded, neither live half is reusable.
++                                    reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, paired12()?INT32_MAX:pos_min);
++                                }
++                                if (paired12() && !read11 && reuse.n_past==0) {
++                                    slot.mem.seq_rm(slot.id,-1,-1);
++                                    common_speculative_clear_state(spec.get(),slot.id);
+                                 }
+                                 SLT_INF(slot, "PS5TRACE rewind task=%d prefix_limit=%lld chosen=%lld reusable=%lld\n",
+                                         slot.task->id, (long long)n_past, read11 ? (long long)read11->n_tokens : -1LL,
+                                         (long long)reuse.n_past);
+-                                if (read11) {
++                                if (read11 && !paired12()) {
+                                     const auto & cur = *read11;
+ 
+@@ -5079,5 +5204,6 @@ private:
+                                         bool sys_ok = false;
+                                         try {
+-                                            sys_ok = sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id);
++                                            sys_ok = sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id) &&
++                                                     draft_covers12(slot.id,e->tokens.size());
+                                         } catch (const std::exception & err) {
+                                             SLT_WRN(slot, "system cache: cannot restore the prefix state: %s\n", err.what());
+@@ -5220,11 +5346,12 @@ private:
+                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
+ 
+-                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
++                    if (!slot.mem.try_seq_rm(slot.id, p0, -1) ||
++                        (p0 > 0 && paired12() && !draft_covers12(slot.id,p0))) {
+                         bool recovered = false;
+                         auto & points = slot.prompt.checkpoints;
+                         SLT_WRN(slot, "V10 rewind failed at %d, %zu candidates\n", (int)p0, points.size());
+                         // Only rewind a shared text prefix before processing any new tokens.
+-                        // Do not touch draft, multimodal or shared-batch state here.
+-                        if (p0 > 0 && !ctx_dft && !input_tokens.has_mtmd &&
++                        // Only the paired draft has an independent, complete window snapshot.
++                        if (p0 > 0 && (!ctx_dft || paired12()) && !input_tokens.has_mtmd &&
+                             slot.stats.n_prompt_processed == 0 && !slot.task->n_tokens_shared &&
+                             slot.task->type == SERVER_TASK_TYPE_COMPLETION && n_swa_reuse == 0) {
+@@ -5238,5 +5365,5 @@ private:
+                                     continue;
+                                 }
+-                                auto read11=open_point11(points.back());
++                                auto read11=open_point11(points.back(),slot.task->id);
+                                 if (!read11) { points.pop_back(); continue; }
+                                 const auto & cp = *read11;
+@@ -5245,7 +5372,8 @@ private:
+                                     cp.pos_max == n - 1 && cp.pos_min == cp.pos_max &&
+                                     slot.prompt.tokens.pos_next(n) == n &&
+-                                    llama_ps5lm_retry_checkpoint(ctx_tgt, slot.id, (llama_pos)n,
+-                                        cp.data_tgt.data(), cp.data_tgt.size())) {
+-                                    common_speculative_set_state(spec.get(), slot.id, cp.data_spec);
++                                    (paired12() ? restore_pair12(cp,slot,true) :
++                                      llama_ps5lm_retry_checkpoint(ctx_tgt, slot.id, (llama_pos)n,
++                                        cp.data_tgt.data(), cp.data_tgt.size()))) {
++                                    if (!paired12()) common_speculative_set_state(spec.get(), slot.id, cp.data_spec);
+                                     slot.prompt.tokens.keep_first(n);
+                                     slot.stats.n_prompt_cached = n;
+@@ -5261,4 +5389,5 @@ private:
+                             SLT_WRN(slot, "V10 full prompt replay after failed rewind at %d\n", (int)p0);
+                             slot.mem.seq_rm(slot.id, -1, -1);
++                            if (paired12()) common_speculative_clear_state(spec.get(),slot.id);
+                             slot.prompt.tokens.keep_first(0);
+                             points.clear();
+@@ -5318,5 +5447,5 @@ private:
+                     // A cold prompt has no prefix. Split a sufficiently long one near its midpoint.
+                     const bool pin9 = do_checkpoint && (disk_points11() || params_base.n_ctx_checkpoints == 2) &&
+-                        !ctx_dft && !input_tokens.has_mtmd && !slot.task->n_tokens_shared &&
++                        (!ctx_dft || paired12()) && !input_tokens.has_mtmd && !slot.task->n_tokens_shared &&
+                         n_swa_reuse == 0 && llama_model_is_hybrid(model_tgt);
+                     const int64_t total9 = (int64_t)slot.task->n_tokens();
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 74553ec..d60bdfe 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1029,6 +1029,8 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     }
+ 
+-    writer11.finish();
++    // A ticket already reserves its full size. The worker owns its detached
++    // buffers, never ctx_tgt/ctx_dft. Wait only when materializing a point.
+     const bool indexed11 = ps5lm_ssd::indexed(prompt.checkpoints);
++    if (!indexed11 && !prompt.checkpoints.empty()) writer11.finish();
+     const size_t ckpts_est = indexed11 ? 0 : estimate_checkpoints_bytes(prompt.checkpoints);
+     const size_t total_est = cur_size + 4096 + ckpts_est;
+@@ -1245,4 +1247,5 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                     }
+                 }
++                if (ok && bool(ctx_dft) != !it_best->disk_path_dft.empty()) ok=false;
+                 if (ok && !it_best->disk_path_dft.empty()) {
+                     GGML_ASSERT(ctx_dft);

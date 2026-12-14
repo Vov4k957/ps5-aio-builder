@@ -1,0 +1,410 @@
+diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
+index a076acd..7e7bd33 100644
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -136,4 +136,6 @@ std::string value11(const Settings &s,int i){
+     const std::string key=e.key;
+     if (key=="--ctx-checkpoints") return std::to_string(s.config11.point_limit());
++    if (key=="--spec-type") return s.config11.value(key,"none");
++    if (key=="--spec-draft-n-max") return s.config11.value(key,"3");
+     std::string fallback="auto";
+     if (key=="--mmproj" || key=="--moe-stream" || key=="--cache-disk" ||
+@@ -1162,8 +1164,4 @@ void Dashboard::update_settings(const hui::InputFrame & input, ui::Feedback & fe
+         return;
+     }
+-    if (cfgIndex11(id)>=0 && settings_.config11.locked.count(c.rows[setting_row_].help)) {
+-        feedback.play(Cue::error);
+-        return;
+-    }
+     // Cross does what the row is: clears, flips a switch, or opens its choices.
+     if (id == Setting::clear_scratch) {
+@@ -2152,5 +2150,4 @@ void Dashboard::draw_settings(gfx::DrawList & l) const {
+         const float y = kListY + kRowPitch * (float) (i-offset11);
+         if (setting_category_==0) {
+-            const bool locked=settings_.config11.locked.count(r.help)>0;
+             const auto value=value11(settings_,i);
+             const auto col=in_rows_ && i==setting_row_?kInk:kInk2;
+@@ -2161,17 +2158,7 @@ void Dashboard::draw_settings(gfx::DrawList & l) const {
+                 note+="  /  Без SSD до 2 точек";
+             put(l,f.regular,note,kListX+28,y+66,20,kInk3);
+-            // Draw the padlock in geometry, independent of emoji font support.
+-            if (locked) {
+-                const float x=kRight-188;
+-                l.rounded_rect({x,y+43,18,14},3,kInk2);
+-                l.line(x+3,y+43,x+3,y+35,2,kInk2);
+-                l.line(x+3,y+35,x+15,y+35,2,kInk2);
+-                l.line(x+15,y+35,x+15,y+43,2,kInk2);
+-                put(l,f.regular,"Из файла",kRight-28,y+51,22,kInk2,gfx::Align::right);
+-            } else {
+-                l.line(kRight-44,y+36,kRight-36,y+44,2.4f,col);
+-                l.line(kRight-36,y+44,kRight-28,y+36,2.4f,col);
+-            }
+-            put(l,f.regular,f.regular.font->fit(value,23,kRight-kListX-700),kRight-(locked?220:70),y+50,23,col,gfx::Align::right);
++            l.line(kRight-44,y+36,kRight-36,y+44,2.4f,col);
++            l.line(kRight-36,y+44,kRight-28,y+36,2.4f,col);
++            put(l,f.regular,f.regular.font->fit(value,23,kRight-kListX-700),kRight-70,y+50,23,col,gfx::Align::right);
+             continue;
+         }
+diff --git a/ps5/app/editor12.inc b/ps5/app/editor12.inc
+new file mode 100644
+index 0000000..b005021
+--- /dev/null
++++ b/ps5/app/editor12.inc
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Included inside profile11. A pending candidate gets one boot. Restore the
++// previous file only if no one has changed the candidate since the trial.
++static bool save12(const std::string &path,const std::string &body,const std::string &expected) {
++    if (body.empty() || body.size()>65536) return false;
++    const auto tmp=path+".v12-write";
++    int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
++    if(fd<0) return false;
++    size_t i=0;
++    while(i<body.size()) {
++        auto n=::write(fd,body.data()+i,body.size()-i);
++        if(n<0 && errno==EINTR) continue;
++        if(n<=0) break;
++        i+=size_t(n);
++    }
++    const bool closed=::close(fd)==0;
++    if(closed && i==body.size() && v5::read_config(tmp)==body &&
++       (expected.empty() ? !exists11(path) : v5::read_config(path)==expected) &&
++       std::rename(tmp.c_str(),path.c_str())==0) return true;
++    std::remove(tmp.c_str());
++    return false;
++}
++static bool recover12(const std::string &path) {
++    const auto pending=path+".v12-pending", boot=path+".v12-boot", backup=path+".v12-before";
++    for (auto &mark:{boot,pending}) {
++        if (!exists11(mark)) continue;
++        const auto candidate=v5::read_config(mark);
++        if (candidate.empty()) return false;
++        if (v5::read_config(path)==candidate) {
++            if(mark==pending) return std::rename(pending.c_str(),boot.c_str())==0;
++            const auto prior=v5::read_config(backup);
++            if(prior.empty()) return false;
++            if(prior=="-") {
++                if(v5::read_config(path)!=candidate || std::remove(path.c_str())) return false;
++            } else if(prior.front()!='+' || !save12(path,prior.substr(1),candidate)) return false;
++        }
++        if(std::remove(mark.c_str())) return false;
++    }
++    return true;
++}
++bool Source::confirm() const {
++    if(!write(".v11-ok",{})) return false;
++    const auto boot=path+".v12-boot";
++    if (exists11(boot) && std::remove(boot.c_str())) return false;
++    if (!exists11(path+".v12-pending")) std::remove((path+".v12-before").c_str());
++    return true;
++}
++static std::string token12(std::string v) {
++    v.erase(0,v.find_first_not_of(" \t"));
++    v.erase(v.find_last_not_of(" \t\r\n")+1);
++    return v.empty() || v.front()=='#' ? "" : v;
++}
++static Lines tokens12(const std::string &text) {
++    std::istringstream in(text);
++    Lines result;
++    for(std::string line;std::getline(in,line);) {
++        auto v=token12(line);
++        if(!v.empty()) result.push_back(v);
++    }
++    return result;
++}
++bool Source::stage_file(const Map &updates) {
++    if(read_error || updates.empty()) return false;
++    const auto current=v5::read_config(path);
++    if ((current.empty() && exists11(path)) || current.find('\0')!=std::string::npos ||
++         (!opened.empty() && current.empty())) return false;
++    const auto old=parse(tokens12(opened),environment), fresh=parse(tokens12(current),environment);
++    for(const auto &[key,val]:updates) {
++        if(old.count(key)!=fresh.count(key) || (old.count(key) && old.at(key)!=fresh.at(key))) return false;
++        const auto found=std::find_if(std::begin(entries),std::end(entries),
++                [&](const Entry &e){return key==e.key && (e.kind==env)==environment;});
++        if(found==std::end(entries) || val.empty() || val.find_first_of(" \t\r\n")!=std::string::npos ||
++            (" "+std::string(found->choices)+" ").find(" "+val+" ")==std::string::npos) return false;
++    }
++    const std::string nl=current.find("\r\n")!=std::string::npos ? "\r\n" : "\n";
++    std::string input=current, output;
++    if(input.empty()) {
++        const auto seed=plan.empty()?lines():plan;
++        for (size_t i=0;i<seed.size();++i) {
++            if(!environment && (seed[i]=="-m" || seed[i]=="--model" || seed[i]=="--spec-draft-model")) { ++i; continue; }
++            input+=seed[i]+nl;
++        }
++    }
++    // Preserve unrecognized options, whitespace, comments and original line endings.
++    bool skip_value=false;
++    for(size_t i=0;i<input.size();) {
++        auto j=input.find('\n',i); j=j==std::string::npos?input.size():j+1;
++        const auto rawline=input.substr(i,j-i), value=token12(rawline);
++        i=j;
++        if(value.empty()) {output+=rawline; continue;}
++        if(skip_value) {
++            if(value.front()=='-' && value.size()>1 && (value[1]<'0' || value[1]>'9')) return false;
++            skip_value=false;
++            continue;
++        }
++        const auto eq=value.find('=');
++        const auto key=value.substr(0,eq);
++        if(environment && (eq==std::string::npos || !eq)) return false;
++        bool skip=false;
++        for(const auto &e:entries) if((e.kind==env)==environment && updates.count(e.key) && match(e,key)) {
++            skip=true;
++            skip_value=eq==std::string::npos && takes_value(e,key);
++            break;
++        }
++        if(!skip) output+=rawline;
++    }
++    if(skip_value) return false;
++    if(!output.empty() && output.back()!='\n') output+=nl;
++    for(auto &line:merge({},updates,environment)) output+=line+nl;
++    const auto result=tokens12(output);
++    if(result.empty() || output.size()>65536 ||
++       parse(result,environment)!=parse(merge(tokens12(input),updates,environment),environment)) return false;
++    if(output!=current) {
++        const auto backup=path+".v12-before",pending=path+".v12-pending";
++        const auto previous=v5::read_config(pending);
++        if (previous.empty() || previous!=current) {
++            // Reserve one byte to distinguish an absent original from a real file.
++            if(!save12(backup,current.empty()?"-":"+"+current,v5::read_config(backup))) return false;
++        }
++        if(!save12(pending,output,previous)) return false;
++        if(!save12(path,output,current)) {
++            if(previous.empty()) std::remove(pending.c_str());
++            else save12(pending,previous,output);
++            return false;
++        }
++    }
++    opened=output;
++    for(const auto &e:updates) staged[e.first]=e.second;
++    return true;
++}
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+index aad0077..8fc4f5a 100644
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -923,5 +923,5 @@ int main(int, char **) {
+         mkdir("/data/PS5LM/slots",0777);
+     if (full) mkdir("/data/PS5LM/slot-test-1213",0777);
+-    ps5lm::log_line("V11: profile selector enabled, trial=%d\n",int(trial_boot5));
++    ps5lm::log_line("V12: config editor enabled, trial=%d\n",int(trial_boot5));
+     // Driver and backend switches to measure with, one NAME=value a line in
+     // env.txt, set before the GPU opens; only the driver's, ggml's, llama's and
+@@ -936,4 +936,6 @@ int main(int, char **) {
+         // Profiles cannot redirect packaged weights to a previous installation.
+         if (name == "LLAMA_SPLIT_FALLBACK_DIR" || name == "LLAMA_SPLIT_LAST_FILE" ||
++            name == "LLAMA_ARG_SPEC_TYPE" || name == "LLAMA_ARG_SPEC_DRAFT_MODEL" ||
++            name == "LLAMA_ARG_SPEC_DRAFT_HF_REPO" ||
+             name == "LLAMA_ARG_MODEL" || name == "LLAMA_ARG_MODEL_URL" ||
+             name == "LLAMA_ARG_HF_REPO" || name == "LLAMA_ARG_HF_FILE" ||
+@@ -1211,5 +1213,5 @@ int main(int, char **) {
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V11 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V12 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+@@ -1223,5 +1225,14 @@ int main(int, char **) {
+                 auto active=profile11::launch(runtime,profile.args.edits,manual.empty(),full);
+                 const auto values=profile11::parse(active,false);
++                profile.args.plan=active;
+                 args=package10::resolve(active,info);
++                const std::string mode=values.count("--spec-type")?values.at("--spec-type"):"none";
++                const bool valid=package10::configure_draft(args,pkg,mode);
++                if (!valid) {
++                    notify("PS5LM: DFlash2 requires one compatible draft in models. Starting without it.");
++                    commit11=false;
++                }
++                ps5lm::log_line("V12 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++                    int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+                 if (values.count("--mmproj") && values.at("--mmproj")=="on" && info.mmproj.empty()) {
+                     notify("PS5LM: missing projector in package. Keeping last working config.");
+@@ -1234,5 +1245,5 @@ int main(int, char **) {
+                 model_part.args = args;
+             }
+-            ps5lm::log_line("V11 package: %s (%zu part(s)), %s\n", path.c_str(), pkg.parts.size(),
++            ps5lm::log_line("V12 package: %s (%zu part(s)), %s\n", path.c_str(), pkg.parts.size(),
+                             manual.empty() ? "automatic plan" : "manual settings");
+         } else if (!unloaded) {
+@@ -1267,4 +1278,6 @@ int main(int, char **) {
+             models.settings.config11=profile.page(args);
+             auto &effective=models.settings.config11.effective;
++            effective.emplace("--spec-type","none");
++            effective.emplace("--spec-draft-n-max","3");
+             effective.emplace("--cache-disk","off");
+             effective.emplace("--cache-disk-mib","4096");
+@@ -1365,5 +1378,5 @@ int main(int, char **) {
+             commit11=false;
+             if (!profile.commit()) notify("PS5LM: cannot save one or more profile defaults");
+-            else ps5lm::log_line("V11 config confirmed at Ready\n");
++            else ps5lm::log_line("V12 config confirmed at Ready\n");
+         }
+         if (trial_boot5 && serving && !was_serving) {
+@@ -1528,6 +1541,10 @@ int main(int, char **) {
+                     notify("PS5LM: wait for Ready before editing settings");
+                     dash.set_settings(was);
++                } else if (dash.settings().config11.value("--spec-type")=="draft-dflash2" &&
++                           (models.pkg.drafts.size()!=1 || models.pkg.model.arch!="qwen4exp" || models.pkg.model.n_embd!=2048)) {
++                    notify("PS5LM: put one Qwen4 35B DFlash2 GGUF in the package models folder.");
++                    dash.set_settings(was);
+                 } else if (!profile.stage(dash.settings().config11)) {
+-                    notify("PS5LM: could not save the change");
++                    notify("PS5LM: config changed externally or write failed. Reopen the app.");
+                     dash.set_settings(was);
+                 } else {
+diff --git a/ps5/app/package.hpp b/ps5/app/package.hpp
+index 88057f4..c499c62 100644
+--- a/ps5/app/package.hpp
++++ b/ps5/app/package.hpp
+@@ -17,4 +17,5 @@ struct Package {
+     ModelInfo model;
+     Args parts;
++    Args drafts;
+     std::string error;
+ };
+@@ -42,4 +43,10 @@ inline Package discover(const std::string & dir) {
+     for (const auto & path : names) {
+         auto m = ps5lm::read_package_header(path);
++        // Drafts are never candidates for the main model or one of its shards.
++        if (m.arch == "dflash") {
++            if (m.ok && !m.pkg_index && m.pkg_count<=1 && m.n_layer==5 && m.n_embd==2048)
++                pkg.drafts.push_back(path);
++            continue;
++        }
+         if (m.pkg_kind == "adapter" || m.pkg_kind == "lora") continue;
+         if (m.pkg_kind == "mmproj" || m.arch == "clip" || !m.projector_type.empty()) {
+@@ -112,4 +119,27 @@ inline Args resolve(const Args & input, const ModelInfo & model) {
+ }
+ 
++// Resolve the draft only from this package. A stale path cannot enable
++// speculative decoding after the user switches it off.
++inline bool configure_draft(Args & args, const Package & pkg, const std::string & mode) {
++    Args clean;
++    for (size_t i=0;i<args.size();++i) {
++        const auto eq=args[i].find('=');
++        const auto key=args[i].substr(0,eq);
++        if (key=="--spec-type" || key=="--spec-draft-model" || key=="-md" || key=="--model-draft" ||
++            key=="--spec-draft-hf" || key=="-hfd" || key=="-hfrd" || key=="--hf-repo-draft") {
++            if (eq==std::string::npos && i+1<args.size() && args[i+1].rfind("-",0)!=0) ++i;
++        } else clean.push_back(args[i]);
++    }
++    args.swap(clean);
++    if (mode.empty() || mode=="none") return true;
++    if (mode!="draft-dflash2") {
++        args.insert(args.end(),{"--spec-type",mode});
++        return true;
++    }
++    if (pkg.drafts.size()!=1 || pkg.model.arch!="qwen4exp" || pkg.model.n_embd!=2048) return false;
++    args.insert(args.end(),{"--spec-type","draft-dflash2","--spec-draft-model",pkg.drafts.front()});
++    return true;
++}
++
+ inline bool publish_parts(const Package & pkg) {
+     for (size_t i = 0; i < pkg.parts.size(); ++i) {
+diff --git a/ps5/app/profile11.hpp b/ps5/app/profile11.hpp
+index 0e57b68..df92774 100644
+--- a/ps5/app/profile11.hpp
++++ b/ps5/app/profile11.hpp
+@@ -36,5 +36,7 @@ inline constexpr Entry entries[]={
+     {"Пакет","-b","256 512 1024 2048 4096",arg,"--batch-size"},
+     {"Потоковая загрузка MoE","--moe-stream","off on",flag},
+-    {"Кэш MoE, МиБ","--moe-cache-mib","4096 5120 6144 7168 7680 8192"},
++    {"Кэш MoE, МиБ","--moe-cache-mib","4096 5120 6144 6656 7168 7680 8192"},
++    {"DFlash2","--spec-type","none draft-dflash2"},
++    {"Глубина DFlash2","--spec-draft-n-max","1 2 3 4 5 6 7"},
+     {"Слои GPU","-ngl","0 16 24 32 40 999",arg,"--gpu-layers","--n-gpu-layers"},
+     {"Подбор по памяти","-fit","off on",arg,"--fit"},
+@@ -121,5 +123,5 @@ inline Lines launch(const Lines &runtime,Map overrides,bool automatic,bool full)
+ }
+ struct Page {
+-    Map effective,locked,edit;
++    Map effective,edit;
+     bool operator==(const Page &)const=default;
+     std::string value(const std::string &key,const std::string &def="auto")const{
+@@ -142,5 +144,4 @@ struct Page {
+     Lines choices(const Entry &e) const {
+         Lines result;
+-        if (locked.count(e.key)) return result;
+         const std::string opts=e.choices;
+         for (size_t i=0;i<opts.size();) {
+@@ -155,11 +156,14 @@ struct Page {
+     }
+     void apply(const std::string &key,const std::string &v){
+-        if(!locked.count(key))edit[key]=v;
++        edit[key]=v;
+     }
+ };
+ struct Source {
+     std::string path;
+-    Lines raw;
+-    Map edits,locked;
++    Lines raw,plan;
++    Map edits,staged;
++    std::string opened;
++    bool stage_file(const Map &updates);
++    bool confirm()const;
+     bool external=false,read_error=false,known=false;
+     bool environment=false;
+@@ -180,5 +184,4 @@ struct Profile {
+         p.effective.insert(values.begin(),values.end());
+         for(auto *src:{&args,&vars}){
+-            p.locked.insert(src->locked.begin(),src->locked.end());
+             for(auto &v:src->edits)p.effective[v.first]=v.second;
+         }
+@@ -186,11 +189,17 @@ struct Profile {
+     }
+     bool commit()const {
+-        bool a=args.write(".v11-ok",{}), b=vars.write(".v11-ok",{});
++        const bool a=args.confirm(),b=vars.confirm();
+         return a && b;
+     }
+-    bool stage(const Page &p)const {
+-        bool a=false,b=false;
+-        for(auto &e:entries) if(p.edit.count(e.key)) (e.kind==env?b:a)=true;
+-        return (!a || args.write(".v11-next",p.edit)) && (!b || vars.write(".v11-next",p.edit));
++    bool stage(const Page &p) {
++        // The dashboard sends its cumulative set. Apply only changed fields
++        // so an earlier edit cannot overwrite a later manual change.
++        Map a,b;
++        for(auto &e:entries) if(p.edit.count(e.key)) {
++            auto &src=e.kind==env?vars:args;
++            if (!src.staged.count(e.key) || src.staged.at(e.key)!=p.edit.at(e.key))
++                (e.kind==env?b:a)[e.key]=p.edit.at(e.key);
++        }
++        return (a.empty() || args.stage_file(a)) && (b.empty() || vars.stage_file(b));
+     }
+ };
+diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
+index ccf7189..cfdb099 100644
+--- a/ps5/app/profile11.inc
++++ b/ps5/app/profile11.inc
+@@ -21,8 +21,10 @@ static bool decode(const std::string &path,Lines &raw,Map &edits){
+     } catch(...) {return false;}
+ }
++#include "editor12.inc"
+ void Source::open(const std::string &path_,const std::string &pkg,bool is_env){
+     *this=Source{};
+     path=path_;
+     environment=is_env;
++    if (!recover12(path)) { read_error=true; return; }
+     const auto ok=path+".v11-ok", pending=path+".v11-next";
+     const bool saved=exists11(ok);
+@@ -62,12 +64,13 @@ void Source::open(const std::string &path_,const std::string &pkg,bool is_env){
+     }
+     raw=std::move(lines);
+-    locked=std::move(parsed);
++    opened=body;
+     external=true;
+-    for(auto &v:locked)edits.erase(v.first);
++    // The text file is authoritative even if a key has been removed.
++    edits.clear();
+ }
+ bool Source::write(const std::string &suffix,const Map &updates)const{
+     if(read_error)return false;
+     Map desired=edits;
+-    for(auto &e:entries) if((e.kind==env)==environment && updates.count(e.key) && !locked.count(e.key))
++    for(auto &e:entries) if((e.kind==env)==environment && updates.count(e.key))
+         desired[e.key]=updates.at(e.key);
+     if(raw.empty()&&desired.empty()&&!known)return true;
