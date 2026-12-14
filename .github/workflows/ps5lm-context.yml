@@ -750,17 +750,18 @@ jobs:
           from zipfile import ZipFile, ZIP_DEFLATED
           root=Path('build/app-ps5/title/PPSA99575')
           (root/'models').mkdir(exist_ok=True)
-          (root/'config').mkdir(exist_ok=True)
-          assert not list((root/'config').iterdir())
+          config=root/'config'
+          assert not config.exists() or (config.is_dir() and not any(config.iterdir()))
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
           with ZipFile('PS5LM-NEXT.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
-                  z.write(p,p.relative_to(root.parent))
+                  if p != config:
+                      z.write(p,p.relative_to(root.parent))
           with ZipFile('PS5LM-NEXT.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
-              assert z.getinfo('PPSA99575/config/').is_dir()
+              assert not any(n.startswith('PPSA99575/config/') for n in z.namelist())
               assert z.getinfo('PPSA99575/eboot.bin').file_size>0
           ARCHIVE
 
