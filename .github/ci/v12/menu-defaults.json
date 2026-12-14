@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "menu": {
+    "-c": "98304",
+    "--ctx-checkpoints": "16",
+    "--checkpoint-min-step": "2048",
+    "--cache-disk": "/data/PS5LM/disk-cache/",
+    "--cache-disk-mib": "8192",
+    "--cache-ram": "0",
+    "--cache-idle-slots": "off",
+    "--sys-cache-dir": "/data/PS5LM/sys-cache/",
+    "--sys-cache-mib": "1024",
+    "--slot-save-path": "/data/PS5LM/slot-test-1213/",
+    "-np": "1",
+    "-ctk": "q8_0",
+    "-ctv": "q4_0",
+    "-fa": "on",
+    "-ub": "256",
+    "-b": "auto",
+    "--moe-stream": "on",
+    "--moe-cache-mib": "7680",
+    "--spec-type": "draft-dflash2",
+    "--spec-draft-n-max": "3",
+    "-ngl": "999",
+    "-fit": "off",
+    "-lm": "none",
+    "-lzm": "off",
+    "--mmproj": "off",
+    "--host": "0.0.0.0",
+    "--port": "8081",
+    "LLAMA_STREAM_ROWS": "1",
+    "LLAMA_STREAM_TOK_EMBD": "1",
+    "GGML_VK_PRERECORD": "auto"
+  },
+  "ui": {
+    "sounds": true,
+    "tools": true,
+    "introspect": false,
+    "scratch_limit_gib": 2,
+    "report_kernel_log": false
+  }
+}

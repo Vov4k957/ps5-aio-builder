@@ -1,7 +1,14 @@
 diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
-index a076acd..7e7bd33 100644
+index a076acd..2b33a0c 100644
 --- a/ps5/app/dashboard.cpp
 +++ b/ps5/app/dashboard.cpp
+@@ -98,5 +98,5 @@ struct SettingCategory {
+ constexpr int cfgIndex11(Setting id) {return int(id)-int(Setting::config11);}
+ constexpr SettingCategory configRows11() {
+-    SettingCategory c{"Настройки конфига",{},profile11::count};
++    SettingCategory c{"Параметры модели",{},profile11::count};
+     for (int i=0;i<profile11::count;++i) {
+         const auto &e=profile11::entries[i];
 @@ -136,4 +136,6 @@ std::string value11(const Settings &s,int i){
      const std::string key=e.key;
      if (key=="--ctx-checkpoints") return std::to_string(s.config11.point_limit());
@@ -18,6 +25,13 @@ index a076acd..7e7bd33 100644
 -    }
      // Cross does what the row is: clears, flips a switch, or opens its choices.
      if (id == Setting::clear_scratch) {
+@@ -1529,5 +1527,5 @@ void Dashboard::draw_home(gfx::DrawList & l) const {
+         put(l, f.regular, "Nothing is loaded", kLeft, 260, 26, kInk2);
+         put(l, f.regular, "PS5LM", kLeft, 340, 64, kInk);
+-        put(l, f.regular, "Check the packaged GGUF in /app0/models/ and app-args.txt.", kLeft, 400, 24, kInk2);
++        put(l, f.regular, "Check the GGUF files in /app0/models/ and the model settings.", kLeft, 400, 24, kInk2);
+         if (!live_.address.empty()) {
+             put(l, f.regular, "On your network", kLeft, 540, 22, kInk3);
 @@ -2152,5 +2150,4 @@ void Dashboard::draw_settings(gfx::DrawList & l) const {
          const float y = kListY + kRowPitch * (float) (i-offset11);
          if (setting_category_==0) {
@@ -45,219 +59,385 @@ index a076acd..7e7bd33 100644
 +            put(l,f.regular,f.regular.font->fit(value,23,kRight-kListX-700),kRight-70,y+50,23,col,gfx::Align::right);
              continue;
          }
-diff --git a/ps5/app/editor12.inc b/ps5/app/editor12.inc
-new file mode 100644
-index 0000000..d470b7f
---- /dev/null
-+++ b/ps5/app/editor12.inc
-@@ -0,0 +1,145 @@
-+// SPDX-License-Identifier: GPL-3.0-or-later
-+// Included inside profile11. A pending candidate gets one boot. Restore the
-+// previous file only if no one has changed the candidate since the trial.
-+static bool save12(const std::string &path,const std::string &body,const std::string &expected,
-+                   bool live_config=false) {
-+    if (body.empty() || body.size()>65536) return false;
-+    // A replacement gets a new inode. Preserve the editable file's read/write
-+    // bits across both a menu save and a rollback. Trial files stay private.
-+    mode_t mode=0600;
-+    if (live_config) {
-+        struct stat st{};
-+        if (::stat(path.c_str(),&st)==0) {
-+            if (!S_ISREG(st.st_mode)) return false;
-+            mode=st.st_mode & 0666;
-+        } else if (errno==ENOENT && expected.empty()) {
-+            mode=0644; // same access as import_missing()
-+        } else return false;
-+    }
-+    const auto tmp=path+".v12-write";
-+    if (::unlink(tmp.c_str())!=0 && errno!=ENOENT) return false;
-+    int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
-+    if(fd<0) return false;
-+    size_t i=0;
-+    while(i<body.size()) {
-+        auto n=::write(fd,body.data()+i,body.size()-i);
-+        if(n<0 && errno==EINTR) continue;
-+        if(n<=0) break;
-+        i+=size_t(n);
-+    }
-+    const bool mode_ok=i==body.size() && (mode==0600 || ::fchmod(fd,mode)==0);
-+    const bool closed=::close(fd)==0;
-+    if(closed && mode_ok && v5::read_config(tmp)==body &&
-+       (expected.empty() ? !exists11(path) : v5::read_config(path)==expected) &&
-+       std::rename(tmp.c_str(),path.c_str())==0) return true;
-+    std::remove(tmp.c_str());
-+    return false;
-+}
-+static bool recover12(const std::string &path) {
-+    const auto pending=path+".v12-pending", boot=path+".v12-boot", backup=path+".v12-before";
-+    for (auto &mark:{boot,pending}) {
-+        if (!exists11(mark)) continue;
-+        const auto candidate=v5::read_config(mark);
-+        if (candidate.empty()) return false;
-+        if (v5::read_config(path)==candidate) {
-+            if(mark==pending) return std::rename(pending.c_str(),boot.c_str())==0;
-+            const auto prior=v5::read_config(backup);
-+            if(prior.empty()) return false;
-+            if(prior=="-") {
-+                if(v5::read_config(path)!=candidate || std::remove(path.c_str())) return false;
-+            } else if(prior.front()!='+' || !save12(path,prior.substr(1),candidate,true)) return false;
-+        }
-+        if(std::remove(mark.c_str())) return false;
-+    }
-+    return true;
-+}
-+bool Source::confirm() const {
-+    if(!write(".v11-ok",{})) return false;
-+    const auto boot=path+".v12-boot";
-+    if (exists11(boot) && std::remove(boot.c_str())) return false;
-+    if (!exists11(path+".v12-pending")) std::remove((path+".v12-before").c_str());
-+    return true;
-+}
-+static std::string token12(std::string v) {
-+    v.erase(0,v.find_first_not_of(" \t"));
-+    v.erase(v.find_last_not_of(" \t\r\n")+1);
-+    return v.empty() || v.front()=='#' ? "" : v;
-+}
-+static Lines tokens12(const std::string &text) {
-+    std::istringstream in(text);
-+    Lines result;
-+    for(std::string line;std::getline(in,line);) {
-+        auto v=token12(line);
-+        if(!v.empty()) result.push_back(v);
-+    }
-+    return result;
-+}
-+bool Source::stage_file(const Map &updates) {
-+    if(read_error || updates.empty()) return false;
-+    const auto current=v5::read_config(path);
-+    if ((current.empty() && exists11(path)) || current.find('\0')!=std::string::npos ||
-+         (!opened.empty() && current.empty())) return false;
-+    const auto old=parse(tokens12(opened),environment), fresh=parse(tokens12(current),environment);
-+    for(const auto &[key,val]:updates) {
-+        if(old.count(key)!=fresh.count(key) || (old.count(key) && old.at(key)!=fresh.at(key))) return false;
-+        const auto found=std::find_if(std::begin(entries),std::end(entries),
-+                [&](const Entry &e){return key==e.key && (e.kind==env)==environment;});
-+        if(found==std::end(entries) || val.empty() || val.find_first_of(" \t\r\n")!=std::string::npos ||
-+            (" "+std::string(found->choices)+" ").find(" "+val+" ")==std::string::npos) return false;
-+    }
-+    const std::string nl=current.find("\r\n")!=std::string::npos ? "\r\n" : "\n";
-+    std::string input=current, output;
-+    if(input.empty()) {
-+        const auto seed=plan.empty()?lines():plan;
-+        for (size_t i=0;i<seed.size();++i) {
-+            if(!environment && (seed[i]=="-m" || seed[i]=="--model" || seed[i]=="--spec-draft-model")) { ++i; continue; }
-+            input+=seed[i]+nl;
-+        }
-+    }
-+    // Preserve unrecognized options, whitespace, comments and original line endings.
-+    bool skip_value=false;
-+    for(size_t i=0;i<input.size();) {
-+        auto j=input.find('\n',i); j=j==std::string::npos?input.size():j+1;
-+        const auto rawline=input.substr(i,j-i), value=token12(rawline);
-+        i=j;
-+        if(value.empty()) {output+=rawline; continue;}
-+        if(skip_value) {
-+            if(value.front()=='-' && value.size()>1 && (value[1]<'0' || value[1]>'9')) return false;
-+            skip_value=false;
-+            continue;
-+        }
-+        const auto eq=value.find('=');
-+        const auto key=value.substr(0,eq);
-+        if(environment && (eq==std::string::npos || !eq)) return false;
-+        bool skip=false;
-+        for(const auto &e:entries) if((e.kind==env)==environment && updates.count(e.key) && match(e,key)) {
-+            skip=true;
-+            skip_value=eq==std::string::npos && takes_value(e,key);
-+            break;
-+        }
-+        if(!skip) output+=rawline;
-+    }
-+    if(skip_value) return false;
-+    if(!output.empty() && output.back()!='\n') output+=nl;
-+    for(auto &line:merge({},updates,environment)) output+=line+nl;
-+    const auto result=tokens12(output);
-+    if(result.empty() || output.size()>65536 ||
-+       parse(result,environment)!=parse(merge(tokens12(input),updates,environment),environment)) return false;
-+    if(output!=current) {
-+        const auto backup=path+".v12-before",pending=path+".v12-pending";
-+        const auto previous=v5::read_config(pending);
-+        if (previous.empty() || previous!=current) {
-+            // Reserve one byte to distinguish an absent original from a real file.
-+            if(!save12(backup,current.empty()?"-":"+"+current,v5::read_config(backup))) return false;
-+        }
-+        if(!save12(pending,output,previous)) return false;
-+        if(!save12(path,output,current,true)) {
-+            if(previous.empty()) std::remove(pending.c_str());
-+            else save12(pending,previous,output);
-+            return false;
-+        }
-+    }
-+    opened=output;
-+    for(const auto &e:updates) staged[e.first]=e.second;
-+    return true;
-+}
 diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
-index aad0077..8fc4f5a 100644
+index aad0077..5faa8ec 100644
 --- a/ps5/app/main.cpp
 +++ b/ps5/app/main.cpp
-@@ -923,5 +923,5 @@ int main(int, char **) {
-         mkdir("/data/PS5LM/slots",0777);
-     if (full) mkdir("/data/PS5LM/slot-test-1213",0777);
+@@ -7,5 +7,5 @@
+ // API); the main thread draws the dashboard, reads the controller and plays
+ // the interface sounds. Load one main GGUF and its parts from /app0/models.
+-// app-args.txt controls runtime settings. Package paths are resolved in memory.
++// The controller menu supplies runtime settings. Model paths come from the package.
+ // The app logs to /data/PS5LM/app.log and llama.log. When the HEN keeps /data
+ // closed, all of it lives in the app's own storage, /download0/PS5LM, instead.
+@@ -59,5 +59,4 @@
+ #include "report.hpp"
+ #include "settings.hpp"
+-#include "context_v5.hpp"
+ #include "storage.hpp"
+ #include "stats.hpp"
+@@ -120,8 +119,7 @@ using namespace ps5lm;
+ // storage (storage.hpp). Set once at start, before any thread starts.
+ struct Files {
+-    std::string log, args, choice, env, text_only, quit, settings, scratch, llama_log;
++    std::string log, choice, text_only, quit, settings, scratch, llama_log;
+     explicit Files(const std::string & root)
+-        : log(root + "/app.log"), args(root + "/app-args.txt"), choice(root + "/model.txt"),
+-          env(root + "/env.txt"),              // driver and ggml switches, for measuring
++        : log(root + "/app.log"), choice(root + "/model.txt"),
+           text_only(root + "/text-only"),      // the last load's projector failed: load without it once
+           quit(root + "/quit"), settings(root + "/settings.json"), scratch(root + "/scratch"),
+@@ -591,10 +589,4 @@ void write_report(ReportJob job) {
+     }
+     in.settings_json = read_text(g_files.settings);
+-    for (const std::string & f : { g_files.env, g_files.args }) {
+-        const std::string text = read_text(f, 64u << 10);
+-        if (!text.empty()) {
+-            in.files.emplace_back(f.substr(f.find_last_of('/') + 1), text);
+-        }
+-    }
+     in.logs = { { "app.log, the last 256 KiB", last_bytes(read_text(g_files.log), 256u << 10) },
+                 { "llama.log, the last 256 KiB", last_bytes(read_text(g_files.llama_log), 256u << 10) } };
+@@ -665,5 +657,4 @@ void * run_server(void *) {
+ struct Models {
+     double                 budget_gib = 0;   // GPU memory free before any model
+-    uint64_t               prealloc_x = 0;   // the last plan's flash-attention scratch (GGML_VK_PREALLOC_X)
+     std::vector<ModelRow>  rows;
+     std::string            running;          // path of the model llama-server has
+@@ -672,6 +663,4 @@ struct Models {
+     Settings               settings;
+ 
+-    const char * kv_force() const { return settings.kv_type == "auto" ? nullptr : settings.kv_type.c_str(); }
+-
+     package10::Package pkg;
+     void scan(StatsCollector & stats) {
+@@ -724,5 +713,4 @@ struct Models {
+     std::vector<ModelRow> plan_rows(const Settings & settings, double budget_gib, const std::string & running) {
+         std::vector<ModelRow> rows;
+-        const char * kv = settings.kv_type == "auto" ? nullptr : settings.kv_type.c_str();
+         if (!pkg.error.empty()) return rows;
+         const ModelInfo & m = pkg.model;
+@@ -733,10 +721,17 @@ struct Models {
+             row.label = base_name(path);
+             row.drive = "PKG";
+-            const Plan p = plan_model(m, budget_gib, settings.ctx_cap, kv, kPromptUbatchAuto,
+-                                      settings.disk_cache.c_str(), settings.disk_cache_mib, prompt_cache_dir().c_str());
+             const Preset * pre = find_preset(m);
+             row.arch = m.arch;
+-            row.plan = p.why;
+-            row.fits = p.fits;
++            // The generic estimator counts all expert weights as resident.
++            if (m.n_expert && settings.config11.value("--moe-stream")=="on") {
++                row.plan = "MoE Stream / " + std::to_string(settings.ctx_cap) + " tokens";
++                row.fits = m.ok;
++            } else {
++                const auto plan = plan_model(m, budget_gib, settings.ctx_cap, settings.kv_type.c_str(),
++                    settings.config11.number("-ub",kPromptUbatchAuto), settings.disk_cache.c_str(),
++                    settings.disk_cache_mib, prompt_cache_dir().c_str());
++                row.plan = plan.why;
++                row.fits = plan.fits;
++            }
+             row.size_gib = m.file_bytes / 1073741824.0;
+             row.preset = pre ? pre->label : "";
+@@ -744,5 +739,5 @@ struct Models {
+             row.current = path == running;
+             rows.push_back(row);
+-            ps5lm::log_line("model %s (%s): %s\n", m.file_name.c_str(), m.arch.c_str(), p.why.c_str());
++            ps5lm::log_line("model %s (%s): %s\n", m.file_name.c_str(), m.arch.c_str(), row.plan.c_str());
+         }
+         return rows;
+@@ -757,25 +752,4 @@ struct Models {
+     }
+ 
+-    // Use the detected header for every plan, including all split weights.
+-    std::vector<std::string> args_for(const std::string & path, Live & model_part) {
+-        const ModelInfo & m = pkg.model;
+-        const Plan p = plan_model(m, budget_gib, settings.ctx_cap, kv_force(), kPromptUbatchAuto,
+-                                  settings.disk_cache.c_str(), settings.disk_cache_mib, prompt_cache_dir().c_str());
+-        const Preset * pre = find_preset(m);
+-        model_part.model_label = base_name(path);
+-        model_part.model_file  = path;
+-        model_part.plan        = p.why;
+-        model_part.args        = p.args;
+-        model_part.model_arch  = m.arch;
+-        model_part.preset      = pre ? pre->label : "";
+-        model_part.decision    = m.decision;
+-        model_part.model_gib   = m.file_bytes / 1073741824.0;
+-        model_part.ctx         = p.ctx;
+-        model_part.kv_type     = p.kv_type;
+-        model_part.kv_gib      = p.kv_gib;
+-        prealloc_x             = p.fits ? p.scratch_bytes : 0;
+-        return p.fits ? p.args : std::vector<std::string>{};
+-    }
+-
+     void start(const std::string & path, std::vector<std::string> args, StatsCollector & stats, const Live & model_part) {
+         // llama.cpp's own log, written as it goes (it survives a crash), and
+@@ -871,4 +845,7 @@ int main(int, char **) {
+     g_files = Files(data_root());
+     mkdir(data_root().c_str(), 0777);
++    // Retain one previous startup across a crash and the following relaunch.
++    const bool saved_app = profile11::keep_previous_log(g_files.log);
++    const bool saved_llama = profile11::keep_previous_log(g_files.llama_log);
+     // stdout and stderr to a file the PC can fetch over FTP, through the log
+     // sink (log_sink.hpp): a print never waits for /data. If the sink cannot
+@@ -876,4 +853,6 @@ int main(int, char **) {
+     std::string sink_why;
+     const bool  sink = log_sink_start(g_files.log, &sink_why);
++    if (!saved_app || !saved_llama)
++        ps5lm::log_line("Could not preserve a previous log (app=%d llama=%d)\n", int(saved_app), int(saved_llama));
+     ps5lm::log_line("version " PS5LM_VERSION "\n");
+     if (sink) {
+@@ -901,47 +880,17 @@ int main(int, char **) {
+     setenv("LLAMA_CACHE", data_path("cache").c_str(), 0);
+ 
+-    const std::string trial5 = g_files.args + ".v5-trial";
+-    const std::string ticket5 = g_files.args + ".v5-restart";
+-    const bool authorized5 = access(ticket5.c_str(), F_OK)==0;
+-    if (authorized5) {
+-        unlink(ticket5.c_str());
+-    } else if (!v5::recover(g_files.args)) {
+-        notify("PS5LM: could not recover context. Check app-args.txt.");
+-    }
+-    const bool trial_boot5 = authorized5 && access(trial5.c_str(), F_OK)==0;
+-    const auto config_dir7 = sandbox_path("/app0/config/");
+     profile11::Profile profile;
+-    profile.open(g_files.args, g_files.env, config_dir7);
+-    if (profile.args.read_error || profile.vars.read_error) {
+-        notify("PS5LM: profile read error. Last working settings preserved.");
+-    }
+-    const auto boot11 = profile.page();
+-    const int port11 = boot11.number("--port", 8081);
+-    if (port11>0 && port11<=65535) kPort=port11;
+-    bool commit11 = true;
+-    if (full && boot11.value("--slot-save-path") == "/data/PS5LM/slots/")
+-        mkdir("/data/PS5LM/slots",0777);
+-    if (full) mkdir("/data/PS5LM/slot-test-1213",0777);
 -    ps5lm::log_line("V11: profile selector enabled, trial=%d\n",int(trial_boot5));
-+    ps5lm::log_line("V12: config editor enabled, trial=%d\n",int(trial_boot5));
-     // Driver and backend switches to measure with, one NAME=value a line in
-     // env.txt, set before the GPU opens; only the driver's, ggml's, llama's and
-@@ -936,4 +936,6 @@ int main(int, char **) {
-         // Profiles cannot redirect packaged weights to a previous installation.
-         if (name == "LLAMA_SPLIT_FALLBACK_DIR" || name == "LLAMA_SPLIT_LAST_FILE" ||
-+            name == "LLAMA_ARG_SPEC_TYPE" || name == "LLAMA_ARG_SPEC_DRAFT_MODEL" ||
-+            name == "LLAMA_ARG_SPEC_DRAFT_HF_REPO" ||
-             name == "LLAMA_ARG_MODEL" || name == "LLAMA_ARG_MODEL_URL" ||
-             name == "LLAMA_ARG_HF_REPO" || name == "LLAMA_ARG_HF_FILE" ||
-@@ -1211,5 +1213,5 @@ int main(int, char **) {
+-    // Driver and backend switches to measure with, one NAME=value a line in
+-    // env.txt, set before the GPU opens; only the driver's, ggml's, llama's and
+-    // the app's own (PS5LM_SCREEN and PS5LM_WORKER_SCREEN, below).
+-    for (const auto & line : profile.vars.lines()) {
+-        const size_t eq = line.find('=');
+-        const std::string name = line.substr(0, eq == std::string::npos ? 0 : eq);
+-        bool known = false;
+-        for (const char * prefix : { "RADV_", "MESA_", "ACO_", "GGML_", "LLAMA_", "PS5LM_" }) {
+-            known = known || name.rfind(prefix, 0) == 0;
+-        }
+-        // Profiles cannot redirect packaged weights to a previous installation.
+-        if (name == "LLAMA_SPLIT_FALLBACK_DIR" || name == "LLAMA_SPLIT_LAST_FILE" ||
+-            name == "LLAMA_ARG_MODEL" || name == "LLAMA_ARG_MODEL_URL" ||
+-            name == "LLAMA_ARG_HF_REPO" || name == "LLAMA_ARG_HF_FILE" ||
+-            name == "LLAMA_ARG_MMPROJ" || name == "LLAMA_ARG_MMPROJ_URL" ||
+-            name.rfind("PS5LM_PKG_PART_", 0) == 0) known = false;
+-        if (known) {
+-            setenv(name.c_str(), line.c_str() + eq + 1, 1);
+-        }
+-        ps5lm::log_line("env %s%s\n", name.c_str(), known ? "" : " (ignored)");
++    profile.open(data_root());
++    if (profile.recovered) notify("PS5LM: recovered menu settings");
++    const auto boot11=profile.page();
++    kPort=boot11.number("--port",8081);
++    bool commit11=true;
++    ps5lm::log_line("Menu settings: trial=%d context=%d moe_mib=%d\n",int(profile.trial),
++                    boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    for (const auto &line:profile11::environment(profile.active)) {
++        const auto eq=line.find('=');
++        const auto key=line.substr(0,eq);
++        setenv(key.c_str(),line.c_str()+eq+1,1);
++        ps5lm::log_line("env %s\n",key.c_str());
+     }
+     ps5lm::log_line("start\n");
+@@ -954,5 +903,5 @@ int main(int, char **) {
+ 
+     // Fleet worker or not, before the screen: a worker started with
+-    // PS5LM_WORKER_SCREEN=off in env.txt opens no screen at all, and the app
++    // PS5LM_WORKER_SCREEN=off opens no screen at all, and the app
+     // started with PS5LM_SCREEN=off neither. The screen and the dashboard take
+     // about 350 MiB of the pool (measured), which a console that only serves
+@@ -1015,5 +964,5 @@ int main(int, char **) {
+     } else if (!worker) {
+         char text[128];
+-        std::snprintf(text, sizeof(text), "PS5LM: screen off (PS5LM_SCREEN in env.txt); the server answers on port %d",
++        std::snprintf(text, sizeof(text), "PS5LM: screen off (PS5LM_SCREEN); the server answers on port %d",
+                       kPort);
+         notify(text);
+@@ -1026,5 +975,5 @@ int main(int, char **) {
+     // stays here, with no listener and no fallback into normal model mode.
+     if (fleet.state != FleetWorkerConfig::disabled) {
+-        // The weight cache, if env.txt asks for one: what cut-off writes left is
++        // The weight cache, if requested: what cut-off writes left is
+         // removed and the rest kept to its size before the worker starts.
+         const RpcCache cache = rpc_cache_config(getenv("PS5LM_RPC_CACHE_GB"), "/data/PS5LM/rpc-cache");
+@@ -1040,9 +989,9 @@ int main(int, char **) {
+             ps5lm::log_line("fleet: %s\n", cache.error.c_str());
+         } else if (cache.dir.empty()) {
+-            ps5lm::log_line("fleet: no weight cache (PS5LM_RPC_CACHE_GB in env.txt)\n");
++            ps5lm::log_line("fleet: no weight cache (PS5LM_RPC_CACHE_GB)\n");
+         } else if (fleet.state == FleetWorkerConfig::enabled) {
+             log_cache(prune_rpc_cache(cache, true), "at start");
+         }
+-        // Parked state: on unless env.txt says PS5LM_PARK_GB=0. The RPC server
++        // Parked state: on unless PS5LM_PARK_GB=0. The RPC server
+         // keeps the folder to its size itself (it knows which key is in use).
+         const RpcPark park = rpc_park_config(getenv("PS5LM_PARK_GB"), "/data/PS5LM/park");
+@@ -1050,5 +999,5 @@ int main(int, char **) {
+             ps5lm::log_line("fleet: %s\n", park.error.c_str());
+         } else if (park.dir.empty()) {
+-            ps5lm::log_line("fleet: no parked state (PS5LM_PARK_GB=0 in env.txt)\n");
++            ps5lm::log_line("fleet: no parked state (PS5LM_PARK_GB=0)\n");
+         } else {
+             ps5lm::log_line("fleet: parked state in %s, up to %u GiB, now %.2f GiB\n", park.dir.c_str(), park.gib,
+@@ -1151,5 +1100,5 @@ int main(int, char **) {
+                 }
+                 // `unload`, as it restarts the app: here it restarts the worker,
+-                // which reads env.txt again (its screen and cache settings) and
++                // which restarts the current package and
+                 // gives back everything a host left allocated.
+                 if (!take_request_file("/data/PS5LM/unload").empty()) {
+@@ -1169,14 +1118,15 @@ int main(int, char **) {
+     models.settings = load_settings(g_files.settings.c_str());
+     models.settings.config11=boot11;
+-    const auto cap11=boot11.number("-c",0);
+-    if (cap11>0) models.settings.ctx_cap=static_cast<uint32_t>(cap11);
+-    if (boot11.effective.count("--cache-disk")) models.settings.disk_cache=boot11.value("--cache-disk")=="off" ? "off":"on";
+-    models.settings.disk_cache_mib=boot11.number("--cache-disk-mib",models.settings.disk_cache_mib);
+-    if (boot11.effective.count("-ctk") && boot11.value("-ctk")==boot11.value("-ctv"))
+-        models.settings.kv_type=boot11.value("-ctk");
++    models.settings.ctx_cap=boot11.number("-c",65536);
++    models.settings.disk_cache=boot11.memory_only()?"off":"on";
++    models.settings.disk_cache_mib=boot11.number("--cache-disk-mib",8192);
++    models.settings.kv_type=boot11.value("-ctk");
+     dash.use_context_profile(false);
+-    if (models.settings.disk_cache == "off") {
+-        clear_prompt_cache_dir();
+-    }
++    const auto export_menu = [&](const char *phase) {
++        const auto &s=models.settings;
++        if (!profile.publish(phase,s.sounds,s.tools,s.introspect,s.scratch_limit_gib,s.report_kernel_log))
++            ps5lm::log_line("Could not export menu snapshot\n");
++    };
++    export_menu("loading");
+     stats.set_state(ServerState::loading);
+     stats.set_phase("Opening the GPU and reading the packaged GGUF");
+@@ -1211,29 +1161,45 @@ int main(int, char **) {
          if (!choice.empty()) unlink(g_files.choice.c_str());
          if (!pkg.error.empty()) {
 -            ps5lm::log_line("V11 package: %s\n", pkg.error.c_str());
 +            ps5lm::log_line("V12 package: %s\n", pkg.error.c_str());
              notify(("PS5LM: " + pkg.error).c_str());
          } else if (!unloaded && package10::publish_parts(pkg)) {
-@@ -1223,5 +1225,14 @@ int main(int, char **) {
-                 auto active=profile11::launch(runtime,profile.args.edits,manual.empty(),full);
-                 const auto values=profile11::parse(active,false);
-+                profile.args.plan=active;
-                 args=package10::resolve(active,info);
-+                const std::string mode=values.count("--spec-type")?values.at("--spec-type"):"none";
-+                const bool valid=package10::configure_draft(args,pkg,mode);
-+                if (!valid) {
-+                    notify("PS5LM: DFlash2 requires one compatible draft in models. Starting without it.");
-+                    commit11=false;
-+                }
-+                ps5lm::log_line("V12 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
-+                    int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
-                 if (values.count("--mmproj") && values.at("--mmproj")=="on" && info.mmproj.empty()) {
-                     notify("PS5LM: missing projector in package. Keeping last working config.");
-@@ -1234,5 +1245,5 @@ int main(int, char **) {
-                 model_part.args = args;
+-            const auto &manual=profile.args.raw;
+-            profile11::Lines runtime=manual;
+-            if (manual.empty()) {
+-                runtime=models.args_for(path, model_part);
+-                if (runtime.empty()) notify("PS5LM: add an app-args.txt profile for this model.");
++            if (boot11.value("--spec-type")=="draft-dflash2" &&
++                (pkg.drafts.size()!=1 || info.arch!="qwen4exp" || info.n_embd!=2048)) {
++                notify("PS5LM: missing or ambiguous DFlash2 draft. Loading Qwen4 alone.");
++                profile.active["--spec-type"]="none";
+             }
+-            if (!runtime.empty()) {
+-                auto active=profile11::launch(runtime,profile.args.edits,manual.empty(),full);
+-                const auto values=profile11::parse(active,false);
+-                args=package10::resolve(active,info);
+-                if (values.count("--mmproj") && values.at("--mmproj")=="on" && info.mmproj.empty()) {
+-                    notify("PS5LM: missing projector in package. Keeping last working config.");
+-                    commit11=false;
+-                }
+-                model_part.model_label = base_name(path);
+-                model_part.model_arch = info.arch;
+-                model_part.model_gib = info.file_bytes / 1073741824.0;
+-                model_part.model_file = path;
+-                model_part.args = args;
++            if (boot11.value("--mmproj")=="on" && info.mmproj.empty()) {
++                notify("PS5LM: missing or ambiguous projector. Loading text only.");
++                profile.active["--mmproj"]="off";
              }
 -            ps5lm::log_line("V11 package: %s (%zu part(s)), %s\n", path.c_str(), pkg.parts.size(),
-+            ps5lm::log_line("V12 package: %s (%zu part(s)), %s\n", path.c_str(), pkg.parts.size(),
-                             manual.empty() ? "automatic plan" : "manual settings");
+-                            manual.empty() ? "automatic plan" : "manual settings");
++            profile.selected=profile.active;
++            if (!profile.prepare_first_draft()) {
++                notify("PS5LM: cannot save recovery settings. Starting without DFlash2.");
++                profile.active["--spec-type"]="none";
++                profile.selected=profile.active;
++            } else if (profile.trial) {
++                ps5lm::log_line("Menu startup trial: rollback armed until Ready\n");
++            }
++            auto runtime=profile11::server_args(profile.active,data_root());
++            for (size_t i=0; i+1<runtime.size(); ++i)
++                if (runtime[i]=="--cache-disk" || runtime[i]=="--sys-cache-dir" || runtime[i]=="--slot-save-path")
++                    mkdir(runtime[i+1].c_str(),0777);
++            args=package10::resolve(runtime,info);
++            const auto &mode=profile.active.at("--spec-type");
++            const bool valid=package10::configure_draft(args,pkg,mode);
++            if (!valid) {
++                commit11=false;
++                notify("PS5LM: could not configure the draft from the package.");
++            }
++            ps5lm::log_line("V12 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++                int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
++            model_part.model_label=base_name(path);
++            model_part.model_arch=info.arch;
++            model_part.model_gib=info.file_bytes/1073741824.0;
++            model_part.model_file=path;
++            model_part.ctx=models.settings.ctx_cap;
++            model_part.kv_type=models.settings.kv_type;
++            model_part.args=args;
++            ps5lm::log_line("Menu package: %s (%zu part(s))\n",path.c_str(),pkg.parts.size());
          } else if (!unloaded) {
-@@ -1267,4 +1278,6 @@ int main(int, char **) {
-             models.settings.config11=profile.page(args);
-             auto &effective=models.settings.config11.effective;
-+            effective.emplace("--spec-type","none");
-+            effective.emplace("--spec-draft-n-max","3");
-             effective.emplace("--cache-disk","off");
-             effective.emplace("--cache-disk-mib","4096");
-@@ -1365,5 +1378,5 @@ int main(int, char **) {
+             notify("PS5LM: cannot prepare packaged GGUF parts");
+@@ -1243,5 +1209,6 @@ int main(int, char **) {
+         if (access(g_files.text_only.c_str(), F_OK) == 0) {
+             unlink(g_files.text_only.c_str());
+-            commit11=false;
++            profile.active["--mmproj"]="off";
++            profile.selected=profile.active;
+             const auto mm = std::find(args.begin(), args.end(), "--mmproj");
+             if (mm != args.end()) {
+@@ -1253,22 +1220,6 @@ int main(int, char **) {
+         log_memory("before loading");
+         if (!args.empty()) {
+-            // The introspection API is off unless the setting asks for it. The
+-            // server reads LLAMA_INTROSPECT when its thread starts, below. The
+-            // setting wins over env.txt, so the row always says what the server does.
+             setenv("LLAMA_INTROSPECT", models.settings.introspect ? "1" : "0", 1);
+-            // Flash attention's f16 copy of the cache (a quantized one, or an
+-            // f16 one from -ub 256) at the planned context, made whole the
+-            // first time it is needed instead of growing during a chat
+-            // (patches/0046). env.txt, read earlier, keeps its own value.
+-            if (models.prealloc_x != 0) {
+-                setenv("GGML_VK_PREALLOC_X", std::to_string(models.prealloc_x).c_str(), 0);
+-                ps5lm::log_line("attention scratch %s bytes, whole at the first prompt\n", getenv("GGML_VK_PREALLOC_X"));
+-            }
+-            models.settings.config11=profile.page(args);
+-            auto &effective=models.settings.config11.effective;
+-            effective.emplace("--cache-disk","off");
+-            effective.emplace("--cache-disk-mib","4096");
+-            effective.emplace("--checkpoint-min-step","8192");
+-            effective.emplace("--sys-cache-mib","1024");
++            models.settings.config11=profile.page();
+             models.start(path, args, stats, model_part);
+         } else {
+@@ -1364,10 +1315,7 @@ int main(int, char **) {
+         if (commit11 && serving && !was_serving) {
              commit11=false;
-             if (!profile.commit()) notify("PS5LM: cannot save one or more profile defaults");
+-            if (!profile.commit()) notify("PS5LM: cannot save one or more profile defaults");
 -            else ps5lm::log_line("V11 config confirmed at Ready\n");
-+            else ps5lm::log_line("V12 config confirmed at Ready\n");
+-        }
+-        if (trial_boot5 && serving && !was_serving) {
+-            if (unlink(trial5.c_str())!=0) notify("PS5LM: context change could not be committed");
+-            else ps5lm::log_line("V5: context accepted at Ready\n");
++            if (!profile.commit()) notify("PS5LM: could not save menu settings");
++            else ps5lm::log_line("Menu settings confirmed at Ready\n");
++            export_menu("ready");
          }
-         if (trial_boot5 && serving && !was_serving) {
-@@ -1528,6 +1541,10 @@ int main(int, char **) {
+         if (serving && !was_serving) {
+@@ -1525,17 +1473,28 @@ int main(int, char **) {
+             const Settings was = models.settings;
+             if (was.config11 != dash.settings().config11) {
+-                if (live.state!=ServerState::ready || restart_at!=0) {
++                if ((live.state!=ServerState::ready && live.state!=ServerState::failed &&
++                     live.state!=ServerState::no_model) || restart_at!=0) {
                      notify("PS5LM: wait for Ready before editing settings");
                      dash.set_settings(was);
 +                } else if (dash.settings().config11.value("--spec-type")=="draft-dflash2" &&
@@ -266,9 +446,24 @@ index aad0077..8fc4f5a 100644
 +                    dash.set_settings(was);
                  } else if (!profile.stage(dash.settings().config11)) {
 -                    notify("PS5LM: could not save the change");
-+                    notify("PS5LM: config changed externally or write failed. Reopen the app.");
++                    notify("PS5LM: menu settings could not be saved.");
                      dash.set_settings(was);
                  } else {
+                     models.settings.config11=dash.settings().config11;
++                    export_menu(profile.selected==profile.active && live.state==ServerState::ready?"ready":"pending");
+                     notify("PS5LM: saved for the next app start");
+                 }
+             } else {
+                 models.settings = dash.settings();
+-                save_settings(g_files.settings.c_str(), models.settings);
++                if (!save_settings(g_files.settings.c_str(), models.settings)) {
++                    models.settings=was;
++                    dash.set_settings(was);
++                    notify("PS5LM: menu settings could not be saved.");
++                }
++                export_menu(profile.selected!=profile.active?"pending":serving?"ready":"loading");
+                 if (models.settings.disk_cache == "off" && models.running.empty()) {
+                     clear_prompt_cache_dir();
 diff --git a/ps5/app/package.hpp b/ps5/app/package.hpp
 index 88057f4..c499c62 100644
 --- a/ps5/app/package.hpp
@@ -319,107 +514,522 @@ index 88057f4..c499c62 100644
  inline bool publish_parts(const Package & pkg) {
      for (size_t i = 0; i < pkg.parts.size(); ++i) {
 diff --git a/ps5/app/profile11.hpp b/ps5/app/profile11.hpp
-index 0e57b68..df92774 100644
+index 0e57b68..7f46888 100644
 --- a/ps5/app/profile11.hpp
 +++ b/ps5/app/profile11.hpp
-@@ -36,5 +36,7 @@ inline constexpr Entry entries[]={
-     {"Пакет","-b","256 512 1024 2048 4096",arg,"--batch-size"},
-     {"Потоковая загрузка MoE","--moe-stream","off on",flag},
+@@ -14,112 +14,41 @@ struct Entry {
+     const char *label,*key,*choices;
+     Kind kind=arg;
+-    const char *alias="";
+-    const char *other="";
+ };
+-// Keys, not indices, are persisted. Package names always come from GGUF discovery.
++// Stable menu keys. Only GGUF discovery can select a model path.
+ inline constexpr Entry entries[]={
+-    {"Контекст, токенов","-c","16384 32768 65536 98304 131072 262144",arg,"--ctx-size"},
+-    {"Чекпоинты","--ctx-checkpoints","0 1 2 4 8 12 16",arg,"-ctxcp","--swa-checkpoints"},
+-    {"Шаг чекпоинтов","--checkpoint-min-step","1024 2048 4096 8192 16384",arg,"-cms"},
+-    {"Кэш SSD","--cache-disk","off /data/PS5LM/disk-cache/"},
+-    {"Лимит SSD, МиБ","--cache-disk-mib","2048 4096 8192 16384 32768"},
+-    {"Кэш запросов в ОЗУ, МиБ","--cache-ram","0 256 512 1024 2048",arg,"-cram"},
+-    {"Кэш свободных слотов","--cache-idle-slots","off on",idle,"--no-cache-idle-slots"},
+-    {"Системный кэш","--sys-cache-dir","off /data/PS5LM/sys-cache/"},
+-    {"Лимит системного кэша, МиБ","--sys-cache-mib","256 512 1024 2048 4096"},
+-    {"Гибернация","--slot-save-path","off /data/PS5LM/slot-test-1213/ /data/PS5LM/slots/"},
+-    {"Параллельные слоты","-np","1 2 4",arg,"--parallel"},
+-    {"Формат ключей KV","-ctk","q4_0 q8_0 f16",arg,"--cache-type-k"},
+-    {"Формат значений KV","-ctv","q4_0 q8_0 f16",arg,"--cache-type-v"},
+-    {"Flash Attention","-fa","on off auto",arg,"--flash-attn"},
+-    {"Микропакет","-ub","32 64 128 256 512",arg,"--ubatch-size"},
+-    {"Пакет","-b","256 512 1024 2048 4096",arg,"--batch-size"},
+-    {"Потоковая загрузка MoE","--moe-stream","off on",flag},
 -    {"Кэш MoE, МиБ","--moe-cache-mib","4096 5120 6144 7168 7680 8192"},
-+    {"Кэш MoE, МиБ","--moe-cache-mib","4096 5120 6144 6656 7168 7680 8192"},
-+    {"DFlash2","--spec-type","none draft-dflash2"},
-+    {"Глубина DFlash2","--spec-draft-n-max","1 2 3 4 5 6 7"},
-     {"Слои GPU","-ngl","0 16 24 32 40 999",arg,"--gpu-layers","--n-gpu-layers"},
-     {"Подбор по памяти","-fit","off on",arg,"--fit"},
-@@ -121,5 +123,5 @@ inline Lines launch(const Lines &runtime,Map overrides,bool automatic,bool full)
- }
+-    {"Слои GPU","-ngl","0 16 24 32 40 999",arg,"--gpu-layers","--n-gpu-layers"},
+-    {"Подбор по памяти","-fit","off on",arg,"--fit"},
+-    {"Загрузка весов","-lm","none auto mmap",arg,"--load-mode"},
+-    {"Загрузка по запросу","-lzm","off auto on",arg,"--lazy-mode"},
+-    {"Проектор из PKG","--mmproj","off on",vision,"-mm","--no-mmproj"},
+-    {"Адрес сервера","--host","127.0.0.1 0.0.0.0"},
+-    {"Порт сервера","--port","8080 8081 8082 8090"},
+-    {"Загрузка строк","LLAMA_STREAM_ROWS","0 1",env},
+-    {"Загрузка эмбеддингов","LLAMA_STREAM_TOK_EMBD","0 1",env},
+-    {"Предзапись Vulkan","GGML_VK_PRERECORD","0 1",env}
++    { "Контекст, токенов","-c","16384 32768 65536 98304 131072 262144",arg },
++    { "Чекпоинты","--ctx-checkpoints","0 1 2 4 8 12 16",arg },
++    { "Шаг чекпоинтов","--checkpoint-min-step","1024 2048 4096 8192 16384",arg },
++    { "Кэш SSD","--cache-disk","off /data/PS5LM/disk-cache/" },
++    { "Лимит SSD, МиБ","--cache-disk-mib","2048 4096 8192 16384 32768" },
++    { "Кэш запросов в ОЗУ, МиБ","--cache-ram","0 256 512 1024 2048",arg },
++    { "Кэш свободных слотов","--cache-idle-slots","off on",idle },
++    { "Системный кэш","--sys-cache-dir","off /data/PS5LM/sys-cache/" },
++    { "Лимит системного кэша, МиБ","--sys-cache-mib","256 512 1024 2048 4096" },
++    { "Гибернация","--slot-save-path","off /data/PS5LM/slot-test-1213/ /data/PS5LM/slots/" },
++    { "Параллельные слоты","-np","1 2 4",arg },
++    { "Формат ключей KV","-ctk","q4_0 q8_0 f16",arg },
++    { "Формат значений KV","-ctv","q4_0 q8_0 f16",arg },
++    { "Flash Attention","-fa","on off auto",arg },
++    { "Микропакет","-ub","32 64 128 256 512",arg },
++    { "Пакет","-b","auto 256 512 1024 2048 4096",arg },
++    { "Потоковая загрузка MoE","--moe-stream","off on",flag },
++    { "Кэш MoE, МиБ","--moe-cache-mib","4096 5120 6144 6656 7168 7680 8192" },
++    { "DFlash2","--spec-type","none draft-dflash2" },
++    { "Глубина DFlash2","--spec-draft-n-max","1 2 3 4 5 6 7" },
++    { "Слои GPU","-ngl","0 16 24 32 40 999",arg },
++    { "Подбор по памяти","-fit","off on",arg },
++    { "Загрузка весов","-lm","none auto mmap",arg },
++    { "Загрузка по запросу","-lzm","off auto on",arg },
++    { "Проектор из PKG","--mmproj","off on",vision },
++    { "Адрес сервера","--host","127.0.0.1 0.0.0.0" },
++    { "Порт сервера","--port","8080 8081 8082 8090" },
++    { "Загрузка строк","LLAMA_STREAM_ROWS","0 1",env },
++    { "Загрузка эмбеддингов","LLAMA_STREAM_TOK_EMBD","0 1",env },
++    { "Предзапись Vulkan","GGML_VK_PRERECORD","auto 0 1",env }
+ };
+ inline constexpr int count=sizeof(entries)/sizeof(*entries);
+-inline bool match(const Entry &e,const std::string &key) {
+-    return !key.empty() && (key==e.key || key==e.alias || key==e.other);
+-}
+-inline bool takes_value(const Entry &e,const std::string &key) {
+-    return e.kind==arg || (e.kind==vision && key!="--no-mmproj");
+-}
+-inline Map parse(const Lines &lines,bool environment) {
+-    Map r;
+-    for(size_t i=0;i<lines.size();++i){
+-        auto eq=lines[i].find('=');
+-        auto key=lines[i].substr(0,eq);
+-        for (auto &e:entries) if((e.kind==env)==environment && match(e,key)){
+-            std::string v;
+-            if(eq!=std::string::npos) v=lines[i].substr(eq+1);
+-            else if(takes_value(e,key) && i+1<lines.size()) v=lines[++i];
+-            if (e.kind==flag || e.kind==idle || e.kind==vision)
+-                v=(key=="--no-cache-idle-slots" || key=="--no-mmproj")?"off":"on";
+-            r[e.key]=v;
+-            break;
+-        }
+-    }
+-    return r;
+-}
+-inline Lines merge(const Lines &src,const Map &overrides,bool environment){
+-    Lines out;
+-    for(size_t i=0;i<src.size();++i){
+-        auto eq=src[i].find('=');
+-        auto key=src[i].substr(0,eq);
+-        bool skip=false;
+-        for(auto &e:entries) if((e.kind==env)==environment && match(e,key) && overrides.count(e.key)){
+-            if(takes_value(e,key) && eq==std::string::npos && i+1<src.size()) ++i;
+-            skip=true;
+-            break;
+-        }
+-        if(!skip) out.push_back(src[i]);
+-    }
+-    for(auto &e:entries) if((e.kind==env)==environment && overrides.count(e.key)){
+-        const auto &v=overrides.at(e.key);
+-        if(e.kind==env) out.push_back(std::string(e.key)+"="+v);
+-        else if(e.kind==flag){if(v=="on") out.push_back(e.key);}
+-        else if(e.kind==idle) out.push_back(v=="off"?"--no-cache-idle-slots":e.key);
+-        else if(e.kind==vision) {
+-            if(v=="off") out.push_back("--no-mmproj");
+-            else out.insert(out.end(),{"--mmproj","package"});
+-        } else if(v!="off" || (std::string(e.key)!="--cache-disk" &&
+-                   std::string(e.key)!="--sys-cache-dir" && std::string(e.key)!="--slot-save-path")){
+-            out.insert(out.end(),{e.key,v});
+-        }
+-    }
+-    return out;
+-}
+-// Merge the final server arguments before package10 resolves model paths.
+-// An explicit file value wins. Use the higher default only on SSD.
+-inline Lines launch(const Lines &runtime,Map overrides,bool automatic,bool full) {
+-    if (full && automatic && !overrides.count("--cache-disk")) {
+-        overrides["--cache-disk"]="/data/PS5LM/disk-cache/";
+-        overrides.emplace("--cache-disk-mib","8192");
+-    }
+-    auto active=merge(runtime,overrides,false);
+-    const auto values=parse(active,false);
+-    const bool disk=values.count("--cache-disk") &&
+-        (!values.count("--cache-disk-mib") || values.at("--cache-disk-mib")!="-1");
+-    if (disk && !overrides.count("--ctx-checkpoints") &&
+-            (automatic || !values.count("--ctx-checkpoints"))) {
+-        active=merge(active,{{"--ctx-checkpoints","16"}},false);
+-    }
+-    if (disk && !values.count("--checkpoint-min-step"))
+-        active.insert(active.end(),{"--checkpoint-min-step","2048"});
+-    if (!values.count("--port")) active.insert(active.end(),{"--port","8081"});
+-    return active;
+-}
  struct Page {
 -    Map effective,locked,edit;
 +    Map effective,edit;
      bool operator==(const Page &)const=default;
      std::string value(const std::string &key,const std::string &def="auto")const{
-@@ -142,5 +144,4 @@ struct Page {
+@@ -142,5 +71,4 @@ struct Page {
      Lines choices(const Entry &e) const {
          Lines result;
 -        if (locked.count(e.key)) return result;
          const std::string opts=e.choices;
          for (size_t i=0;i<opts.size();) {
-@@ -155,11 +156,14 @@ struct Page {
+@@ -155,43 +83,25 @@ struct Page {
      }
      void apply(const std::string &key,const std::string &v){
 -        if(!locked.count(key))edit[key]=v;
 +        edit[key]=v;
      }
  };
- struct Source {
-     std::string path;
+-struct Source {
+-    std::string path;
 -    Lines raw;
 -    Map edits,locked;
-+    Lines raw,plan;
-+    Map edits,staged;
-+    std::string opened;
-+    bool stage_file(const Map &updates);
-+    bool confirm()const;
-     bool external=false,read_error=false,known=false;
-     bool environment=false;
-@@ -180,5 +184,4 @@ struct Profile {
-         p.effective.insert(values.begin(),values.end());
-         for(auto *src:{&args,&vars}){
+-    bool external=false,read_error=false,known=false;
+-    bool environment=false;
+-    void open(const std::string &path_,const std::string &pkg,bool is_env);
+-    bool write(const std::string &suffix,const Map &updates)const;
+-    Lines lines() const { return merge(raw,edits,environment); }
+-};
++
++// No machine-specific paths or arbitrary server options enter this profile.
++Map factory_menu();
++bool keep_previous_log(const std::string &path);
++bool valid_menu(const Map &m);
++Lines server_args(const Map &m,const std::string &root);
++Lines environment(const Map &m);
+ struct Profile {
+-    Source args,vars;
+-    void open(const std::string &a,const std::string &e,const std::string &pkg){
+-        args.open(a,pkg+"app-args.txt",false);
+-        vars.open(e,pkg+"env.txt",true);
+-    }
+-    Page page(const Lines &planned={})const{
+-        Page p;
+-        p.effective=parse(planned.empty()?args.lines():planned,false);
+-        const auto values=parse(vars.lines(),true);
+-        p.effective.insert(values.begin(),values.end());
+-        for(auto *src:{&args,&vars}){
 -            p.locked.insert(src->locked.begin(),src->locked.end());
-             for(auto &v:src->edits)p.effective[v.first]=v.second;
-         }
-@@ -186,11 +189,17 @@ struct Profile {
-     }
-     bool commit()const {
+-            for(auto &v:src->edits)p.effective[v.first]=v.second;
+-        }
+-        return p;
+-    }
+-    bool commit()const {
 -        bool a=args.write(".v11-ok",{}), b=vars.write(".v11-ok",{});
-+        const bool a=args.confirm(),b=vars.confirm();
-         return a && b;
-     }
+-        return a && b;
+-    }
 -    bool stage(const Page &p)const {
 -        bool a=false,b=false;
 -        for(auto &e:entries) if(p.edit.count(e.key)) (e.kind==env?b:a)=true;
 -        return (!a || args.write(".v11-next",p.edit)) && (!b || vars.write(".v11-next",p.edit));
-+    bool stage(const Page &p) {
-+        // The dashboard sends its cumulative set. Apply only changed fields
-+        // so an earlier edit cannot overwrite a later manual change.
-+        Map a,b;
-+        for(auto &e:entries) if(p.edit.count(e.key)) {
-+            auto &src=e.kind==env?vars:args;
-+            if (!src.staged.count(e.key) || src.staged.at(e.key)!=p.edit.at(e.key))
-+                (e.kind==env?b:a)[e.key]=p.edit.at(e.key);
-+        }
-+        return (a.empty() || args.stage_file(a)) && (b.empty() || vars.stage_file(b));
-     }
+-    }
++    std::string root;
++    Map confirmed, active, selected;
++    bool trial=false, recovered=false, has_confirmed=false;
++    void open(const std::string &directory);
++    bool prepare_first_draft();
++    Page page() const {return Page{active,{}};}
++    bool commit();
++    bool stage(const Page &p);
++    bool publish(const std::string &phase,bool sounds,bool tools,bool introspect,
++                 uint32_t scratch_limit_gib,bool report_kernel_log) const;
  };
+ } // namespace profile11
 diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
-index ccf7189..cfdb099 100644
+index ccf7189..9cec4de 100644
 --- a/ps5/app/profile11.inc
 +++ b/ps5/app/profile11.inc
-@@ -21,8 +21,10 @@ static bool decode(const std::string &path,Lines &raw,Map &edits){
-     } catch(...) {return false;}
+@@ -1,95 +1,170 @@
+-// Included by settings.cpp. Snapshots are private to the application, not
+-// part of settings.json, which may be included in exported diagnostics.
+-#include "context_v5.hpp"
+-#include <sstream>
++// Included by settings.cpp. Only the controller can stage a new profile.
++// The private state survives package upgrades. The public snapshot is output only.
++#include <cerrno>
++#include <cstdio>
++#include <fcntl.h>
+ #include <sys/stat.h>
++#include <unistd.h>
+ namespace profile11 {
+-inline bool exists11(const std::string &p){
+-    return ::access(p.c_str(),F_OK)==0 || errno!=ENOENT;
++using Json = nlohmann::json;
++bool keep_previous_log(const std::string &path) {
++    struct stat st{};
++    if (::stat(path.c_str(),&st)!=0) return errno==ENOENT;
++    if (!S_ISREG(st.st_mode)) return false;
++    return !st.st_size || std::rename(path.c_str(),(path+".previous").c_str())==0;
  }
-+#include "editor12.inc"
- void Source::open(const std::string &path_,const std::string &pkg,bool is_env){
-     *this=Source{};
-     path=path_;
-     environment=is_env;
-+    if (!recover12(path)) { read_error=true; return; }
-     const auto ok=path+".v11-ok", pending=path+".v11-next";
-     const bool saved=exists11(ok);
-@@ -62,12 +64,13 @@ void Source::open(const std::string &path_,const std::string &pkg,bool is_env){
+-static bool decode(const std::string &path,Lines &raw,Map &edits){
+-    std::ifstream in(path,std::ios::binary);
+-    if(!in)return false;
+-    try {
+-        auto j=nlohmann::json::parse(in,nullptr,false);
+-        if(!j.is_object() || j.value("version",0)!=11)return false;
+-        auto r=j.at("raw").get<Lines>();
+-        auto e=j.at("edits").get<Map>();
+-        raw=std::move(r);
+-        edits=std::move(e);
+-        return true;
+-    } catch(...) {return false;}
++static const Json &factory() {
++    static const auto j = Json::parse(
++#include "menu-defaults.inc"
++    );
++    return j;
+ }
+-void Source::open(const std::string &path_,const std::string &pkg,bool is_env){
+-    *this=Source{};
+-    path=path_;
+-    environment=is_env;
+-    const auto ok=path+".v11-ok", pending=path+".v11-next";
+-    const bool saved=exists11(ok);
+-    known=saved && decode(ok,raw,edits);
+-    if(saved && !known) read_error=true;
+-    // A staged change is tried once. A crash before Ready leaves .v11-ok intact.
+-    if(exists11(pending)){
+-        Lines trial;
+-        Map changes;
+-        if(!decode(pending,trial,changes) || std::remove(pending.c_str())!=0) read_error=true;
+-        else if(!read_error) {
+-            raw=std::move(trial);
+-            edits=std::move(changes);
+-        }
++Map factory_menu() { return factory().at("menu").get<Map>(); }
++
++bool valid_menu(const Map &m) {
++    if (m.size()!=count) return false;
++    for (const auto &e:entries) {
++        const auto it=m.find(e.key);
++        if (it==m.end()) return false;
++        const auto &v=it->second;
++        if (v.empty() || v.find_first_of(" \t\r\n")!=std::string::npos ||
++            (" "+std::string(e.choices)+" ").find(" "+v+" ")==std::string::npos) return false;
      }
-     raw=std::move(lines);
+-    if(!saved && !read_error && raw.empty() && edits.empty() && !exists11(path) && !pkg.empty()){
+-        if(v5::import_missing(pkg,path)<0) read_error=true;
+-    }
+-    if(!exists11(path))return;
+-    std::string body=v5::read_config(path);
+-    if(body.empty() || body.find('\0')!=std::string::npos){read_error=true;return;}
+-    std::istringstream input(body);
+-    Lines lines;
+-    for(std::string line;std::getline(input,line);){
+-        line.erase(0,line.find_first_not_of(" \t"));
+-        line.erase(line.find_last_not_of(" \t\r")+1);
+-        if(line.empty()||line[0]=='#')continue;
+-        if(environment && (line.find('=')==std::string::npos || line[0]=='=')){
+-            read_error=true;return;
++    return m.at("--cache-disk")!="off" || std::atoi(m.at("--ctx-checkpoints").c_str())<=2;
++}
++
++Lines environment(const Map &m) {
++    Lines out;
++    for (const auto &e:entries) if (e.kind==env && m.at(e.key)!="auto")
++        out.push_back(std::string(e.key)+"="+m.at(e.key));
++    return out;
++}
++
++Lines server_args(const Map &m,const std::string &root) {
++    Lines out;
++    for (const auto &e:entries) {
++        if (e.kind==env) continue;
++        const std::string key=e.key;
++        auto v=m.at(key);
++        if (e.kind==flag) { if(v=="on") out.push_back(key); }
++        else if (e.kind==idle) out.push_back(v=="off"?"--no-cache-idle-slots":key);
++        else if (e.kind==vision) {
++            if(v=="on") out.insert(out.end(),{"--mmproj","package"});
++        } else {
++            // package10 resolves the draft separately. "auto" for -lm/-lzm/-fa
++            // is a real option, whereas an automatic batch is omitted.
++            if (key=="--spec-type" || (key=="-b" && v=="auto") ||
++                (key=="--spec-draft-n-max" && m.at("--spec-type")=="none") ||
++                (key=="--sys-cache-mib" && m.at("--sys-cache-dir")=="off") ||
++                (key=="--cache-disk-mib" && m.at("--cache-disk")=="off") ||
++                (key=="--moe-cache-mib" && m.at("--moe-stream")=="off")) continue;
++            if (key=="--cache-disk" || key=="--sys-cache-dir" || key=="--slot-save-path") {
++                if(v=="off") continue;
++                v=root+v.substr(std::string("/data/PS5LM").size());
++            }
++            out.insert(out.end(),{key,v});
+         }
+-        lines.push_back(line);
+-    }
+-    if(lines.empty()){read_error=true;return;}
+-    auto parsed=parse(lines,environment);
+-    for(const auto &v:parsed){
+-        if(v.second.empty()){read_error=true;return;}
+     }
+-    raw=std::move(lines);
 -    locked=std::move(parsed);
-+    opened=body;
-     external=true;
+-    external=true;
 -    for(auto &v:locked)edits.erase(v.first);
-+    // The text file is authoritative even if a key has been removed.
-+    edits.clear();
++    return out;
  }
- bool Source::write(const std::string &suffix,const Map &updates)const{
-     if(read_error)return false;
-     Map desired=edits;
+-bool Source::write(const std::string &suffix,const Map &updates)const{
+-    if(read_error)return false;
+-    Map desired=edits;
 -    for(auto &e:entries) if((e.kind==env)==environment && updates.count(e.key) && !locked.count(e.key))
-+    for(auto &e:entries) if((e.kind==env)==environment && updates.count(e.key))
-         desired[e.key]=updates.at(e.key);
-     if(raw.empty()&&desired.empty()&&!known)return true;
+-        desired[e.key]=updates.at(e.key);
+-    if(raw.empty()&&desired.empty()&&!known)return true;
+-    const std::string name=path+suffix, tmp=name+".tmp";
+-    try {
+-        std::string out=nlohmann::json{{"version",11},{"raw",raw},{"edits",desired}}.dump();
+-        if(out.empty())return false;
+-        int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
+-        if(fd<0)return false;
+-        size_t off=0;
+-        while(off<out.size()){
+-            auto n=::write(fd,out.data()+off,out.size()-off);
+-            if(n<0 && errno==EINTR)continue;
+-            if(n<=0)break;
+-            off+=(size_t)n;
+-        }
+-        const bool closed=::close(fd)==0;
+-        Lines check;Map e;
+-        if(closed && off==out.size() && decode(tmp,check,e) && check==raw && e==desired &&
+-            std::rename(tmp.c_str(),name.c_str())==0)return true;
+-    }catch(...){}
+-    std::remove(tmp.c_str());
++
++static std::string read_menu(const std::string &file) {
++    std::ifstream in(file,std::ios::binary|std::ios::ate);
++    if (!in) return {};
++    const std::streamoff n=in.tellg();
++    if (n<1 || n>16384) return {};
++    std::string body(static_cast<size_t>(n),'\0');
++    in.seekg(0);
++    if(!in.read(body.data(),n)) return {};
++    return body;
++}
++
++static bool store_menu(const std::string &file,const Json &record,bool snapshot=false) {
++    const std::string body=record.dump()+"\n", tmp=file+".new";
++    if (body.size()>16384) return false;
++    if (::unlink(tmp.c_str())!=0 && errno!=ENOENT) return false;
++    int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
++    if(fd<0) return false;
++    size_t offset=0;
++    while(offset<body.size()) {
++        const auto n=::write(fd,body.data()+offset,body.size()-offset);
++        if(n<0 && errno==EINTR) continue;
++        if(n<=0) break;
++        offset+=size_t(n);
++    }
++    const bool ok=offset==body.size() && (!snapshot || ::fchmod(fd,0644)==0);
++    const bool closed=::close(fd)==0;
++    if (ok && closed && read_menu(tmp)==body && std::rename(tmp.c_str(),file.c_str())==0)
++        return true;
++    ::unlink(tmp.c_str());
+     return false;
+ }
++
++static bool state(const std::string &root,const Map &good,const Map &next) {
++    Json j={{"version",1},{"confirmed",good}};
++    if (next!=good) j["pending"]=next;
++    return store_menu(root+"/menu-state.json",j);
++}
++
++void Profile::open(const std::string &directory) {
++    root=directory;
++    confirmed=factory_menu();
++    trial=recovered=has_confirmed=false;
++    const auto file=root+"/menu-state.json";
++    if (::access(file.c_str(),F_OK)==0) {
++        try {
++            auto j=Json::parse(read_menu(file));
++            if (j.at("version")==1) {
++                auto good=j.at("confirmed").get<Map>();
++                if(valid_menu(good)) { confirmed=good; has_confirmed=true; }
++                else recovered=true;
++                if (has_confirmed && j.contains("pending")) {
++                    auto candidate=j.at("pending").get<Map>();
++                    // Consume before loading. If the process dies before Ready
++                    // the next launch has the entire previous working profile.
++                    if(valid_menu(candidate) && state(root,confirmed,confirmed)) {
++                        active=selected=candidate;
++                        trial=true;
++                        return;
++                    }
++                    recovered=true;
++                }
++            } else recovered=true;
++        } catch(...) { recovered=true; }
++    }
++    active=selected=confirmed;
++}
++bool Profile::prepare_first_draft() {
++    // A new install has no previous working menu. Keep the same settings
++    // without a draft as the recovery profile until the first Ready.
++    if (has_confirmed || active.at("--spec-type")!="draft-dflash2") return true;
++    auto fallback=active;
++    fallback["--spec-type"]="none";
++    if (!state(root,fallback,fallback)) return false;
++    confirmed=fallback;
++    trial=true;
++    return true;
++}
++bool Profile::commit() {
++    if (!valid_menu(active) || !state(root,active,selected)) return false;
++    confirmed=active;
++    has_confirmed=true;
++    trial=false;
++    return true;
++}
++bool Profile::stage(const Page &p) {
++    Map next=active;
++    for (const auto &v:p.edit) next[v.first]=v.second;
++    if (p.memory_only() && p.number("--ctx-checkpoints",0)>2) next["--ctx-checkpoints"]="2";
++    if(!valid_menu(next) || !state(root,confirmed,next)) return false;
++    selected=next;
++    return true;
++}
++bool Profile::publish(const std::string &phase,bool sounds,bool tools,bool introspect,
++                      uint32_t scratch_limit_gib,bool report_kernel_log) const {
++    Json ui={{"sounds",sounds},{"tools",tools},{"introspect",introspect},
++             {"scratch_limit_gib",scratch_limit_gib},{"report_kernel_log",report_kernel_log}};
++    return store_menu(root+"/menu-snapshot.json",Json{{"version",1},{"phase",phase},
++                      {"menu",selected},{"ui",ui}},true);
+ }
++} // namespace profile11
+diff --git a/ps5/app/settings.cpp b/ps5/app/settings.cpp
+index 6532c1c..5e55613 100644
+--- a/ps5/app/settings.cpp
++++ b/ps5/app/settings.cpp
+@@ -11,4 +11,10 @@ namespace ps5lm {
+ Settings load_settings(const char * path) {
+     Settings      s;
++    const auto &ui=profile11::factory().at("ui");
++    s.sounds=ui.at("sounds").get<bool>();
++    s.tools=ui.at("tools").get<bool>();
++    s.introspect=ui.at("introspect").get<bool>();
++    s.scratch_limit_gib=ui.at("scratch_limit_gib").get<uint32_t>();
++    s.report_kernel_log=ui.at("report_kernel_log").get<bool>();
+     std::ifstream in(path);
+     if (!in) {
+@@ -19,10 +25,4 @@ Settings load_settings(const char * path) {
+         return s;
+     }
+-    s.auto_load     = j.value("auto_load", s.auto_load);
+-    s.default_model = j.value("default_model", s.default_model);
+-    s.ctx_cap       = j.value("ctx_cap", s.ctx_cap);
+-    s.kv_type       = j.value("kv_type", s.kv_type);
+-    s.disk_cache    = j.value("disk_cache", s.disk_cache);
+-    s.disk_cache_mib = j.value("disk_cache_mib", s.disk_cache_mib);
+     s.sounds        = j.value("sounds", s.sounds);
+     s.tools         = j.value("tools", s.tools);
+@@ -37,6 +37,4 @@ Settings load_settings(const char * path) {
+ bool save_settings(const char * path, const Settings & s) {
+     const nlohmann::json j = {
+-        { "auto_load", s.auto_load }, { "default_model", s.default_model }, { "ctx_cap", s.ctx_cap },
+-        { "kv_type", s.kv_type },     { "disk_cache", s.disk_cache }, { "disk_cache_mib", s.disk_cache_mib },
+         { "sounds", s.sounds },       { "tools", s.tools },
+         { "introspect", s.introspect },
+diff --git a/ps5/app/settings.hpp b/ps5/app/settings.hpp
+index 4cc9ac2..433efd9 100644
+--- a/ps5/app/settings.hpp
++++ b/ps5/app/settings.hpp
+@@ -13,5 +13,5 @@ namespace ps5lm {
+ 
+ struct Settings {
+-    profile11::Page config11; // session view only, not part of settings.json
++    profile11::Page config11; // controller view, persisted atomically by Profile
+     bool        auto_load = false;  // load default_model at launch
+     std::string default_model;      // a path from the library, or empty

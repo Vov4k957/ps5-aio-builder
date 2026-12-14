@@ -1,0 +1,58 @@
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 98a8d1d..3dc6f68 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -362,6 +362,30 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
+ 
+     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+     inp->tokens = inp_tokens;
++    // A target shared with DFlash can keep token_embd on SSD. Its dummy
++    // buffer has no data and must never enter the allocator as a graph leaf.
++    // Let APR fill a compact table for this batch. The selector still needs
++    // the original vocabulary IDs (especially the first, anchor token).
++    auto * table = get_tok_embd(*this, model);
++    const llama_model * owner = model.tok_embd ? &model : llama_get_model(cparams.ctx_other);
++    uint16_t file = 0;
++    uint64_t offset = 0;
++    if (owner && owner->stream_src(table, file, offset)) {
++        inp->model = owner;
++        inp->tok_embd_src = table;
++        inp->table_rows = ggml_new_tensor_2d(ctx0, table->type, table->ne[0], n_tokens);
++        inp->table_rows_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++        ggml_set_input(inp->table_rows);
++        ggml_set_input(inp->table_rows_idx);
++        ggml_set_name(inp->table_rows, "dflash_tok_rows");
++        ggml_set_name(inp->table_rows_idx, "dflash_tok_rows_idx");
++        streamed_noise_embd = ggml_get_rows(ctx0, inp->table_rows, inp->table_rows_idx);
++        static const bool traced = [] {
++            LLAMA_LOG_INFO("%s", "PS5TRACE dflash token embeddings via streamed rows\n");
++            return true;
++        }();
++        (void) traced;
++    }
+     res->add_input(std::move(inp));
+ 
+     return inp_tokens;
+@@ -370,7 +394,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
+ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
+     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
+ 
+-    ggml_tensor * inpL = ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
++    ggml_tensor * inpL = streamed_noise_embd ? streamed_noise_embd :
++        ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+     if (hparams.f_embedding_scale != 0.0f) {
+         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
+     }
+diff --git a/src/models/models.h b/src/models/models.h
+index 238a150..40f88c1 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1640,6 +1640,8 @@ struct llama_model_dflash : public llama_model_base {
+         llm_graph_input_attn_kv      * inp_attn      = nullptr;
+         llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr;
+ 
++        ggml_tensor * streamed_noise_embd = nullptr;
++
+         graph_base(const llm_graph_params & params);
+ 
+         ggml_tensor * build_inject();

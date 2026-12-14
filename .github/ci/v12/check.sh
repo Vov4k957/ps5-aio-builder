@@ -8,7 +8,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 git apply --check "$ci/profile.patch"
 git apply "$ci/profile.patch"
-cp "$ci/0112-paired.patch" patches/
+python3 "$ci/menu_defaults.py" --header "$app/menu-defaults.inc"
+if grep -nE 'app-args[.]txt|env[.]txt|[.]v11-(ok|next)|/app0/config/' "$app"/{main.cpp,dashboard.cpp,settings.cpp,profile11.inc}; then
+    echo 'Unexpected legacy configuration source in menu build' >&2
+    exit 1
+fi
+cp "$ci/0112-paired.patch" "$ci/0113-dflash-rows.patch" patches/
 scripts/apply-patches.sh "$llama" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
 grep -Fq 'LLAMA_LAYER_INPUT_ATTN_MIX' "$llama/src/models/qwen4exp.cpp"
 grep -Fq 'llama_set_embeddings_layer_inp_for_draft' "$llama/common/speculative.cpp"
@@ -34,7 +39,21 @@ Path(sys.argv[2]).with_name("capture12.inc").write_text(ctx[a:b])
 a=s.index("constexpr int32_t taps[]")
 b=s.index('SRV_INF("PS5TRACE dflash2 taps=',a)
 Path(sys.argv[2]).with_name("guard12.inc").write_text(s[a:b])
+src=Path(sys.argv[1]).parents[2]/"src"
+d=(src/"models/dflash.cpp").read_text()
+a=d.index("ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens()")
+b=d.index("\n}",a)+2
+c=d.index("    ggml_tensor * inpL = streamed_noise_embd",b)
+e=d.index("    if (hparams.f_embedding_scale",c)
+g=(src/"llama-graph.cpp").read_text()
+x=g.index("void llm_graph_input_embd::set_input(")
+y=g.index("    if (ubatch->embd_row && embd_rows)",x)
+Path(sys.argv[2]).with_name("rows.inc").write_text(d[a:b]+"""
+ggml_tensor * llama_model_dflash::graph_base::lookup(ggml_tensor *inp_tokens) {
+"""+d[c:e]+"    return inpL;\n}\n"+g[x:y]+"}\n")
 PY
+c++ -std=c++17 -O1 -I"$tmp" "$ci/test-rows.cpp" -o "$tmp/rows"
+"$tmp/rows"
 c++ -std=c++17 -O1 -I"$tmp" "$ci/test-dflash.cpp" -o "$tmp/dflash"
 "$tmp/dflash"
 c++ -std=c++17 -O1 -pthread -I"$server" -I"$tmp" "$ci/test-pairs.cpp" -o "$tmp/pairs"
