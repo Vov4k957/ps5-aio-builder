@@ -26,7 +26,17 @@ sched=Path(sys.argv[1]).with_name("server-slot-sched.cpp").read_text()
 a=sched.index("server_prompt_reuse server_prompt::get_reuse(")
 b=sched.index("\n}",a)+2
 Path(sys.argv[2]).with_name("reuse12.inc").write_text(sched[a:b])
+# Exercise the production guard and capture path without loading weights in CI.
+ctx=(Path(sys.argv[1]).parents[2]/"src/llama-context.cpp").read_text()
+a=ctx.index("bool llama_model_is_qwen4_35b_a3b(")
+b=ctx.index("\n}",ctx.index("void llama_set_embeddings_layer_inp_for_draft(",a))+2
+Path(sys.argv[2]).with_name("capture12.inc").write_text(ctx[a:b])
+a=s.index("constexpr int32_t taps[]")
+b=s.index('SRV_INF("PS5TRACE dflash2 taps=',a)
+Path(sys.argv[2]).with_name("guard12.inc").write_text(s[a:b])
 PY
+c++ -std=c++17 -O1 -I"$tmp" "$ci/test-dflash.cpp" -o "$tmp/dflash"
+"$tmp/dflash"
 c++ -std=c++17 -O1 -pthread -I"$server" -I"$tmp" "$ci/test-pairs.cpp" -o "$tmp/pairs"
 "$tmp/pairs"
 c++ -std=c++17 -O1 -I"$app" "$ci/test-package.cpp" "$app/model_plan.cpp" -o "$tmp/package"
