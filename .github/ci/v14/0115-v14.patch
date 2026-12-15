@@ -1,0 +1,455 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index ec3e8cb..02d3840 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -25,6 +25,8 @@ inline void peak(Count & high, U value) noexcept {
+ }
+ struct Counters {
+     Count events{0}, pending{0}, spare{0}, reused{0}, high{0}, commands{0}, cmd_high{0}, cmd_reuse{0};
++    Count reads14{0}, writes14{0}, drains14{0}, retired14{0}, wait14{0}, rejects14{0};
++    std::atomic<bool> hints14{true};
+     Count graph_events{0}, dropped{0}, log_depth{0}, io_us{0}, prerecord_abort{0};
+     Count largest{0}, flex{0}, heap{0}, heap_live{0}, sampled{0}, progress{0};
+     std::atomic<int> task{-1};
+@@ -39,7 +41,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V13 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V14 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+@@ -69,9 +71,65 @@ inline void caught(const char * where) noexcept {
+     catch (const std::bad_alloc &) { fault(where,0,0); }
+     catch (...) { fault(where); }
+ }
++// Only used by the layer-input exchange. Each draft call has already
++// host-waited the target write covering all preceding target-side waits.
++// Call after recording the new read. No target can wait on it until we
++// return. Backend synchronize retires only *older* handles, keeps current.
++template<typename Sync>
++inline void read_recorded(unsigned & count, Sync sync) {
++    auto & c = stats();
++    c.reads14.fetch_add(1, std::memory_order_relaxed);
++    if (++count < 64) return;
++    const auto t = us();
++    try { sync(); }
++    catch (...) { caught("layer_read_sync"); throw; }
++    c.wait14 += us()-t;
++    ++c.drains14;
++    count = 0;
++}
++inline void report_events(int task) {
++    auto & c = stats();
++    log("exchange task=%d read=%llu write=%llu sync=%llu sync_us=%llu retired=%llu pending=%llu peak=%llu blocked=%llu",
++        task,c.reads14.load(),c.writes14.load(),c.drains14.load(),c.wait14.load(),
++        c.retired14.load(),c.pending.load(),c.high.load(),c.rejects14.load());
++}
++// Give only the permanent backend latch a fail-fast response. A busy
++// slot or a still-loading model must keep its usual retry policy.
++inline bool restart_needed() { return stats().failed.load()!=nullptr; }
++inline constexpr char restart_msg[] = "PS5LM: restart required after backend failure. Restart PS5LM before retrying.";
++inline bool inference_route(const char * path) {
++    if (std::strncmp(path,"/v1/",4)==0) path+=3;
++    for (const char * name : {"/completion","/completions","/chat/completions","/responses","/messages",
++        "/infill","/embedding","/embeddings","/rerank","/reranking","/audio/transcriptions","/audio/speech",
++        "/tts","/systemone"}) {
++        if (std::strcmp(path,name)==0) return true;
++    }
++    return false;
++}
++template<class Response>
++inline bool reject_fault(Response & response, bool health) {
++    if (!restart_needed()) return false;
++    response.status = health ? 503 : 422;
++    response.set_header("x-should-retry","false");
++    response.set_header("Cache-Control","no-store");
++    if (health) {
++        response.set_content(R"({"status":"restart_required","error":{"type":"restart_required","code":503,"message":"PS5LM: restart required after backend failure."}})", "application/json");
++    } else {
++        response.set_content(R"({"error":{"type":"restart_required","code":422,"message":"PS5LM: restart required after backend failure. Restart PS5LM before retrying."}})", "application/json");
++        const auto n=++stats().rejects14;
++        if ((n & (n-1))==0) log("blocked_http reason=restart_required count=%llu",n);
++    }
++    return true;
++}
+ struct Verify {
+-    explicit Verify(bool yes) { stats().verifying.store(yes,std::memory_order_relaxed); }
+-    ~Verify(){ stats().verifying.store(false,std::memory_order_relaxed); }
++    explicit Verify(bool yes, bool hints=true) {
++        stats().hints14.store(hints,std::memory_order_relaxed);
++        stats().verifying.store(yes,std::memory_order_release);
++    }
++    ~Verify(){
++        stats().verifying.store(false,std::memory_order_release);
++        stats().hints14.store(true,std::memory_order_relaxed);
++    }
+ };
+ template<class V> inline void room(V & v) {
+     if(v.capacity()==v.size()) v.reserve(v.empty()?1:v.size()*2);
+@@ -217,6 +275,31 @@ struct Delta {
+             a.resident,a.limit,a.tables,a.layout,a.single,a.oversize,a.no_apr};
+     }
+ };
++// Single-slot diagnostic. ABBA pairs reduce drift with prompt length.
++// Each block counts successful target verifications, never replay or
++// prompt processing. Only the optional batched storage hints are gated.
++struct HintTrial {
++    static constexpr unsigned block=256;
++    unsigned index=0, rounds=0;
++    U elapsed=0, rows=0, wait=0, pf=0, hinted=0, matched=0, hit=0, miss=0, disabled=0;
++    bool enabled() const { return index%4==0 || index%4==3; }
++    void flush(int task) {
++        if (!rounds) return;
++        log("apr_ab task=%d block=%u gate=%d rounds=%u rows=%llu verify_us=%llu wait_us=%llu pf_us=%llu hints=%llu matched=%llu hit=%llu miss=%llu off=%llu",
++            task,index,int(enabled()),rounds,rows,elapsed,wait,pf,hinted,matched,hit,miss,disabled);
++        const auto next=index+1;
++        *this=HintTrial{};
++        index=next;
++    }
++    void add(int task,U n,U dt,const Delta & before,const Delta & after) {
++        rows+=n; elapsed+=dt;
++        wait+=after.wait-before.wait; pf+=after.pf_wait-before.pf_wait;
++        hinted+=after.hints-before.hints; matched+=after.matches-before.matches;
++        hit+=after.hit-before.hit; miss+=after.miss-before.miss;
++        disabled+=after.disabled-before.disabled;
++        if (++rounds==block) flush(task);
++    }
++};
+ struct Window {
+     U start=0, prev=0, draft=0, target=0, sample=0, replay_target=0, rollback=0, fast=0, replay=0;
+     static constexpr size_t depth=7; // all controller-selectable DFlash2 positions
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c57b06a..a0f9b27 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -18061,11 +18061,15 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+         vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
+         VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+ 
+-        // Reset and move submitted events
++        // Reserve before touching handles. A failed allocation cannot
++        // leave reset handles mixed with submitted handles in the pool.
++        const auto retired14=vkev->events_submitted.size();
++        if (retired14) vkev->events_free.reserve(vkev->events_free.size()+retired14);
+         for (auto& event : vkev->events_submitted) {
+             device->device.resetEvent(event);
+         }
+         vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
++        ps5lm13::stats().retired14 += retired14;
+         ps5lm13::stats().pending -= vkev->events_submitted.size();
+         ps5lm13::stats().spare += vkev->events_submitted.size();
+         vkev->events_submitted.clear();
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d00b6a1..41a13e5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1616,6 +1616,7 @@ void llama_context::layer_inp_dev_alloc() {
+         ev_layer_inp_written.reset(ggml_backend_event_new(layer_inp_dev_dev));
+         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
+         ev_layer_inp_read_recorded = false;
++        layer_reads_since_sync = 0;
+     }
+ }
+ 
+@@ -2700,6 +2701,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+     if (layer_inp_dev && ev_layer_inp_written) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
++        ps5lm13::stats().writes14.fetch_add(1, std::memory_order_relaxed);
+     }
+     if (write_h_nextn) {
+         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+@@ -2717,6 +2719,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         if (inject_backend) {
+             ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
+             inject_src->ev_layer_inp_read_recorded = true;
++            ps5lm13::read_recorded(inject_src->layer_reads_since_sync, [&] {
++                ggml_backend_event_synchronize(inject_src->ev_layer_inp_read.get());
++            });
+         } else {
+             synchronize();
+         }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index ba7b26c..28b8fa1 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -525,6 +525,7 @@ private:
+     ggml_backend_event_ptr ev_layer_inp_written;
+     ggml_backend_event_ptr ev_layer_inp_read;
+     bool ev_layer_inp_read_recorded = false;
++    unsigned layer_reads_since_sync = 0; // owned by this exchange, survives requests
+ 
+     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 2f79294..3281f5e 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1860,7 +1860,7 @@ struct llama_moe_cache::impl {
+         // logits. Use only a bounded storage hint. Share the existing APR
+         // buffers, layer statistics and both normal and overlap submit paths.
+         const int64_t nt13=sel->src[0]->ne[1];
+-        const bool verify13=ps5lm13::stats().verifying.load(std::memory_order_relaxed);
++        const bool verify13=ps5lm13::stats().verifying.load(std::memory_order_acquire);
+         verify_batch13=on_disk && nt13>=2 && nt13<=8 && verify13;
+         if (verify13 && on_disk && !verify_batch13) {
+             auto & a=ps5lm13::apr();
+@@ -1873,7 +1873,9 @@ struct llama_moe_cache::impl {
+             a.fills.fetch_add(fills.size(),std::memory_order_relaxed);
+             if (!model.has_apr()) {
+                 a.no_apr.fetch_add(1,std::memory_order_relaxed);
+-            } else if (!batch_pf13 || pf_prefill_k<=0) {
++            } else if (!batch_pf13 || pf_prefill_k<=0 ||
++                       !ps5lm13::stats().hints14.load(std::memory_order_relaxed)) {
++                predictor13.layer=predictor13.expert=-1;
+                 a.disabled.fetch_add(1,std::memory_order_relaxed);
+             } else if (nt13>pf_max_ntok) {
+                 a.limit.fetch_add(1,std::memory_order_relaxed);
+diff --git a/tools/server/ps5lm-ssd.hpp b/tools/server/ps5lm-ssd.hpp
+index 9632017..ef4006e 100644
+--- a/tools/server/ps5lm-ssd.hpp
++++ b/tools/server/ps5lm-ssd.hpp
+@@ -49,11 +49,16 @@ inline uint64_t checksum(uint64_t h, const unsigned char *p, size_t n) {
+     for (size_t i=0;i<n;++i) h = (h ^ p[i]) * UINT64_C(1099511628211);
+     return h;
+ }
+-template<class V> bool transfer(FILE *f,V &v,bool reading,uint64_t &hash) {
++struct Times14 { ps5lm13::U io=0,checksum=0; };
++template<class V> bool transfer(FILE *f,V &v,bool reading,uint64_t &hash,Times14 & times) {
+     if (v.empty()) return true;
+-    if (reading ? std::fread(v.data(),1,v.size(),f)!=v.size()
+-                : std::fwrite(v.data(),1,v.size(),f)!=v.size()) return false;
++    const auto t=ps5lm13::us();
++    const auto n=reading ? std::fread(v.data(),1,v.size(),f) : std::fwrite(v.data(),1,v.size(),f);
++    const auto mid=ps5lm13::us();
++    times.io+=mid-t;
++    if (n!=v.size()) return false;
+     hash=checksum(hash,v.data(),v.size());
++    times.checksum+=ps5lm13::us()-mid;
+     return true;
+ }
+ template<class C> bool io(const std::shared_ptr<Ticket>& t,C &c,bool read,const char *& why) {
+@@ -61,19 +66,23 @@ template<class C> bool io(const std::shared_ptr<Ticket>& t,C &c,bool read,const
+     FILE *f=std::fopen(path.c_str(),read?"rb":"wb");
+     if (!f) {why="open"; return false;}
+     uint64_t h=UINT64_C(14695981039346656037);
++    Times14 times;
+     const char *failure=nullptr;
+-    if (!transfer(f,c.data_tgt,read,h)) failure="target_io";
+-    else if (!transfer(f,c.data_dft,read,h)) failure="draft_io";
+-    else if (!transfer(f,c.data_spec,read,h)) failure="spec_io";
++    if (!transfer(f,c.data_tgt,read,h,times)) failure="target_io";
++    else if (!transfer(f,c.data_dft,read,h,times)) failure="draft_io";
++    else if (!transfer(f,c.data_spec,read,h,times)) failure="spec_io";
+     else if (read && h!=t->hash) failure="checksum";
+     else if (read && std::fgetc(f)!=EOF) failure="trailing";
+     else if (read && std::ferror(f)) failure="read_error";
++    const auto closing=ps5lm13::us();
+     if (std::fclose(f) && !failure) failure="close";
+     if (!read) {
+         if (!failure && std::rename(path.c_str(),t->path.c_str())!=0) failure="rename";
+         if (failure) std::remove(path.c_str());
+         else t->hash=h;
+     }
++    ps5lm13::log("disk task=%d n=%lld read=%d io_us=%llu checksum_us=%llu close_publish_us=%llu",
++        t->task13,t->n13,int(read),times.io,times.checksum,ps5lm13::us()-closing);
+     why=failure?failure:"ok";
+     return !failure;
+ }
+@@ -219,6 +228,10 @@ template<class Point> struct Pending {
+     int64_t end=0,resume=0;
+     bool empty() const { return staged.empty(); }
+     void reset(){ staged.clear(); }
++    template<class P> bool can_stage(const P & points,int cap,int64_t n,int64_t total,bool pin) const {
++        return cap>2 && empty() && points.size()>=size_t(cap) &&
++               n>points.back()->n_tokens && (n>total || (pin && n>0 && n<=total));
++    }
+     void start(std::shared_ptr<const Point> p,size_t cap,int64_t prompt_end,int64_t pin) {
+         if (!empty()) return;
+         staged.push_back(std::move(p));
+@@ -233,6 +246,7 @@ template<class Point> struct Pending {
+             reset();
+             return;
+         }
++        ps5lm13::log("commit task=%d n=%lld prompt=%d",cp.ssd11->task13,(long long)cp.n_tokens,int(cp.n_tokens<=end));
+         points.splice(points.end(),staged);
+         trim(points,limit,end,resume);
+     }
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 1917717..ecb042a 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1,4 +1,5 @@
+ #include "arg.h"
++#include "ps5lm-v13.h"
+ #include "common.h"
+ #include "download.h"
+ #include "log.h"
+@@ -126,6 +127,9 @@ json format_error_response(const std::string & message, const enum error_type ty
+             code = 501;
+             break;
+         case ERROR_TYPE_UNAVAILABLE:
++            if (ps5lm13::restart_needed()) {
++                return json{{"code",422},{"type","restart_required"},{"message",ps5lm13::restart_msg}};
++            }
+             type_str = "unavailable_error";
+             code = 503;
+             break;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 8911a15..871c5e4 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -579,6 +579,7 @@ struct server_batch {
+ struct server_slot {
+     int id;
+     ps5lm13::Window diag13;
++    ps5lm13::HintTrial trial14;
+     ps5lm_ssd::Pending<common_prompt_checkpoint> pending13;
+     bool aborted13=false, checked13=false;
+     void span13(const char * why) {
+@@ -591,6 +592,8 @@ struct server_slot {
+             diag13.same=perf.n_reallocs_same;
+             diag13.diff=perf.n_reallocs_diff;
+         }
++        if (why) trial14.flush(task->id);
++        ps5lm13::report_events(task->id);
+         diag13.report(task->id,id,n,why ? why : "interval");
+         diag13={};
+         if (!why) diag13.begin(n);
+@@ -1002,7 +1005,11 @@ struct server_slot {
+         if (is_processing()) {
+             GGML_ASSERT(task);
+ 
+-            if (!aborted13) pending13.poll(prompt.checkpoints);
++            if (!aborted13) {
++                pending13.poll(prompt.checkpoints);
++                // Never attach an unfinished write to a different prompt.
++                if (!pending13.empty()) ps5lm13::log("staged_drop task=%d reason=early_release",task->id);
++            }
+             pending13.reset();
+             span13(aborted13?"aborted":"release");
+             int active13=task->id;
+@@ -2666,6 +2673,7 @@ private:
+         slot.task = std::make_unique<const server_task>(std::move(task));
+         slot.aborted13=slot.checked13=false;
+         slot.diag13={};
++        slot.trial14={};
+         if (slot.task->type==SERVER_TASK_TYPE_COMPLETION) {
+             slot.diag13.begin(0);
+             ps5lm13::stats().task=slot.task->id;
+@@ -3422,7 +3430,7 @@ private:
+     }
+ 
+     // n_tokens_cur is the number of tokens just added to the batch for this slot.
+-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
++    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false, bool prompt_pin14 = false) {
+         const int id_task = slot.task->id;
+ 
+         const bool disk11=disk_points11();
+@@ -3430,6 +3438,9 @@ private:
+             const auto t_wait=ggml_time_us();
+             prompt_cache->writer11.finish();
+             SLT_INF(slot,"PS5TRACE writer task=%d before=capture wait_ms=%.3f\n",id_task,(ggml_time_us()-t_wait)/1000.0);
++            // The one writer has released its payload. Commit the last
++            // forward pin before deciding what may be evicted next.
++            slot.pending13.poll(slot.prompt.checkpoints);
+             ps5lm_ssd::prune_failed(slot.prompt.checkpoints);
+         } else {
+             // evict checkpoints within min-step of a previous checkpoint, unless they were
+@@ -3539,14 +3550,13 @@ private:
+         }
+         auto &points11=slot.prompt.checkpoints;
+         if (disk11) {
+-            // Defer only monotonically increasing generation checkpoints.
+-            // Rewinds, prompt updates and same-position saves still join.
+-            if (params_base.n_ctx_checkpoints>2 && slot.pending13.empty() &&
+-                points11.size()>=size_t(params_base.n_ctx_checkpoints) &&
+-                cur.n_tokens>slot.task->n_tokens() && cur.n_tokens>points11.back()->n_tokens) {
++            // Only aligned forward pins and generation points may be
++            // staged. A rewind, duplicate or generic capture still joins.
++            if (slot.pending13.can_stage(points11,params_base.n_ctx_checkpoints,cur.n_tokens,
++                                          slot.task->n_tokens(),prompt_pin14)) {
+                 try {
+                     slot.pending13.start(ckpt,size_t(params_base.n_ctx_checkpoints),slot.task->n_tokens(),slot.resume11);
+-                    ps5lm13::log("staged task=%d n=%lld active=%zu",id_task,(long long)cur.n_tokens,points11.size());
++                    ps5lm13::log("staged task=%d n=%lld active=%zu prompt=%d",id_task,(long long)cur.n_tokens,points11.size(),int(prompt_pin14));
+                     return;
+                 } catch (const std::bad_alloc &) {
+                     // Nothing evicted. The writer drops its unpublished ticket.
+@@ -5675,7 +5685,7 @@ private:
+                                     while (!disk_points11() && points.size() >= 2) {
+                                         points.pop_back();
+                                     }
+-                                    create_checkpoint(slot, 0, lo, hi);
++                                    create_checkpoint(slot, 0, lo, hi, false, false, true);
+                                 }
+                                 SLT_WRN(slot, "V11 pin %s n=%d reused=%d count=%zu stride=%u origin=%d\n",
+                                     role, (int)here, (int)existing, points.size(), (unsigned)stride10, (int)origin10);
+@@ -6040,7 +6050,10 @@ private:
+         try {
+             const auto start13=ps5lm13::us();
+             const bool verifying13=paired12() && batch.slot_batched && !batch.slot_batched->spec_draft.empty();
+-            ps5lm13::Verify verify13(verifying13);
++            auto * trial14=verifying13 && slots.size()==1 && batch.slot_batched->task && !batch.slot_batched->spec_is_replay
++                    ? &batch.slot_batched->trial14 : nullptr;
++            const auto before14=trial14 ? ps5lm13::Delta::sample() : ps5lm13::Delta{};
++            ps5lm13::Verify verify13(verifying13,!trial14 || trial14->enabled());
+             queue_tasks.yield_to_queue([&]() {
+                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                 if (ret == 0 && has_output) {
+@@ -6051,6 +6064,10 @@ private:
+                 auto & window13=batch.slot_batched->diag13;
+                 const auto dt13=ps5lm13::us()-start13;
+                 window13.target+=dt13;
++                if (trial14 && batch.slot_batched->task && ret==0 && !ps5lm13::restart_needed()) {
++                    trial14->add(batch.slot_batched->task->id,batch.view.size(),dt13,
++                                 before14,ps5lm13::Delta::sample());
++                }
+                 if (batch.slot_batched->spec_is_replay) window13.replay_target+=dt13;
+                 else if (verifying13) window13.verify_time+=dt13; // both are subsets of target
+             }
+@@ -6859,6 +6876,7 @@ struct server_res_generator : server_res_spipe {
+     }
+     void error(const json & error_data) {
+         status = json_value(error_data, "code", 500);
++        if (status==422 && ps5lm13::restart_needed()) headers["x-should-retry"]="false";
+         data = safe_json_to_str({{ "error", error_data }});
+     }
+ };
+diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
+index e06144b..52632f8 100644
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -1,6 +1,7 @@
+ #include "common.h"
+ #include "http.h"
+ #include "server-http.h"
++#include "ps5lm-v13.h"
+ #include "server-common.h"
+ #include "ui.h"
+ 
+@@ -835,7 +836,9 @@ static void process_handler_response(server_http_req_ptr && request, server_http
+ 
+ void server_http_context::get(const std::string & path, const server_http_context::handler_t & handler) const {
+     handlers.emplace(path, handler);
+-    auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
++    const bool health14 = path=="/health" || path=="/v1/health";
++    auto callback = [handler,health14](const httplib::Request & req, httplib::Response & res) {
++        if (health14 && ps5lm13::reject_fault(res,true)) return;
+         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
+             get_params(req),
+             get_headers(req),
+@@ -856,7 +859,10 @@ void server_http_context::get(const std::string & path, const server_http_contex
+ 
+ void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
+     handlers.emplace(path, handler);
+-    auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
++    // Already passed normal origin, readiness and authentication checks.
++    const bool inference14=ps5lm13::inference_route(path.c_str());
++    auto callback = [handler,inference14](const httplib::Request & req, httplib::Response & res) {
++        if (inference14 && ps5lm13::reject_fault(res,false)) return;
+         std::string body = req.body;
+         std::map<std::string, uploaded_file> files;
+ 
