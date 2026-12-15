@@ -2,6 +2,9 @@
 #include "ps5lm-v13.h"
 #include "ps5lm-ssd.hpp"
 #include <cassert>
+#include "ps5lm-trace.hpp"
+#include <nlohmann/json.hpp>
+#include <map>
 #include <vector>
 #include <set>
 #include <cstdio>
@@ -180,9 +183,78 @@ static void hints(){
     assert(!stats().verifying);
     Window w;w.begin(0);w.verify(3,2);w.verify(1,1);w.verify(4,0);
     assert(w.rounds==3 && w.accepted==3 && w.offered==8 && w.tried[3]==1 && w.tried[1]==2);
-    assert(w.pos[0]==2 && w.pos[1]==1 && !w.pos[2]);w.report(7,0,6,"end");
+    assert(w.pos[0]==2 && w.pos[1]==1 && !w.pos[2]);
+    w.verify(7,6);w.verify(5,5);w.verify(7,7);
+    assert(w.pos[4]==3 && w.tried[4]==3 && w.pos[5]==2 && w.tried[5]==2 && w.pos[6]==1 && w.tried[6]==2);
+    int32_t resident[]={1,1,1,1};
+    assert(p.choose(2,freq,resident,4,4)==-3);
+    assert(p.choose(2,freq,nullptr,4,4)==-4);
+    uint16_t cold[]={0,0,1,1};
+    assert(p.choose(2,cold,slots,4,4)==-1);
+    apr().four+=3; ++apr().resident; ++apr().tables; ++apr().limit;
+    w.report(7,0,27,"end");
+}
+static void requests(){
+    using namespace ps5lm_trace;
+    using H=std::map<std::string,std::string>;
+    assert(retry_header(H{{"X-Stainless-Retry-Count","2"}})==2);
+    assert(retry_header(H{{"x-stainless-retry-count","0"}})==0);
+    for(const char *v:{"","-1","1.0","0123","0x2"})
+        assert(retry_header(H{{"X-STAINLESS-RETRY-COUNT",v}})==-1);
+    assert(retry_header(H{{"unrelated","1"}})==-1);
+    Recent ring;
+    const auto tag=input_tag(std::vector<int>{4,3,2},1);
+    assert(tag && tag!=input_tag(std::vector<int>{4,3,2},2));
+    assert(!input_tag(std::vector<int>{},1));
+    assert(ring.note(tag,4,100).task==-1);
+    assert(ring.note(0,5,101).task==-1);
+    assert(ring.note(tag,6,102).task==4);
+    assert(ring.note(tag,7,500000000).task==-1);
+    for(int i=0;i<16;++i) ring.note(i+1,i+8,500000001+i);
+    assert(ring.note(tag,33,500000020).task==-1);
+    auto msg=[](const char* role,const char *s){return nlohmann::json{{"role",role},{"content",s}};};
+    auto hints=nlohmann::json::array();
+    auto label=[&](){return std::string(kind(nlohmann::json{{"messages",hints}}));};
+    hints.push_back(msg("user","Managed memory has TWO directories. Choose which one to write each memory into"));
+    assert(label()=="memory_hint");
+    hints.push_back(msg("user","[SUGGESTION MODE: Suggest what the user might naturally type next.]"));
+    assert(label()=="suggestion_hint");
+    hints.push_back(msg("user","ordinary"));
+    assert(label()=="unclassified");
+}
+static void fragments(){
+    constexpr int64_t M=1<<20;
+    int calls=0;
+    auto probe=[&](int64_t a,int64_t b,int64_t *at,size_t *sz) {
+        ++calls; *at=a; *sz=size_t(b-a)/2;
+    };
+    auto f=ps5lm13::fragmentation(32*M,8*M,12*M,probe);
+    assert(f.valid && f.outside==10*M && f.ranges==3 && calls==2);
+    f=ps5lm13::fragmentation(32*M,0,32*M,probe);
+    assert(f.valid && !f.outside && f.ranges==1 && calls==2);
+    assert(!ps5lm13::fragmentation(32*M,24*M,16*M,probe).valid);
+    assert(!ps5lm13::fragmentation(32*M,8*M,12*M,[](int64_t a,int64_t,int64_t *at,size_t *sz){
+        *at=a-1;*sz=100;
+    }).valid);
+}
+static void disk_reasons(){
+    auto t=std::make_shared<ps5lm_ssd::Ticket>(); t->path="verify";
+    const char *why=nullptr;
+    auto read=[&](const char *expect) {
+        Point p;p.data_tgt.resize(2);p.data_dft.resize(1);p.data_spec.resize(1);
+        assert(!ps5lm_ssd::io(t,p,true,why) && !std::strcmp(why,expect));
+    };
+    read("open");
+    auto data=[](const char *s){auto f=std::fopen("verify","wb");assert(f);std::fputs(s,f);assert(!std::fclose(f));};
+    data("1");read("target_io");
+    data("12");read("draft_io");
+    data("123");read("spec_io");
+    data("1234");read("checksum");
+    Point cp;cp.data_tgt={'1','2'};cp.data_dft={'3'};cp.data_spec={'4'};
+    assert(ps5lm_ssd::io(t,cp,false,why));
+    data("12345");read("trailing");assert(!std::remove("verify"));
 }
 int main(){
-    handles(); storage(); prefix(); hints();
+    handles(); storage(); prefix(); hints(); requests(); fragments(); disk_reasons();
     std::puts("V13 host checks passed");
 }

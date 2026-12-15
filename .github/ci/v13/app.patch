@@ -1,5 +1,5 @@
 diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
-index 5faa8ec..f8a1211 100644
+index 5faa8ec..fc4f268 100644
 --- a/ps5/app/main.cpp
 +++ b/ps5/app/main.cpp
 @@ -65,6 +65,7 @@
@@ -55,7 +55,7 @@ index 5faa8ec..f8a1211 100644
              if (after_request && memory_each && ms >= 0) {
                  log_memory("after the trim", false, ms);
              }
-@@ -1357,6 +1364,50 @@ int main(int, char **) {
+@@ -1357,6 +1364,62 @@ int main(int, char **) {
              ps5lm::heap_figures();
              last_figures = now;
          }
@@ -70,7 +70,8 @@ index 5faa8ec..f8a1211 100644
 +            if (serving || busy13 || active13 || fault13) {
 +                int64_t at13=0;
 +                size_t block13=0,flex13=0;
-+                sceKernelAvailableDirectMemorySize(0,sceKernelGetDirectMemorySize(),2*1024*1024,&at13,&block13);
++                const int64_t pool13=sceKernelGetDirectMemorySize();
++                sceKernelAvailableDirectMemorySize(0,pool13,2*1024*1024,&at13,&block13);
 +                sceKernelAvailableFlexibleMemorySize(&flex13);
 +                const auto h13=ps5lm::heap_cheap();
 +                diag13.largest=block13>>20;
@@ -83,6 +84,17 @@ index 5faa8ec..f8a1211 100644
 +                const bool report13=fault13 || busy13!=active13 || (busy13 && now>=next_report13);
 +                if (report13) {
 +                    const auto sink13=ps5lm::log_sink_stats();
++                    if (!fault13) {
++                        auto f=ps5lm13::fragmentation(pool13,at13,block13,
++                            [](int64_t a,int64_t b,int64_t *at,size_t *sz) {
++                                sceKernelAvailableDirectMemorySize(a,b,2*1024*1024,at,sz);
++                            });
++                        const bool known=h13.has_in_use && h13.mapped>=h13.in_use;
++                        ps5lm13::log("fragment task=%d gen=%llu sample_ok=%d largest_MiB=%zu outside_sample_MiB=%zu ranges_seen=%u heap_known=%d heap_spare_MiB=%zu arenas=%u ev_peak=%llu cmd_peak=%llu",
++                            task13,diag13.progress.load(),int(f.valid),block13>>20,f.outside>>20,f.ranges,
++                            int(known),known?(h13.mapped-h13.in_use)>>20:size_t(0),h13.arenas,
++                            diag13.high.load(),diag13.cmd_high.load());
++                    }
 +                    ps5lm13::log("mem task=%d gen=%llu largest=%zu min=%zu flex=%zu minflex=%zu heap=%zu/%zu peak=%zu seg=%u libc=%llu age_ms=%lld walk_ms=%.2f trim_ms=%.2f ev=%llu pending=%llu spare=%llu reused=%llu graph_ev=%llu cmd=%llu reuse_cmd=%llu prerec_abort=%llu lost_B=%llu failed_B=%llu lost_lines=%llu queue_peak=%llu max_write_ms=%llu llama_max_us=%llu",
 +                        task13,diag13.progress.load(),block13>>20,min_direct13>>20,flex13>>20,min_flex13>>20,
 +                        h13.in_use>>20,h13.mapped>>20,h13.peak>>20,h13.segments,h13.libc_fallbacks,
