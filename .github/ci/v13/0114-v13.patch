@@ -1,0 +1,1178 @@
+diff --git a/common/log.cpp b/common/log.cpp
+index 51b3d28..26218a9 100644
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #include "common.h"
+ #include "log.h"
+ #include "json.h"
+@@ -215,7 +216,9 @@ private:
+             e.print();
+         }
+         if (file) {
++            const auto start13=ps5lm13::us();
+             e.print(file);
++            ps5lm13::peak(ps5lm13::stats().io_us,ps5lm13::us()-start13);
+         }
+         return false;
+     }
+@@ -250,6 +253,7 @@ public:
+         // 200). Drop the line and count it; the writer reports the count.
+         if (running && is_full()) {
+             dropped++;
++            ps5lm13::stats().dropped.fetch_add(1,std::memory_order_relaxed);
+             return;
+         }
+ #else
+@@ -308,6 +312,9 @@ public:
+         }
+ 
+         tail = (tail + 1) % queue.size();
++#if defined(__PROSPERO__)
++        ps5lm13::peak(ps5lm13::stats().log_depth,(tail+queue.size()-head)%queue.size());
++#endif
+         cv_new.notify_one();
+     }
+ 
+@@ -325,6 +332,7 @@ public:
+         // PS5LM: drop instead of waiting, as in add()
+         if (running && is_full()) {
+             dropped++;
++            ps5lm13::stats().dropped.fetch_add(1,std::memory_order_relaxed);
+             return;
+         }
+ #else
+@@ -352,6 +360,9 @@ public:
+         entry.timestamp = 0;
+ 
+         tail = (tail + 1) % queue.size();
++#if defined(__PROSPERO__)
++        ps5lm13::peak(ps5lm13::stats().log_depth,(tail+queue.size()-head)%queue.size());
++#endif
+         cv_new.notify_one();
+     }
+ 
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+new file mode 100644
+index 0000000..6da08f3
+--- /dev/null
++++ b/ggml/include/ps5lm-v13.h
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <utility>
++#include <system_error>
++#include <new>
++
++// One statically linked PS5LM process. All counters read from another thread
++// are diagnostic only. Never acquire a driver lock from the dashboard.
++namespace ps5lm13 {
++using U = unsigned long long;
++using Count = std::atomic<U>;
++inline U us() noexcept {
++    return U(std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++inline void peak(Count & high, U value) noexcept {
++    U prev=high.load(std::memory_order_relaxed);
++    while (value>prev && !high.compare_exchange_weak(prev,value,std::memory_order_relaxed)) {}
++}
++struct Counters {
++    Count events{0}, pending{0}, spare{0}, reused{0}, high{0}, commands{0}, cmd_high{0}, cmd_reuse{0};
++    Count graph_events{0}, dropped{0}, log_depth{0}, io_us{0}, prerecord_abort{0};
++    Count largest{0}, flex{0}, heap{0}, heap_live{0}, sampled{0}, progress{0};
++    std::atomic<int> task{-1};
++    std::atomic<bool> verifying{false};
++    std::atomic<const char *> failed{nullptr};
++    const U run=us();
++};
++inline Counters & stats() { static Counters c; return c; }
++
++// One bounded record to PS5LM's nonblocking stderr ring. No message bodies,
++// no second copy in llama.log, no flush or vector growth on allocation errors.
++template<class... A> inline void log(const char * fmt,A... a) noexcept {
++    char buf[640];
++    const auto & c=stats();
++    int n=std::snprintf(buf,sizeof(buf),"PS5V13 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
++    int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
++    if(m<0) return;
++    size_t len=std::min(sizeof(buf)-1,size_t(n)+size_t(m));
++    buf[len++]='\n';
++    std::fwrite(buf,1,len,stderr);
++}
++inline bool oom(const char * s) noexcept {
++    return s && (std::strstr(s,"OutOfDeviceMemory") || std::strstr(s,"OutOfHostMemory") ||
++        std::strstr(s,"OUT_OF_DEVICE_MEMORY") || std::strstr(s,"OUT_OF_HOST_MEMORY") ||
++        std::strstr(s,"out of memory") || std::strstr(s,"bad_alloc"));
++}
++inline void fault(const char * where, size_t bytes=0, int code=0) noexcept {
++    auto & c=stats();
++    const char * expected=nullptr;
++    if(!c.failed.compare_exchange_strong(expected,where)) return;
++    const auto at=c.sampled.load();
++    log("first_fault task=%d op=%s code=%d bytes=%zu gen=%llu largest_MiB=%llu flex_MiB=%llu heap_MiB=%llu live_MiB=%llu age_ms=%llu ev=%llu pending=%llu spare=%llu peak=%llu cmd=%llu cmd_peak=%llu",
++        c.task.load(),where,code,bytes,c.progress.load(),c.largest.load(),c.flex.load(),c.heap.load(),c.heap_live.load(),
++        at ? (us()-at)/1000 : 0,c.events.load(),c.pending.load(),c.spare.load(),c.high.load(),c.commands.load(),c.cmd_high.load());
++}
++// Only call inside a catch handler. Vulkan-Hpp exposes VkResult as
++// the numeric code of std::system_error. Zero means no typed code.
++inline void caught(const char * where) noexcept {
++    try { throw; }
++    catch (const std::system_error & e) { fault(where,0,e.code().value()); }
++    catch (const std::bad_alloc &) { fault(where,0,0); }
++    catch (...) { fault(where); }
++}
++struct Verify {
++    explicit Verify(bool yes) { stats().verifying.store(yes,std::memory_order_relaxed); }
++    ~Verify(){ stats().verifying.store(false,std::memory_order_relaxed); }
++};
++template<class V> inline void room(V & v) {
++    if(v.capacity()==v.size()) v.reserve(v.empty()?1:v.size()*2);
++}
++// Keep the previous handle exclusively current until all throwing work has
++// succeeded. vk::Event is a trivial handle, not a unique-handle wrapper.
++template<class E,class Make> inline void next_event(E & e, Make make) {
++    auto & c=stats();
++    if(e.has_event) room(e.events_submitted);
++    const bool reuse=!e.events_free.empty();
++    const auto next=reuse ? e.events_free.back() : make();
++    if(e.has_event) {
++        e.events_submitted.push_back(e.event);
++        c.pending.fetch_add(1,std::memory_order_relaxed);
++    }
++    if(reuse) {
++        e.events_free.pop_back();
++        c.spare.fetch_sub(1,std::memory_order_relaxed);
++        c.reused.fetch_add(1,std::memory_order_relaxed);
++    } else {
++        peak(c.high,c.events.fetch_add(1,std::memory_order_relaxed)+1);
++    }
++    e.event=next;
++    e.has_event=true;
++}
++// A full, immutable system snapshot can survive prompt_clear(). A PARTIAL_ONLY
++// recurrent checkpoint cannot restore missing target KV after an aborted decode.
++inline int64_t boundary(int64_t first,int64_t total,int64_t minimum,int64_t origin,int64_t stride) {
++    if(minimum<=0 || first<minimum || first>=total || origin<0 || first<=origin || stride<1) return 0;
++    const auto pos=first-(first-origin)%stride;
++    return pos>=minimum && pos>origin ? pos : 0;
++}
++
++// At most one uncached expert for the next layer. Probe sparsely after a
++// run of misses. No speculative expert is admitted to the model's LRU here.
++struct Predictor {
++    int layer=-1, expert=-1;
++    unsigned misses=0, skip=0;
++    bool observe(int il, const int32_t * ids, size_t n) {
++        bool hit=false;
++        if(layer==il && expert>=0) {
++            hit=std::find(ids,ids+n,expert)!=ids+n;
++            if(hit) misses=0;
++            else if(++misses>=8) { skip=32; misses=0; }
++        }
++        layer=expert=-1;
++        return hit;
++    }
++    int choose(int il,const uint16_t * freq,const int32_t * slots,int n,int cap) {
++        if(skip) { --skip; return -2; }
++        if(!freq || !slots || cap<=0 || il<0) return -1;
++        int best=-1;
++        for(int i=0;i<n;++i)
++            if(slots[i]>=cap && freq[i]>=2 && (best<0 || freq[i]>freq[best])) best=i;
++        if(best>=0){ expert=best; layer=il; }
++        return best;
++    }
++};
++// One server in this title (-np 1). Epoch deltas are process-wide for APR.
++struct Apr {
++    Count hit{0}, miss{0}, bytes{0}, wait{0}, pf_wait{0}, drain{0}, submits{0}, small{0}, four{0}, other{0};
++    Count hints{0}, matches{0}, throttle{0}, cold{0}, disabled{0}, lru_hit{0}, fills{0};
++};
++inline Apr & apr(){ static Apr a; return a; }
++struct Delta {
++    U hit,miss,bytes,wait,pf_wait,drain,submits,small,four,other,hints,matches,throttle,cold,disabled,lru_hit,fills;
++    static Delta sample() {
++        auto & a=apr();
++        return {a.hit,a.miss,a.bytes,a.wait,a.pf_wait,a.drain,a.submits,a.small,a.four,a.other,
++            a.hints,a.matches,a.throttle,a.cold,a.disabled,a.lru_hit,a.fills};
++    }
++};
++struct Window {
++    U start=0, prev=0, draft=0, target=0, sample=0, replay_target=0, rollback=0, fast=0, replay=0;
++    U rounds=0, offered=0, accepted=0, pos[4]={}, tried[4]={};
++    U graphs=0, same=0, diff=0;
++    Delta base{};
++    void verify(size_t count,size_t take) {
++        ++rounds; offered+=count; accepted+=take;
++        for(size_t i=0;i<4;i++){tried[i]+=count>i;pos[i]+=take>i;}
++    }
++    void begin(U n) {
++        start=us(); prev=n; base=Delta::sample();
++    }
++    void report(int id,int slot,U n,const char * why) {
++        const auto d=Delta::sample();
++        log("span task=%d slot=%d %s gen=%llu delta=%llu ms=%llu r=%llu acc=%llu/%llu pos=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu draft_us=%llu target_us=%llu sample_us=%llu replay_target_us=%llu rollback_us=%llu fast=%llu replay=%llu graphs_total=%llu/%llu/%llu",
++            id,slot,why,n,n>=prev?n-prev:0ULL,(us()-start)/1000,rounds,accepted,offered,
++            pos[0],tried[0],pos[1],tried[1],pos[2],tried[2],pos[3],tried[3],
++            draft,target,sample,replay_target,rollback,fast,replay,graphs,same,diff);
++        log("apr task=%d slot=%d gen=%llu calls2_3=%llu calls4=%llu calls5_8=%llu hint=%llu matched=%llu throttle=%llu cold=%llu off=%llu submits=%llu hit=%llu miss=%llu req_KiB=%llu read_wait_us=%llu pf_wait_us=%llu drain_us=%llu lru_hit=%llu fill=%llu",
++            id,slot,n,d.small-base.small,d.four-base.four,d.other-base.other,
++            d.hints-base.hints,d.matches-base.matches,d.throttle-base.throttle,d.cold-base.cold,
++            d.disabled-base.disabled,d.submits-base.submits,d.hit-base.hit,d.miss-base.miss,
++            (d.bytes-base.bytes)/1024,d.wait-base.wait,d.pf_wait-base.pf_wait,d.drain-base.drain,d.lru_hit-base.lru_hit,d.fills-base.fills);
++    }
++};
++} // namespace ps5lm13
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 45634c4..d0f63d9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #pragma once
+ 
+ #include "ggml-vulkan.h"
+@@ -1107,6 +1108,7 @@ inline void vk_command_pool::init(vk_device& device, vk_queue *q_) {
+ }
+ 
+ inline void vk_command_pool::destroy(vk::Device& device) {
++    ps5lm13::stats().commands -= cmd_buffers.size();
+     device.destroyCommandPool(pool);
+     pool = nullptr;
+     cmd_buffers.clear();
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f13292d..c57b06a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #include "ggml-vulkan-common.h"
+ 
+ #define GGML_COMMON_DECL_CPP
+@@ -1064,6 +1065,8 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
+         1);
+     const std::vector<vk::CommandBuffer> cmd_buffers = device->device.allocateCommandBuffers(command_buffer_alloc_info);
+     p.cmd_buffers.push_back({ cmd_buffers.front(), 0, true });
++    auto & counts=ps5lm13::stats();
++    ps5lm13::peak(counts.cmd_high,++counts.commands);
+     return &p.cmd_buffers[p.cmd_buffers.size()-1];
+ }
+ 
+@@ -1286,7 +1289,14 @@ static vk_semaphore * ggml_vk_create_timeline_semaphore(ggml_backend_vk_context
+ 
+ static vk::Event ggml_vk_create_event(ggml_backend_vk_context * ctx) {
+     if (ctx->event_idx >= ctx->gc.events.size()) {
+-        ctx->gc.events.push_back(ctx->device->device.createEvent({}));
++        try {
++            ps5lm13::room(ctx->gc.events);
++            ctx->gc.events.push_back(ctx->device->device.createEvent({}));
++            ++ps5lm13::stats().graph_events;
++        } catch (...) {
++            ps5lm13::caught("graph_event");
++            throw;
++        }
+     }
+     return ctx->gc.events[ctx->event_idx++];
+ }
+@@ -6704,6 +6714,7 @@ vk_subbuffer ggml_vk_tensor_subbuffer(
+ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk_command_pool& pool) {
+     for (auto& cmd_buffer : pool.cmd_buffers) {
+         if (!cmd_buffer.in_use) {
++            ps5lm13::stats().cmd_reuse.fetch_add(1,std::memory_order_relaxed);
+             cmd_buffer.use_counter++;
+             cmd_buffer.in_use = true;
+             return &cmd_buffer;
+@@ -6714,11 +6725,21 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
+ 
+ static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
+     vk_submission s;
+-    s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
+-    if (one_time) {
+-        s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+-    } else {
+-        s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
++    try {
++        s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
++    } catch (...) {
++        ps5lm13::caught("cmd_allocate");
++        throw;
++    }
++    try {
++        if (one_time) {
++            s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
++        } else {
++            s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
++        }
++    } catch (...) {
++        ps5lm13::caught("cmd_begin");
++        throw;
+     }
+ 
+     return s;
+@@ -14416,6 +14437,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     for (auto& event : ctx->gc.events) {
+         ctx->device->device.destroyEvent(event);
+     }
++    ps5lm13::stats().graph_events -= ctx->gc.events.size();
+     ctx->gc.events.clear();
+ 
+     for (auto & sem : ctx->gc.semaphores) {
+@@ -14438,6 +14460,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+         for (auto & event : ctx->alt_bank.gc.events) {
+             ctx->device->device.destroyEvent(event);
+         }
++        ps5lm13::stats().graph_events -= ctx->alt_bank.gc.events.size();
+         ctx->alt_bank.gc.events.clear();
+         for (auto & sem : ctx->alt_bank.gc.semaphores) {
+             ctx->device->device.destroySemaphore(sem.s);
+@@ -16468,6 +16491,7 @@ static void ggml_backend_vk_graph_prerecord(ggml_backend_t backend, ggml_cgraph
+     ctx->prerec_recording = false;
+ 
+     if (!ok || ctx->prerec_aborted) {
++        ++ps5lm13::stats().prerecord_abort;
+         if (ctx->ps5lm_prerec_logs < 3) {
+             ++ctx->ps5lm_prerec_logs;
+             GGML_LOG_WARN("PS5LM Vulkan: prerecord discarded (ok=%d, aborted=%d)\n", (int) ok, (int) ctx->prerec_aborted);
+@@ -17021,21 +17045,13 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
+     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
+ 
+-    if (vkev->has_event) {
+-        // Move existing event into submitted
+-        vkev->events_submitted.push_back(vkev->event);
+-    }
+-
+-    // Grab the next event and record it, create one if necessary
+-    if (vkev->events_free.empty()) {
+-        vkev->event = ctx->device->device.createEvent({});
+-    } else {
+-        vkev->event = vkev->events_free.back();
+-        vkev->events_free.pop_back();
++    try {
++        ps5lm13::next_event(*vkev, [&] { return ctx->device->device.createEvent({}); });
++    } catch (...) {
++        ps5lm13::caught("event_record");
++        throw;
+     }
+ 
+-    vkev->has_event = true;
+-
+     ggml_vk_set_event(compute_ctx, vkev->event);
+ 
+     vkev->tl_semaphore.value++;
+@@ -18014,6 +18030,10 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
+ 
+     vk_event *vkev = (vk_event *)event->context;
+ 
++    auto & counts=ps5lm13::stats();
++    counts.events -= vkev->events_free.size()+vkev->events_submitted.size()+size_t(vkev->has_event);
++    counts.pending -= vkev->events_submitted.size();
++    counts.spare -= vkev->events_free.size();
+     device->device.destroySemaphore(vkev->tl_semaphore.s);
+     for (auto& event : vkev->events_free) {
+         device->device.destroyEvent(event);
+@@ -18046,6 +18066,8 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+             device->device.resetEvent(event);
+         }
+         vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
++        ps5lm13::stats().pending -= vkev->events_submitted.size();
++        ps5lm13::stats().spare += vkev->events_submitted.size();
+         vkev->events_submitted.clear();
+ 
+         // Finished using current command buffer so we flag for reuse
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 33dace0..d001552 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #include "llama-model.h"
+ 
+ #include "llama-arch.h"
+@@ -2020,7 +2021,9 @@ struct ps5_apr_engine {
+         if (bk.pending) {
+             const int64_t t0 = ggml_time_us();
+             sceKernelAprWaitCommandBuffer(bk.cmd_id);
+-            pf_drain_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t0);
++            const auto elapsed13=(uint64_t) std::max<int64_t>(0, ggml_time_us() - t0);
++            pf_drain_us += elapsed13;
++            ps5lm13::apr().drain.fetch_add(elapsed13,std::memory_order_relaxed);
+             bk.pending = false;
+         }
+         bk.valid = false;
+@@ -2090,6 +2093,7 @@ struct ps5_apr_engine {
+             bk.valid   = true;
+             pf_cur     = next;
+             pf_submits++;
++            ps5lm13::apr().submits.fetch_add(1,std::memory_order_relaxed);
+         } else {
+             bk.slots.clear();
+         }
+@@ -2128,7 +2132,9 @@ struct ps5_apr_engine {
+             }
+             const int64_t tw0 = ggml_time_us();
+             const int rc = sceKernelAprWaitCommandBuffer(pf_banks[b].cmd_id);
+-            pf_wait_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - tw0);
++            const auto elapsed13=(uint64_t) std::max<int64_t>(0, ggml_time_us() - tw0);
++            pf_wait_us += elapsed13;
++            ps5lm13::apr().pf_wait.fetch_add(elapsed13,std::memory_order_relaxed);
+             pf_banks[b].pending = false;
+             if (rc != 0) {
+                 pf_banks[b].valid = false;
+@@ -2146,7 +2152,9 @@ struct ps5_apr_engine {
+                 copy_jobs_tmp.push_back({ r.dst, bk.mem_va + s.buf_off + (r.offs - s.a_off), r.size });
+                 pf_copy_bytes += r.size;
+                 pf_hit_ranges++;
++                ps5lm13::apr().hit.fetch_add(1,std::memory_order_relaxed);
+                 pf_hit_bytes += r.size;
++                ps5lm13::apr().bytes.fetch_add(r.size,std::memory_order_relaxed);
+             } else {
+                 files[r.file]->read_at(r.offs, r.dst, r.size);
+             }
+@@ -2245,7 +2253,9 @@ struct ps5_apr_engine {
+             }
+ 
+             pf_miss_ranges++;
++            ps5lm13::apr().miss.fetch_add(1,std::memory_order_relaxed);
+             pf_miss_bytes += r.size;
++            ps5lm13::apr().bytes.fetch_add(r.size,std::memory_order_relaxed);
+ 
+             const uint64_t a_off = r.offs & ~(uint64_t) (PAGE_ALIGN - 1);
+             const uint64_t a_end = (r.offs + r.size + PAGE_ALIGN - 1) & ~(uint64_t) (PAGE_ALIGN - 1);
+@@ -2370,6 +2380,7 @@ struct ps5_apr_engine {
+                     rc = sceKernelAprWaitCommandBuffer(w_ids[cur_bank]);
+                     const int64_t w_us = std::max<int64_t>(0, ggml_time_us() - tw0);
+                     apr_sync_us += (uint64_t) w_us;
++                    ps5lm13::apr().wait.fetch_add((uint64_t) w_us,std::memory_order_relaxed);
+                     total_wait_us += w_us;
+                 }
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 1be1008..6836aee 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #include "llama-moe-cache.h"
+ 
+ #include "llama-ext.h"
+@@ -504,6 +505,9 @@ struct llama_moe_cache::impl {
+     } ovl;
+ 
+     // online L-1 -> L conditional-probability predictor for async APR speculative prefetch
++    ps5lm13::Predictor predictor13;
++    bool verify_batch13 = false;  // persists from hit split to miss split
++    bool batch_pf13 = true;
+     int32_t prefetch_k     = 0;
+     int32_t pf_prefill_k   = 12;    // top-K uncached experts of il_next prefetched during prefill GPU compute (env LLAMA_APR_PF_PREFILL_K)
+     int64_t pf_max_ntok    = 8;     // gate co-occurrence updates to decode/small batches (env LLAMA_APR_PF_MAX_NTOK)
+@@ -996,6 +1000,9 @@ struct llama_moe_cache::impl {
+         // Initialize online L-1 -> L conditional-probability speculative prefetcher when APR is active
+         if (!no_alloc && stream && model.has_apr()) {
+             prefetch_k = 1;
++            // This switch only controls hints, never the requested reads.
++            if (const char * v=std::getenv("PS5LM_DFLASH_PREFETCH")) batch_pf13=std::atoi(v)!=0;
++            if (const char * v=std::getenv("LLAMA_APR_PREFETCH_K"); v && *v && std::atoi(v)==0) batch_pf13=false;
+             if (const char * pk = getenv("LLAMA_APR_PREFETCH_K"); pk != nullptr && *pk != '\0') {
+                 prefetch_k = std::clamp(atoi(pk), 0, 16);
+             }
+@@ -1491,8 +1498,8 @@ struct llama_moe_cache::impl {
+             const llama_read_req * p2_ptr = (ovl.used_shadow_pf && !pf_reqs_2.empty()) ? pf_reqs_2.data() : nullptr;
+             const size_t           p2_n   = (ovl.used_shadow_pf && !pf_reqs_2.empty()) ? pf_reqs_2.size() : 0;
+ 
+-            const bool split_a_shadow1 = (shadow_k  > 0 && l.shadow_logits   != nullptr && l.shadow_logits->buffer   != nullptr);
+-            const bool split_a_shadow2 = (shadow_k2 > 0 && l.shadow_logits_2 != nullptr && l.shadow_logits_2->buffer != nullptr);
++            const bool split_a_shadow1 = !verify_batch13 && (shadow_k  > 0 && l.shadow_logits   != nullptr && l.shadow_logits->buffer   != nullptr);
++            const bool split_a_shadow2 = !verify_batch13 && (shadow_k2 > 0 && l.shadow_logits_2 != nullptr && l.shadow_logits_2->buffer != nullptr);
+             struct split_a_pf_ctx {
+                 impl * self;
+                 int32_t il;
+@@ -1849,6 +1856,51 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        // Batched verification does not produce the single-token shadow
++        // logits. Use only a bounded storage hint. Share the existing APR
++        // buffers, layer statistics and both normal and overlap submit paths.
++        const int64_t nt13=sel->src[0]->ne[1];
++        verify_batch13=on_disk && nt13>=2 && nt13<=8 &&
++            ps5lm13::stats().verifying.load(std::memory_order_relaxed);
++        if (verify_batch13) {
++            auto & a=ps5lm13::apr();
++            (nt13==4?a.four:(nt13<4?a.small:a.other)).fetch_add(1,std::memory_order_relaxed);
++            a.lru_hit.fetch_add(n_hit,std::memory_order_relaxed);
++            a.fills.fetch_add(fills.size(),std::memory_order_relaxed);
++            if (!batch_pf13 || nt13>pf_max_ntok || pf_prefill_k<=0 ||
++                size_t(il)>=pf_layer_idx.size() || pf_layer_idx[il]<0 || pf_prefill_freq.empty()) {
++                a.disabled.fetch_add(1,std::memory_order_relaxed);
++            } else {
++                if (!ids.empty() && predictor13.observe(il,ids.data(),ids.size())) {
++                    a.matches.fetch_add(1,std::memory_order_relaxed);
++                }
++                auto * freq=pf_prefill_freq.data()+size_t(pf_layer_idx[il])*pf_n_expert;
++                bool decay=false;
++                for (auto e:ids) if (e>=0 && e<pf_n_expert && ++freq[e]>=60000) decay=true;
++                if (decay) for (int j=0;j<pf_n_expert;++j) freq[j]>>=1;
++                const int next=pf_next_layer[il];
++                if (next>=0 && size_t(next)<layers.size() && pf_layer_idx[next]>=0) {
++                    const auto & ln=layers[next];
++                    const auto & gn=groups[ln.ig];
++                    const int e=predictor13.choose(next,pf_prefill_freq.data()+size_t(pf_layer_idx[next])*pf_n_expert,
++                        gn.lru.slot_map[next],pf_n_expert,gn.n_slots);
++                    if (e>=0 && !ln.srcs.empty() && ln.srcs.size()==ln.experts.size()) {
++                        for (size_t ip=0;ip<ln.experts.size();++ip) {
++                            const auto & src13=ln.srcs[ip];
++                            const auto len13=ln.experts[ip]->nb[2];
++                            pf_reqs.push_back({src13.file,src13.offs+uint64_t(e)*len13,len13,nullptr});
++                        }
++                        used_shadow_pf=true;
++                        a.hints.fetch_add(1,std::memory_order_relaxed);
++                    } else {
++                        (e==-2?a.throttle:a.cold).fetch_add(1,std::memory_order_relaxed);
++                    }
++                }
++            }
++        } else {
++            predictor13.layer=predictor13.expert=-1;
++        }
++
+         // Phase-1 decode overlap: submit APR async DMA now, write hit-only slot map (-1 for misses),
+         // and return immediately so GPU runs Split A (hit experts + shexp) concurrently with apr_sync!
+         if (kind == 1 && on_disk && devices[g.id].direct_vram) {
+diff --git a/tools/server/ps5lm-ssd.hpp b/tools/server/ps5lm-ssd.hpp
+index 238016e..6639999 100644
+--- a/tools/server/ps5lm-ssd.hpp
++++ b/tools/server/ps5lm-ssd.hpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ // SPDX-License-Identifier: MIT
+ // Per-cache immutable files. Only metadata follows server_prompt::clone().
+ // No .chk payload is copied when the KV sequence changes owners.
+@@ -30,11 +31,14 @@ struct Ticket {
+     std::shared_ptr<std::atomic<size_t>> meter;
+     size_t sizes[3] = {};
+     uint64_t hash = 0;
++    int task13=-1;
++    long long n13=0;
+     std::atomic<int> state{0}; // pending, published (+1), invalid (-1)
+     size_t bytes() const { return sizes[0]+sizes[1]+sizes[2]; }
+     ~Ticket() {
+         if (meter) {
+-            std::remove(path.c_str());
++            const int rc=std::remove(path.c_str());
++            ps5lm13::log("drop task=%d n=%lld state=%d rc=%d",task13,n13,state.load(),rc);
+             meter->fetch_sub(bytes());
+         }
+     }
+@@ -81,6 +85,8 @@ struct Writer {
+         try {
+             auto t=std::make_shared<Ticket>();
+             t->path=path;
++            t->task13=cp.id_task;
++            t->n13=cp.n_tokens;
+             t->sizes[0]=cp.data_tgt.size();
+             t->sizes[1]=cp.data_dft.size();
+             t->sizes[2]=cp.data_spec.size();
+@@ -92,9 +98,12 @@ struct Writer {
+             buf->data_spec.swap(cp.data_spec);
+             cp.ssd11=t;
+             auto run=[buf,t] {
++                const auto started=ps5lm13::us();
+                 bool ok=false;
+                 try {ok=io(t,*buf,false);} catch (...) {}
+                 t->state.store(ok?1:-1);
++                ps5lm13::log("publish task=%d n=%lld ok=%d bytes=%zu us=%llu",
++                    t->task13,t->n13,int(ok),t->bytes(),ps5lm13::us()-started);
+                 if (!ok) std::fprintf(stderr,"PS5LM V11 checkpoint write failed: %s\n", t->path.c_str());
+             };
+             try { worker=std::thread(run); } catch (...) { run(); }
+@@ -114,7 +123,10 @@ struct Writer {
+             temp->data_tgt.resize(t->sizes[0]);
+             temp->data_dft.resize(t->sizes[1]);
+             temp->data_spec.resize(t->sizes[2]);
+-            if (io(t,*temp,true)) return temp;
++            const auto start=ps5lm13::us();
++            const bool ok=io(t,*temp,true);
++            ps5lm13::log("read source_task=%d n=%lld verified=%d us=%llu",t->task13,t->n13,int(ok),ps5lm13::us()-start);
++            if (ok) return temp;
+             t->state.store(-1);
+         } catch (...) {}
+         return {};
+@@ -154,6 +166,33 @@ template<class P> void trim(P &points,size_t limit,int64_t prompt_end,int64_t re
+         points.erase(victim);
+     }
+ }
++// Only the server thread edits the list. The writer owns the payload;
++// this single extra node holds metadata until close + rename succeed.
++// A failed or interrupted replacement leaves the old list intact.
++template<class Point> struct Pending {
++    std::list<std::shared_ptr<const Point>> staged;
++    size_t limit=0;
++    int64_t end=0,resume=0;
++    bool empty() const { return staged.empty(); }
++    void reset(){ staged.clear(); }
++    void start(std::shared_ptr<const Point> p,size_t cap,int64_t prompt_end,int64_t pin) {
++        if (!empty()) return;
++        staged.push_back(std::move(p));
++        limit=cap; end=prompt_end; resume=pin;
++    }
++    void poll(std::list<std::shared_ptr<const Point>> & points) {
++        if(empty()) return;
++        const auto & cp=*staged.front();
++        const int status=cp.ssd11->state.load();
++        if (!status) return;
++        if (status<0 || points.empty() || points.back()->n_tokens>=cp.n_tokens) {
++            reset();
++            return;
++        }
++        points.splice(points.end(),staged);
++        trim(points,limit,end,resume);
++    }
++};
+ struct Plan {
+     int64_t first,tail,step,origin,gap;
+     bool at(int64_t n) const {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 99a261a..3507083 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #include "server-context.h"
+ #include "ps5lm-pair.hpp"
+ // N is a count: removing [N, end) at a compact pool boundary only needs
+@@ -577,6 +578,23 @@ struct server_batch {
+ 
+ struct server_slot {
+     int id;
++    ps5lm13::Window diag13;
++    ps5lm_ssd::Pending<common_prompt_checkpoint> pending13;
++    bool aborted13=false, checked13=false;
++    void span13(const char * why) {
++        if (!task || !diag13.start || task->type!=SERVER_TASK_TYPE_COMPLETION) return;
++        const auto n=ps5lm13::U(stats.n_gen);
++        if (!why && n/2048==diag13.prev/2048) return;
++        if (!aborted13 && !ps5lm13::stats().failed.load()) {
++            const auto perf=llama_perf_context(ctx_tgt);
++            diag13.graphs=perf.n_reused;
++            diag13.same=perf.n_reallocs_same;
++            diag13.diff=perf.n_reallocs_diff;
++        }
++        diag13.report(task->id,id,n,why ? why : "interval");
++        diag13={};
++        if (!why) diag13.begin(n);
++    }
+     int64_t resume11 = 0; // aligned prefix for this request, not shared with parked prompts
+ 
+     llama_context * ctx_tgt = nullptr;
+@@ -695,6 +713,7 @@ struct server_slot {
+     }
+ 
+     void prompt_clear() {
++        pending13.reset();
+         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+ 
+         mem.seq_rm(id, -1, -1);
+@@ -983,6 +1002,11 @@ struct server_slot {
+         if (is_processing()) {
+             GGML_ASSERT(task);
+ 
++            if (!aborted13) pending13.poll(prompt.checkpoints);
++            pending13.reset();
++            span13(aborted13?"aborted":"release");
++            int active13=task->id;
++            ps5lm13::stats().task.compare_exchange_strong(active13,-1);
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
+             if (task->type == SERVER_TASK_TYPE_COMPLETION) {
+@@ -1370,6 +1394,7 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+ //
+ 
+ struct server_context_impl {
++    bool quarantined13=false;
+     friend struct server_context;
+ 
+     // PS5LM device parking (--slot-park-path); made on first use
+@@ -2629,6 +2654,15 @@ private:
+         }
+ 
+         slot.task = std::make_unique<const server_task>(std::move(task));
++        slot.aborted13=slot.checked13=false;
++        slot.diag13={};
++        if (slot.task->type==SERVER_TASK_TYPE_COMPLETION) {
++            slot.diag13.begin(0);
++            ps5lm13::stats().task=slot.task->id;
++            ps5lm13::stats().progress=0;
++            ps5lm13::log("launch task=%d slot=%d wait_ms=%llu paired=%d",slot.task->id,slot.id,
++                slot.task->queued13?(ps5lm13::us()-slot.task->queued13)/1000:0ULL,int(paired12()));
++        }
+ 
+         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
+             slot.state = SLOT_STATE_PROCESSING_PROMPT;
+@@ -3317,6 +3351,32 @@ private:
+         return ok;
+     }
+ 
++    void recovery13(server_slot & slot,int64_t n) {
++        auto result=[&](const char * why) {
++            ps5lm13::log("prefix task=%d n=%lld save=%s",slot.task->id,(long long)n,why);
++        };
++        if (n<=0 || slot.prompt.n_tokens()!=n || slot.prompt.tokens.pos_next()!=n ||
++                slot.prompt.tokens.has_media_before(n) ||
++                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)!=n-1 ||
++                !draft_covers12(slot.id,n)) {
++            result("unaligned");
++            return;
++        }
++        try {
++            const auto prefix=slot.prompt.tokens.get_text_prefix(size_t(n));
++            if (prefix.size()!=size_t(n)) {result("mismatch"); return;}
++            if (sys_cache->has(prefix)) {result("existing"); return;}
++            const auto state=sys_spec_state(slot.id);
++            const auto begin=ps5lm13::us();
++            bool ok=sys_cache->save(prefix,ctx_tgt,ctx_dft,slot.id,false,state.empty()?nullptr:&state);
++            ps5lm13::log("prefix task=%d n=%lld save=%s ms=%llu",slot.task->id,(long long)n,
++                ok?"published":"failed",(ps5lm13::us()-begin)/1000);
++        } catch(const std::exception & e) {
++            if (ps5lm13::stats().failed.load() || ps5lm13::oom(e.what())) throw;
++            result("exception");
++        }
++    }
++
+     bool disk_points11() const {
+         return (!ctx_dft || paired12()) && prompt_cache && !prompt_cache->disk_disabled && params_base.n_ctx_checkpoints>0;
+     }
+@@ -3399,6 +3459,7 @@ private:
+             }
+         }
+ 
++        const auto capture13=ps5lm13::us();
+         auto ckpt = std::make_shared<common_prompt_checkpoint>();
+         auto & cur = *ckpt;
+ 
+@@ -3445,13 +3506,31 @@ private:
+             SLT_INF(slot,"PS5TRACE pair_save task=%d n=%lld target=%zu draft=%zu spec=%zu\n",
+                  id_task,(long long)cur.n_tokens,cur.data_tgt.size(),cur.data_dft.size(),cur.data_spec.size());
+         }
++        ps5lm13::log("capture task=%d n=%lld us=%llu",id_task,(long long)cur.n_tokens,ps5lm13::us()-capture13);
+         const auto bytes11=cur.size();
++        if (disk11) ps5lm13::log("enqueue task=%d n=%lld bytes=%zu",id_task,(long long)cur.n_tokens,size_t(bytes11));
+         if (disk11 && !prompt_cache->queue_checkpoint11(cur)) {
++            ps5lm13::log("skip task=%d n=%lld reason=queue",id_task,(long long)cur.n_tokens);
+             SLT_WRN(slot, "V11 SSD checkpoint skipped n=%lld, check disk space\n", (long long)cur.n_tokens);
+             return;
+         }
+         auto &points11=slot.prompt.checkpoints;
+         if (disk11) {
++            // Defer only monotonically increasing generation checkpoints.
++            // Rewinds, prompt updates and same-position saves still join.
++            if (params_base.n_ctx_checkpoints>2 && slot.pending13.empty() &&
++                points11.size()>=size_t(params_base.n_ctx_checkpoints) &&
++                cur.n_tokens>slot.task->n_tokens() && cur.n_tokens>points11.back()->n_tokens) {
++                try {
++                    slot.pending13.start(ckpt,size_t(params_base.n_ctx_checkpoints),slot.task->n_tokens(),slot.resume11);
++                    ps5lm13::log("staged task=%d n=%lld active=%zu",id_task,(long long)cur.n_tokens,points11.size());
++                    return;
++                } catch (const std::bad_alloc &) {
++                    // Nothing evicted. The writer drops its unpublished ticket.
++                    ps5lm13::log("stage_skip task=%d n=%lld",id_task,(long long)cur.n_tokens);
++                    return;
++                }
++            }
+             const auto same=[&](const auto &p){ return p->n_tokens==cur.n_tokens; };
+             if (points11.size()>=(size_t)params_base.n_ctx_checkpoints ||
+                     std::any_of(points11.begin(),points11.end(),same)) {
+@@ -3760,6 +3839,12 @@ private:
+             return false;
+         }
+ 
++        if ((quarantined13 || ps5lm13::stats().failed.load()) &&
++            (task.type==SERVER_TASK_TYPE_SLOT_SAVE || task.type==SERVER_TASK_TYPE_SLOT_RESTORE ||
++             task.type==SERVER_TASK_TYPE_SLOT_ERASE)) {
++            send_error(task,"PS5LM: restart required after backend failure.",ERROR_TYPE_UNAVAILABLE);
++            return true;
++        }
+         switch (task.type) {
+             case SERVER_TASK_TYPE_COMPLETION:
+             case SERVER_TASK_TYPE_INFILL:
+@@ -3770,6 +3855,11 @@ private:
+             case SERVER_TASK_TYPE_TTS:
+             case SERVER_TASK_TYPE_DECISION:
+                 {
++                    if (quarantined13 || ps5lm13::stats().failed.load()) {
++                        ps5lm13::log("blocked task=%d reason=restart_required",task.id);
++                        send_error(task,"PS5LM: backend memory fault. Restart PS5LM before retrying.",ERROR_TYPE_UNAVAILABLE);
++                        break;
++                    }
+                     if (task.need_sampling() && !decision.can_generate()) {
+                         send_error(task, "This model is a decision model without text generation, use /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
+                         break;
+@@ -3862,6 +3952,7 @@ private:
+                     // release slot linked with the task id
+                     for (auto & slot : slots) {
+                         if (slot.task && slot.task->id == task.id_target) {
++                            ps5lm13::log("cancel task=%d stage=active gen=%lld",task.id_target,(long long)slot.stats.n_gen);
+                             slot.release();
+                             break;
+                         }
+@@ -4227,12 +4318,14 @@ private:
+                 try {
+                     callback(slot);
+                 } catch (const std::bad_alloc & e) {
++                    if (ps5lm13::stats().failed.load() || ps5lm13::oom(e.what())) throw;
+                     SLT_ERR(slot, "got exception: %s\n", e.what());
+                     send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                     slot.prompt_clear();
+                     introspect_capture.clear();
+                     slot.release();
+                 } catch (const std::exception & e) {
++                    if (ps5lm13::stats().failed.load() || ps5lm13::oom(e.what())) throw;
+                     SLT_ERR(slot, "got exception: %s\n", e.what());
+                     send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                     slot.release();
+@@ -4246,12 +4339,14 @@ private:
+             try {
+                 callback(*slot);
+             } catch (const std::bad_alloc & e) {
++                if (ps5lm13::stats().failed.load() || ps5lm13::oom(e.what())) throw;
+                 SLT_ERR(*slot, "got exception: %s\n", e.what());
+                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                 slot->prompt_clear();
+                 introspect_capture.clear();
+                 slot->release();
+             } catch (const std::exception & e) {
++                if (ps5lm13::stats().failed.load() || ps5lm13::oom(e.what())) throw;
+                 SLT_ERR(*slot, "got exception: %s\n", e.what());
+                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                 slot->release();
+@@ -4260,9 +4355,20 @@ private:
+     }
+ 
+     void abort_all_slots(const std::string & reason) {
++        if (ps5lm13::oom(reason.c_str())) ps5lm13::fault("server_decode");
++        quarantined13=quarantined13 || ps5lm13::stats().failed.load()!=nullptr;
+         for (auto & slot : slots) {
+             if (slot.is_processing()) {
+-                send_error(slot, reason, ERROR_TYPE_SERVER);
++                // Do not save an inconsistent KV sequence or leave its
++                // PARTIAL_ONLY checkpoints eligible for another request.
++                slot.aborted13=true;
++                const auto * safe13=sys_cache && slot.task->params.cache_prompt && !slot.task->is_stateless()
++                    && slot.lora.empty() ? sys_cache->find(slot.task->tokens) : nullptr;
++                ps5lm13::log("clear task=%d slot=%d restart=%d used=%d gen=%lld partial=%zu full_prefix=%zu",
++                    slot.task->id,slot.id,int(quarantined13),slot.prompt.n_tokens(),(long long)slot.stats.n_gen,
++                    slot.prompt.checkpoints.size(),safe13?safe13->tokens.size():size_t(0));
++                slot.span13("error");
++                send_error(slot,reason,quarantined13?ERROR_TYPE_UNAVAILABLE:ERROR_TYPE_SERVER);
+                 slot.prompt_clear();
+                 slot.release();
+             }
+@@ -4404,6 +4510,10 @@ private:
+             }
+         }
+ 
++        if (quarantined13 || ps5lm13::stats().failed.load()) {
++            abort_all_slots("PS5LM: restart required after backend failure.");
++            return;
++        }
+         try {
+             scoped_timer t(t_pre_decode, n_pre_decode);
+             pre_decode();
+@@ -4474,6 +4584,10 @@ private:
+                 scoped_timer t(t_decode, n_decode);
+                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
+ 
++                if (ps5lm13::stats().failed.load()) {
++                    abort_all_slots("PS5LM: restart required after backend failure.");
++                    return;
++                }
+                 batch.render(off, n_tokens);
+                 bool ok = decode(n_batch_use, off);
+                 if (n_batch_use != n_batch) {
+@@ -4501,7 +4615,7 @@ private:
+             } catch (const std::bad_alloc & e) {
+                 // Note: a std::bad_alloc inside llama_decode skips its KV rollback (seq_rm),
+                 // so retrying with a smaller batch may still fail safely with "Invalid input batch".
+-                if (n_tokens > 1) {
++                if (n_tokens > 1 && !ps5lm13::stats().failed.load()) {
+                     try_clear_idle_slots();
+                     introspect_capture.clear();
+                     n_batch = std::max<int32_t>(1, n_tokens / 2);
+@@ -4665,6 +4779,7 @@ private:
+ 
+                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
+ 
++                slot.pending13.reset();
+                 slot.prompt.checkpoints.clear(); // shifted positions invalidate all prefix snapshots
+                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
+                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+@@ -4772,9 +4887,12 @@ private:
+ 
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
++            const auto start13=ps5lm13::us();
+             queue_tasks.yield_to_queue([&]() {
+                 common_speculative_draft(spec.get());
+             });
++            const auto dt13=ps5lm13::us()-start13;
++            for (auto * active13 : drafting) active13->diag13.draft+=dt13;
+         }
+ 
+         // make checkpoints if needed
+@@ -4827,7 +4945,8 @@ private:
+ 
+         // update the batch with the sampled/drafted tokens
+         iterate(generating, [&](server_slot & slot) {
+-            if (disk_points11() && params_base.n_ctx_checkpoints>2 &&
++            slot.pending13.poll(slot.prompt.checkpoints);
++            if (slot.pending13.empty() && disk_points11() && params_base.n_ctx_checkpoints>2 &&
+                 slot.task->type==SERVER_TASK_TYPE_COMPLETION && !slot.task->n_tokens_shared &&
+                 !slot.task->tokens.has_mtmd && llama_model_is_hybrid(model_tgt) &&
+                 slot.task->params.cache_prompt) {
+@@ -5196,7 +5315,7 @@ private:
+                             // when a stored prefix is longer than what the slot could reuse, restore
+                             // it now and start from there. This must run after get_reuse(), which
+                             // would otherwise reset n_past to 0 and throw the restored state away.
+-                            if (sys_cache && slot.task->params.cache_prompt && !slot.task->is_stateless()) {
++                            if (sys_cache && slot.task->params.cache_prompt && !slot.task->is_stateless() && slot.lora.empty()) {
+                                 // a shared-prefix parent, a decision request and an alora
+                                 // invocation each read their own boundary inside the prompt:
+                                 // restoring past it skips a required position
+@@ -5219,9 +5338,15 @@ private:
+                                     if ((int32_t) e->tokens.size() > n_past) {
+                                         bool sys_ok = false;
+                                         try {
+-                                            sys_ok = sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id) &&
+-                                                     draft_covers12(slot.id,e->tokens.size());
++                                            const auto before13=ps5lm13::us();
++                                            sys_ok = bool(ctx_dft)==!e->path_dft.empty() &&
++                                                     sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id) &&
++                                                     draft_covers12(slot.id,e->tokens.size()) &&
++                                                     (!paired12() || llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)==(int64_t)e->tokens.size()-1);
++                                            ps5lm13::log("restore task=%d n=%zu ok=%d ms=%llu",slot.task->id,
++                                                e->tokens.size(),int(sys_ok),(ps5lm13::us()-before13)/1000);
+                                         } catch (const std::exception & err) {
++                                            if (ps5lm13::stats().failed.load() || ps5lm13::oom(err.what())) throw;
+                                             SLT_WRN(slot, "system cache: cannot restore the prefix state: %s\n", err.what());
+                                         } catch (...) {
+                                             SLT_WRN(slot, "%s", "system cache: cannot restore the prefix state\n");
+@@ -5475,11 +5600,21 @@ private:
+                         params_base.n_ctx_checkpoints,cached9>0);
+                     const int64_t first9=plan11.first, tail9=plan11.tail;
+                     slot.resume11=pin9 && cached9>0 ? first9 : 0;
+-                    if (pin9 && (stride10 > 1 || tail9 > 0)) {
++                    const auto user13=slot.task->params.message_spans.first_user_message_pos();
++                    const bool allow13=pin9 && sys_cache && slot.task->params.cache_prompt &&
++                        !slot.task->is_stateless() && slot.lora.empty() && slot.can_split();
++                    const int64_t sys13=allow13 ? ps5lm13::boundary(user13,total9,sys_ckpt_min_tokens,origin10,stride10):0;
++                    if (pin9 && !slot.checked13) {
++                        slot.checked13=true;
++                        ps5lm13::log("plan task=%d user=%d prefix=%lld allowed=%d stride=%u cached=%lld",
++                            slot.task->id,int(user13),(long long)sys13,int(allow13),unsigned(stride10),(long long)cached9);
++                    }
++                    if (pin9 && (stride10 > 1 || tail9 > 0 || sys13>0)) {
+                         // Called before this slot appends any new tokens to the batch.
+                         // The standard last-user and ubatch offsets must not evict either pin.
+                         do_checkpoint = false;
+                         const int64_t here = (int64_t)slot.prompt.n_tokens();
++                        if (sys13>0 && here==sys13 && cached9<sys13) recovery13(slot,here);
+                         if (plan11.at(here)) {
+                             const auto lo = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                             const auto hi = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+@@ -5652,7 +5787,8 @@ private:
+                             break;
+                         }
+ 
+-                        if (pin9 && plan11.at((int64_t)slot.prompt.n_tokens())) {
++                        if (pin9 && (plan11.at((int64_t)slot.prompt.n_tokens()) ||
++                                (sys13>cached9 && sys13>0 && slot.prompt.n_tokens()==sys13))) {
+                             break;
+                         }
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+@@ -5869,17 +6005,26 @@ private:
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+         try {
++            const auto start13=ps5lm13::us();
++            const bool verifying13=paired12() && batch.slot_batched && !batch.slot_batched->spec_draft.empty();
++            ps5lm13::Verify verify13(verifying13);
+             queue_tasks.yield_to_queue([&]() {
+                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                 if (ret == 0 && has_output) {
+                     llama_synchronize(ctx_tgt);
+                 }
+             });
++            if (batch.slot_batched) {
++                auto & window13=batch.slot_batched->diag13;
++                const auto dt13=ps5lm13::us()-start13;
++                window13.target+=dt13;
++                if (batch.slot_batched->spec_is_replay) window13.replay_target+=dt13; // subset of target
++            }
+         } catch (const std::bad_alloc & e) {
+             // Note: a std::bad_alloc inside llama_decode skips its KV rollback (seq_rm),
+             // so retrying with a smaller batch may still fail safely with "Invalid input batch".
+             const int32_t active_batch = std::min<int32_t>(n_batch, batch.view.size());
+-            if (active_batch > 1) {
++            if (active_batch > 1 && !ps5lm13::stats().failed.load()) {
+                 try_clear_idle_slots();
+                 introspect_capture.clear();
+                 n_batch = std::max<int32_t>(1, active_batch / 2);
+@@ -5891,7 +6036,9 @@ private:
+             throw;
+         }
+ 
++        if (ps5lm13::stats().failed.load()) throw std::runtime_error("PS5LM: backend failure during decode");
+         if (ret != 0) {
++            ps5lm13::log("decode task=%d ret=%d off=%d batch=%d",ps5lm13::stats().task.load(),ret,off,n_batch);
+             {
+                 std::string err;
+ 
+@@ -5949,9 +6096,11 @@ private:
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+         if (spec) {
+             bool ok = true;
++            const auto draft_start13=ps5lm13::us();
+             queue_tasks.yield_to_queue([&]() {
+                 ok = common_speculative_process(spec.get(), batch.view);
+             });
++            if (batch.slot_batched) batch.slot_batched->diag13.draft+=ps5lm13::us()-draft_start13;
+ 
+             if (!ok) {
+                 SRV_ERR("%s", "failed to process speculative batch\n");
+@@ -6234,6 +6383,12 @@ private:
+             slot.stats.n_gen += 1;
+ 
+             if (slot.stats.n_gen == 1) {
++                ps5lm13::log("first task=%d slot=%d cached=%lld eval=%lld prefill_ms=%llu",
++                    slot.task->id,slot.id,(long long)slot.stats.n_prompt_cached,(long long)slot.stats.n_prompt_processed,
++                    slot.diag13.start?(ps5lm13::us()-slot.diag13.start)/1000:0ULL);
++                // Keep the cold pass distinct from the decode counters.
++                slot.span13("prefill");
++                slot.diag13.begin(1);
+                 slot.stats.update_prompt_last();
+                 slot.t_print_last = t_now;
+                 slot.n_gen_last = 0;
+@@ -6259,6 +6414,8 @@ private:
+                 return;
+             }
+ 
++            ps5lm13::stats().progress.store(slot.stats.n_gen,std::memory_order_relaxed);
++            slot.span13(nullptr);
+             slot.print_timings_tg();
+         });
+ 
+@@ -6277,6 +6434,7 @@ private:
+             // batch indices of the draft tokens, used to get the token probabilities below
+             auto spec_i_batch = std::move(slot.spec_i_batch);
+ 
++            const auto sampling13=ps5lm13::us();
+             // verify and try to accept the draft
+             {
+                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+@@ -6305,6 +6463,9 @@ private:
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
++                slot.diag13.sample+=ps5lm13::us()-sampling13;
++                if (!slot.spec_is_replay) slot.diag13.verify(n_draft,accepted.size()-1);
++                const auto restore13=ps5lm13::us();
+ 
+                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                 const bool use_ckpt_tgt =
+@@ -6320,6 +6481,7 @@ private:
+ 
+                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                         slot.spec_is_replay = true;
++                        ++slot.diag13.replay;
+                         slot.spec_draft = std::move(accepted);
+ 
+                         const auto & ckpt = slot.spec_ckpt;
+@@ -6336,6 +6498,7 @@ private:
+ 
+                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
++                        slot.diag13.rollback+=ps5lm13::us()-restore13;
+ 
+                         return;
+                     }
+@@ -6345,6 +6508,7 @@ private:
+                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                 }
+ 
++                if(n_rollback>0) ++slot.diag13.fast;
+                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+ 
+                 slot.spec_draft = std::move(accepted);
+@@ -6379,7 +6543,9 @@ private:
+             slot.sampled = ids.back(); // last accepted token
+             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+ 
++            const auto rm13=ps5lm13::us();
+             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++            slot.diag13.rollback+=ps5lm13::us()-rm13;
+ 
+             for (size_t i = 0; i < ids.size(); ++i) {
+                 completion_token_output result;
+@@ -6404,6 +6570,8 @@ private:
+                 }
+             }
+ 
++            ps5lm13::stats().progress.store(slot.stats.n_gen,std::memory_order_relaxed);
++            slot.span13(nullptr);
+             slot.print_timings_tg();
+ 
+             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+@@ -6768,6 +6936,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             task.params.oaicompat_cmpl_id = completion_id;
+             if (trace_kind) {
+                 // This ID was generated by the server, never taken from a request header.
++                task.queued13=ps5lm13::us();
++                ps5lm13::log("queue task=%d kind=%s in=%d stream=%d limit=%d",task.id,trace_kind,
++                             int(task.n_tokens()),int(task.params.stream),int(task.params.n_predict));
+                 SRV_INF("PS5TRACE request task=%d response=%s kind=%s input=%zu cache=%d\n",
+                         task.id, completion_id.c_str(), trace_kind, (size_t)task.n_tokens(), (int)task.params.cache_prompt);
+             }
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 75daebb..44105a0 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #include "server-task.h"
+ #include "server-queue.h"
+ 
+@@ -373,6 +374,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+ void server_queue::cleanup_pending_task(int id_target) {
+     // no need lock because this is called exclusively by post()
+     auto rm_func = [id_target](const server_task & task) {
++        if (task.id == id_target && task.queued13) {
++            ps5lm13::log("cancel task=%d stage=queued wait_ms=%llu",task.id,(ps5lm13::us()-task.queued13)/1000);
++        }
+         return task.id == id_target;
+     };
+     queue_tasks.erase(
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 450c7e1..3a6bf15 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
+ #pragma once
+ 
+ #include "common.h"
+@@ -175,6 +176,7 @@ struct task_result_state {
+ 
+ struct server_task {
+     int id = -1; // to be filled by server_queue
++    uint64_t queued13 = 0; // monotonic, preserved across deferral
+ 
+     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
+     size_t index = 0; // used when there are multiple prompts (batch request)

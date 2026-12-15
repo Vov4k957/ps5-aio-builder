@@ -1,0 +1,108 @@
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+index 5faa8ec..f8a1211 100644
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -65,6 +65,7 @@
+ #include "version.hpp"
+ 
+ #include "heap_info.hpp"
++#include "ps5lm-v13.h"
+ #include <ps5platform/kernel.h>
+ 
+ #include "audio/mixer.hpp"
+@@ -893,6 +894,7 @@ int main(int, char **) {
+         setenv(key.c_str(),line.c_str()+eq+1,1);
+         ps5lm::log_line("env %s\n",key.c_str());
+     }
++    ps5lm13::log("boot version=13 ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
+     ps5lm::log_line("start\n");
+     // What the system gave the title, before the screen and the GPU take any
+     // of it: the pool size follows sce_sys/param.json.
+@@ -1160,7 +1162,7 @@ int main(int, char **) {
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V12 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V13 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+@@ -1191,7 +1193,7 @@ int main(int, char **) {
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V12 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V13 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
+@@ -1285,6 +1287,10 @@ int main(int, char **) {
+     bool     trim_on = ps5lm::heap_can_trim(), memory_each = false;
+     uint64_t trim_seen = 0;
+     int64_t  trim_due = 0, last_trim = last, last_figures = last;
++    int64_t next_sample13=0, next_report13=0;
++    bool warned13=false, active13=false;
++    size_t min_direct13=SIZE_MAX,min_flex13=SIZE_MAX;
++    double trim13=0;
+     for (uint64_t n = 0;; ++n) {
+         const int64_t now = hui::sys::monotonic_us();
+         const float dt = n == 0 ? 1.0f / 60.0f : std::min(0.05f, (float) (now - last) / 1e6f);
+@@ -1342,6 +1348,7 @@ int main(int, char **) {
+                 log_memory("after a request", false);  // no device figures: the next request may be running
+             }
+             const double ms = trim_on ? ps5lm::heap_trim() : -1;
++            trim13=std::max(trim13,ms);
+             if (after_request && memory_each && ms >= 0) {
+                 log_memory("after the trim", false, ms);
+             }
+@@ -1357,6 +1364,50 @@ int main(int, char **) {
+             ps5lm::heap_figures();
+             last_figures = now;
+         }
++        // V13: sample from the main loop, not from Vulkan or the token path.
++        // Reuse the standard 10 s heap walk, including its age.
++        auto & diag13=ps5lm13::stats();
++        const bool fault13=!warned13 && diag13.failed.load();
++        if (now>=next_sample13 || fault13) {
++            next_sample13=now+1000000;
++            const int task13=diag13.task.load();
++            const bool busy13=task13>=0 || ps5lm::heap_requests_in_flight()>0;
++            if (serving || busy13 || active13 || fault13) {
++                int64_t at13=0;
++                size_t block13=0,flex13=0;
++                sceKernelAvailableDirectMemorySize(0,sceKernelGetDirectMemorySize(),2*1024*1024,&at13,&block13);
++                sceKernelAvailableFlexibleMemorySize(&flex13);
++                const auto h13=ps5lm::heap_cheap();
++                diag13.largest=block13>>20;
++                diag13.flex=flex13>>20;
++                diag13.heap=h13.mapped>>20;
++                diag13.heap_live=h13.in_use>>20;
++                diag13.sampled=ps5lm13::us();
++                min_direct13=std::min(min_direct13,block13);
++                min_flex13=std::min(min_flex13,flex13);
++                const bool report13=fault13 || busy13!=active13 || (busy13 && now>=next_report13);
++                if (report13) {
++                    const auto sink13=ps5lm::log_sink_stats();
++                    ps5lm13::log("mem task=%d gen=%llu largest=%zu min=%zu flex=%zu minflex=%zu heap=%zu/%zu peak=%zu seg=%u libc=%llu age_ms=%lld walk_ms=%.2f trim_ms=%.2f ev=%llu pending=%llu spare=%llu reused=%llu graph_ev=%llu cmd=%llu reuse_cmd=%llu prerec_abort=%llu lost_B=%llu failed_B=%llu lost_lines=%llu queue_peak=%llu max_write_ms=%llu llama_max_us=%llu",
++                        task13,diag13.progress.load(),block13>>20,min_direct13>>20,flex13>>20,min_flex13>>20,
++                        h13.in_use>>20,h13.mapped>>20,h13.peak>>20,h13.segments,h13.libc_fallbacks,
++                        (long long)((now-last_figures)/1000),h13.walk_ms,trim13,
++                        diag13.events.load(),diag13.pending.load(),diag13.spare.load(),diag13.reused.load(),
++                        diag13.graph_events.load(),diag13.commands.load(),diag13.cmd_reuse.load(),diag13.prerecord_abort.load(),
++                        (unsigned long long)sink13.bytes_dropped,(unsigned long long)sink13.bytes_failed,
++                        diag13.dropped.load(),diag13.log_depth.load(),(unsigned long long)sink13.slowest_write_ms,diag13.io_us.load());
++                    next_report13=now+10000000;
++                    trim13=0;
++                }
++                if (!busy13 || report13) min_direct13=min_flex13=SIZE_MAX;
++                active13=busy13;
++            }
++            if (fault13) {
++                warned13=true;
++                notify("PS5LM: сбой вычислений. Перезапустите приложение перед повтором.");
++            }
++        }
++        if (warned13) live.state=ServerState::failed;
+         if (n % 30 == 0) {
+             models.publish(stats);
+         }
