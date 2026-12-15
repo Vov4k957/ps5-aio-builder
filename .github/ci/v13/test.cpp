@@ -3,6 +3,7 @@
 #include "ps5lm-ssd.hpp"
 #include <cassert>
 #include "ps5lm-trace.hpp"
+#include "gfx/font.hpp"
 #include <nlohmann/json.hpp>
 #include <map>
 #include <vector>
@@ -254,7 +255,74 @@ static void disk_reasons(){
     assert(ps5lm_ssd::io(t,cp,false,why));
     data("12345");read("trailing");assert(!std::remove("verify"));
 }
+static void font_lifetime(){
+    using namespace hui::gfx;
+    namespace ff=hui::gfx::font_format;
+    ff::Header h{ff::kMagic,ff::kVersion,32,32,16,2,12,-4,0,1,0};
+    ff::Glyph g{0x0410,1,1,7,9,0,0,8};
+    std::string blob(reinterpret_cast<const char*>(&h),sizeof(h));
+    blob.append(reinterpret_cast<const char*>(&g),sizeof(g));
+    blob.append(32*32,'a');
+    Font f;assert(f.load(blob) && f.atlas().size()==1024);
+    std::vector<GlyphQuad> a,b;
+    const auto w=f.layout("АА",0,16,16,Align::left,a);
+    f.discard_atlas_pixels();
+    assert(f.atlas().capacity()==0 && w>0 && f.has_glyph(g.codepoint));
+    assert(w==f.layout("АА",0,16,16,Align::left,b));
+    assert(a.size()==2 && b.size()==2 && a[1].u1==b[1].u1 && a[1].x0==b[1].x0);
+}
+static void memory_usage(){
+    using namespace ps5lm13;
+    Banks<2> sync;
+    Count one{0},live{0};
+    sync.set(0,6,one,live);
+    sync.set(1,8,one,live);
+    sync.set(0,0,one,live);
+    sync.set(0,3,one,live);
+    assert(one==8 && live==14 && sync.live==11);
+    Banks<6> pf;
+    one=live=0;
+    for(int i=0;i<6;++i) pf.set(i,5,one,live);
+    pf.set(2,0,one,live);pf.set(2,3,one,live);
+    assert(live==30 && pf.live==28 && one==5);
+    assert(lattice_rows(2048,256,true,true)==1);
+    assert(lattice_rows(2048,4,true,false)==4);
+    assert(lattice_rows(2048,8,true,false)==8);
+    assert(lattice_rows(2048,16,true,false)==16);
+    assert(lattice_rows(2048,0,true,false)==2048);
+    assert(lattice_rows(2048,256,false,true)==2048);
+}
+static void reuse(){
+    using namespace ps5lm_ssd;
+    Writer w;
+    auto &m=ps5lm13::memory();
+    const auto before=m.ckpt_reuse.load();
+    {
+        ReadScratch<Point> scratch;
+        const uint8_t *base=nullptr;
+        for(int i=0;i<16;++i){
+            auto cp=std::make_shared<Point>();
+            cp->n_tokens=128*(i+1);
+            cp->data_tgt.assign(65536,uint8_t(i));
+            cp->data_dft.assign(8192,uint8_t(100+i));
+            cp->data_spec.assign(4,1);
+            assert(w.post(*cp,"slot"));
+            w.finish();
+            assert(!m.ckpt_write && m.ckpt_write_peak>=73732);
+            auto view=w.read<Point>(cp,1,&scratch);
+            assert(view && view->data_tgt.back()==i && view->data_dft[0]==100+i);
+            if(!i) base=view->data_tgt.data();
+            assert(view->data_tgt.data()==base);
+        }
+        assert(m.ckpt_reuse==before+15);
+        const auto first=scratch.buf;
+        auto second=scratch.acquire();
+        assert(second!=first && first->data_tgt[0]==15);
+    }
+    assert(m.ckpt_read==0 && !w.bytes());
+}
 int main(){
+    font_lifetime(); memory_usage(); reuse();
     handles(); storage(); prefix(); hints(); requests(); fragments(); disk_reasons();
     std::puts("V13 host checks passed");
 }

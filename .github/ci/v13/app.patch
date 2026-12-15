@@ -1,5 +1,108 @@
+diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
+index 2b33a0c..6e8df70 100644
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -70,7 +70,7 @@ constexpr int   kVisibleRows = 7;
+ constexpr float kTau = 6.2831853f;
+ constexpr const char * kDash = "\xE2\x80\x93";  // an en dash: nothing to show
+ 
+-constexpr const char * kPageNames[Dashboard::kPages] = { "Home", "API", "Console", "Settings" };
++constexpr const char * kPageNames[Dashboard::kPages] = { "Home", "Settings" };
+ constexpr const char * kSectionNames[Dashboard::kSections] = { "On this PS5", "Suggested", "Search", "Downloads" };
+ 
+ // The market's searches, switched with L2/R2: Hugging Face's most downloaded
+@@ -1288,8 +1288,6 @@ void Dashboard::draw(DashboardFrame & frame) const {
+     switch (page_) {
+         case kHomePage: draw_home(scene); break;
+         case kModelsPage: draw_models(scene); break;
+-        case kApiPage: draw_api(scene); break;
+-        case kConsolePage: draw_console(scene); break;
+         default: draw_settings(scene); break;
+     }
+     scene.pop_opacity();
+diff --git a/ps5/app/dashboard.hpp b/ps5/app/dashboard.hpp
+index fcdb529..e0d92ba 100644
+--- a/ps5/app/dashboard.hpp
++++ b/ps5/app/dashboard.hpp
+@@ -1,12 +1,5 @@
+-// PS5LM's screen on the TV, five pages along a dock, switched with L1/R1:
+-//   - Home: the loaded model and how fast it runs, and where the network
+-//     reaches it.
+-//   - Models: the models on this console, the ones suggested for it, a
+-//     Hugging Face search, and the downloads.
+-//   - API: the endpoints the loaded model answers, and how to call them.
+-//   - Console: temperature, power and load over the last minutes or hour.
+-//   - Settings: categories of rows, with the logs under Diagnostics.
+-//
++// The local dock uses L1/R1 to switch Home and Settings.
++// Network endpoints and the diagnostic log viewer are independent.
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #pragma once
+ 
+@@ -40,8 +33,8 @@ struct DashboardFrame {
+ 
+ class Dashboard {
+   public:
+-    static constexpr int kPages = 4;
+-    static constexpr int kHomePage = 0, kModelsPage = -1, kApiPage = 1, kConsolePage = 2, kSettingsPage = 3;
++    static constexpr int kPages = 2;
++    static constexpr int kHomePage = 0, kModelsPage = -1, kApiPage = -2, kConsolePage = -3, kSettingsPage = 1;
+     // The Models page's sections.
+     static constexpr int kSections = 4;
+     static constexpr int kLocal = 0, kSuggested = 1, kSearch = 2, kDownloads = 3;
+diff --git a/ps5/app/display.cpp b/ps5/app/display.cpp
+index 7833e8e..403824d 100644
+--- a/ps5/app/display.cpp
++++ b/ps5/app/display.cpp
+@@ -52,6 +52,13 @@ namespace ps5lm {
+ 
+ namespace {
+ 
++// Both the UI batch and backdrop disable the depth test, and the kit
++// does not use a stencil mask. Retain the original config as fallback.
++constexpr EGLint kFlatConfig[] = {
++    EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
++    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
++    EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 0, EGL_NONE,
++};
+ constexpr EGLint kConfig[] = {
+     EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+     EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+@@ -89,13 +96,16 @@ bool Display::open(int width, int height) {
+     if (!eglBindAPI(EGL_OPENGL_API)) {
+         return fail("eglBindAPI");
+     }
+-    if (!eglChooseConfig(g_display, kConfig, &config, 1, &count) || count != 1) {
+-        return fail("eglChooseConfig");
+-    }
+-    // The PS5 backend owns the window: native handle 0.
+-    g_surface = eglCreateWindowSurface(g_display, config, (EGLNativeWindowType) 0, nullptr);
+-    if (g_surface == EGL_NO_SURFACE) {
+-        return fail("eglCreateWindowSurface");
++    auto surface = [&](const EGLint *attrs) {
++        count=0;
++        config=nullptr;
++        if (!eglChooseConfig(g_display,attrs,&config,1,&count) || count!=1) return false;
++        g_surface=eglCreateWindowSurface(g_display,config,(EGLNativeWindowType) 0,nullptr);
++        return g_surface!=EGL_NO_SURFACE;
++    };
++    if (!surface(kFlatConfig)) {
++        fail("display color-only request, retrying original config");
++        if (!surface(kConfig)) return fail("eglCreateWindowSurface");
+     }
+     g_context = eglCreateContext(g_display, config, EGL_NO_CONTEXT, kContext);
+     if (g_context == EGL_NO_CONTEXT) {
+@@ -121,7 +131,7 @@ void Display::clear(float r, float g, float b) {
+ void Display::present(hui::gfx::Renderer & renderer) {
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
++    glClear(GL_COLOR_BUFFER_BIT);
+     renderer.present(0, width_, height_);
+ }
+ 
 diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
-index 5faa8ec..fc4f268 100644
+index 5faa8ec..0da69fd 100644
 --- a/ps5/app/main.cpp
 +++ b/ps5/app/main.cpp
 @@ -65,6 +65,7 @@
@@ -10,7 +113,19 @@ index 5faa8ec..fc4f268 100644
  #include <ps5platform/kernel.h>
  
  #include "audio/mixer.hpp"
-@@ -893,6 +894,7 @@ int main(int, char **) {
+@@ -830,6 +831,11 @@ bool load_font(hui::gfx::Renderer & renderer, const char * name, hui::gfx::Font
+     }
+     ref->font = font;
+     ref->texture = renderer.batch().create_font_texture(*font);
++    if (ref->texture) {
++        const auto bytes=font->atlas().capacity();
++        font->discard_atlas_pixels();
++        ps5lm13::log("ui font_cpu_released_B=%zu",bytes);
++    }
+     return true;
+ }
+ 
+@@ -893,6 +899,7 @@ int main(int, char **) {
          setenv(key.c_str(),line.c_str()+eq+1,1);
          ps5lm::log_line("env %s\n",key.c_str());
      }
@@ -18,7 +133,50 @@ index 5faa8ec..fc4f268 100644
      ps5lm::log_line("start\n");
      // What the system gave the title, before the screen and the GPU take any
      // of it: the pool size follows sce_sys/param.json.
-@@ -1160,7 +1162,7 @@ int main(int, char **) {
+@@ -912,6 +919,15 @@ int main(int, char **) {
+     const bool headless = (worker || fleet.state == FleetWorkerConfig::disabled) && screen_switch &&
+                           std::strcmp(screen_switch, "off") == 0;
+ 
++    // UI deltas are changes in the largest block, not exact allocations.
++    auto sample_ui13=[](const char *stage) {
++        int64_t at=0;
++        size_t block=0,flex=0;
++        sceKernelAvailableDirectMemorySize(0,sceKernelGetDirectMemorySize(),2*1024*1024,&at,&block);
++        sceKernelAvailableFlexibleMemorySize(&flex);
++        ps5lm13::log("ui stage=%s largest_MiB=%zu flex_MiB=%zu",stage,block>>20,flex>>20);
++    };
++    if (!headless) sample_ui13("before_display");
+     // The screen first: it takes from the same memory as the model.
+     Display display;
+     if (headless) {
+@@ -920,13 +936,17 @@ int main(int, char **) {
+     } else if (!display.open(1920, 1080)) {
+         ps5lm::log_line("no display\n");
+     }
++    if (!headless) sample_ui13("display");
+     hui::gfx::Renderer renderer;
+     hui::gfx::Font regular, semibold, headline, mono;
+     hui::ui::Fonts fonts;
+-    const bool ui_ok = !headless && renderer.init() && load_font(renderer, "manrope-500.huifont", &regular, &fonts.regular) &&
++    const bool renderer_ok13 = !headless && renderer.init();
++    if (renderer_ok13) sample_ui13("renderer");
++    const bool ui_ok = renderer_ok13 && load_font(renderer, "manrope-500.huifont", &regular, &fonts.regular) &&
+                        load_font(renderer, "manrope-600.huifont", &semibold, &fonts.semibold) &&
+                        load_font(renderer, "manrope-200.huifont", &headline, &fonts.display) &&
+                        load_font(renderer, "dejavu-sans-mono.huifont", &mono, &fonts.mono);
++    if (ui_ok) sample_ui13("fonts");
+     fonts.pixel = fonts.mono;
+     fonts.hand = fonts.regular;
+     ps5lm::log_line("dashboard %s\n", ui_ok ? "ready" : headless ? "off" : "failed");
+@@ -956,6 +976,7 @@ int main(int, char **) {
+         dash.set_busy("Starting", "Opening the GPU and reading the models");
+         render();
+         display.swap();
++        sample_ui13("splash");
+     }
+     // A worker or the app without a screen leaves the system's splash up:
+     // something on the TV, drawn by the system, from none of the app's memory.
+@@ -1160,7 +1181,7 @@ int main(int, char **) {
          const bool unloaded = choice.size() == 1 && choice.front() == "none";
          if (!choice.empty()) unlink(g_files.choice.c_str());
          if (!pkg.error.empty()) {
@@ -27,7 +185,7 @@ index 5faa8ec..fc4f268 100644
              notify(("PS5LM: " + pkg.error).c_str());
          } else if (!unloaded && package10::publish_parts(pkg)) {
              if (boot11.value("--spec-type")=="draft-dflash2" &&
-@@ -1191,7 +1193,7 @@ int main(int, char **) {
+@@ -1191,7 +1212,7 @@ int main(int, char **) {
                  commit11=false;
                  notify("PS5LM: could not configure the draft from the package.");
              }
@@ -36,7 +194,7 @@ index 5faa8ec..fc4f268 100644
                  int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
              model_part.model_label=base_name(path);
              model_part.model_arch=info.arch;
-@@ -1285,6 +1287,10 @@ int main(int, char **) {
+@@ -1285,6 +1306,10 @@ int main(int, char **) {
      bool     trim_on = ps5lm::heap_can_trim(), memory_each = false;
      uint64_t trim_seen = 0;
      int64_t  trim_due = 0, last_trim = last, last_figures = last;
@@ -47,7 +205,7 @@ index 5faa8ec..fc4f268 100644
      for (uint64_t n = 0;; ++n) {
          const int64_t now = hui::sys::monotonic_us();
          const float dt = n == 0 ? 1.0f / 60.0f : std::min(0.05f, (float) (now - last) / 1e6f);
-@@ -1342,6 +1348,7 @@ int main(int, char **) {
+@@ -1342,6 +1367,7 @@ int main(int, char **) {
                  log_memory("after a request", false);  // no device figures: the next request may be running
              }
              const double ms = trim_on ? ps5lm::heap_trim() : -1;
@@ -55,7 +213,7 @@ index 5faa8ec..fc4f268 100644
              if (after_request && memory_each && ms >= 0) {
                  log_memory("after the trim", false, ms);
              }
-@@ -1357,6 +1364,62 @@ int main(int, char **) {
+@@ -1357,6 +1383,62 @@ int main(int, char **) {
              ps5lm::heap_figures();
              last_figures = now;
          }
@@ -118,3 +276,67 @@ index 5faa8ec..fc4f268 100644
          if (n % 30 == 0) {
              models.publish(stats);
          }
+diff --git a/ps5/app/stats.cpp b/ps5/app/stats.cpp
+index b8e66a2..78762d4 100644
+--- a/ps5/app/stats.cpp
++++ b/ps5/app/stats.cpp
+@@ -359,9 +359,8 @@ void StatsCollector::run() {
+     bool   have_last = false, last_working = false;
+     double last_ptok = 0, last_psec = 0, last_decoded = 0;
+     double last_exporter_try = start - 60.0;
+-    // The hour charts' sums since their last point: temperature, power, GPU, CPU.
+-    double hour_sum[4] = {};
+-    int    hour_n[4] = {}, seconds = 0;
++    // Home uses live counters and the generation trace. Skip the eight
++    // history vectors once copied on every frame for the Console page.
+     for (;;) {
+         std::this_thread::sleep_for(std::chrono::seconds(1));
+ 
+@@ -465,13 +464,9 @@ void StatsCollector::run() {
+         live_.fan = fan;
+         live_.temps = temps;
+         if (watts > 0) {
+-            push(live_.power_history, watts);
+             live_.energy_wh += watts * dt / 3600.0;
+         }
+         live_.sensors_from_exporter = from_exporter;
+-        if (soc_t > -100) {
+-            push(live_.temp_history, soc_t);
+-        }
+         live_.drives = std::move(drives);
+         live_.uptime_s = wall - start;
+         live_.pool_gib = pool;
+@@ -482,7 +477,6 @@ void StatsCollector::run() {
+             const double added = (pool - free) - load_base_;
+             live_.load_progress = (float) std::clamp(added / (live_.model_gib + live_.kv_gib), 0.0, 0.99);
+         }
+-        push(live_.cpu_history, live_.cpu_use);
+         if (up) {
+             if (live_.state == ServerState::loading || live_.state == ServerState::ready ||
+                 live_.state == ServerState::generating) {
+@@ -529,25 +523,7 @@ void StatsCollector::run() {
+             last_tokens = tokens;
+             last_gen_s  = gen_s;
+         }
+-        push(live_.gpu_history, live_.gpu_busy);
+         push(live_.gen_history, live_.gen_tps);
+-        const float now[4] = { soc_t, watts, live_.gpu_busy, live_.cpu_use };
+-        const bool  read[4] = { soc_t > -100, watts > 0, true, true };
+-        std::vector<float> * hour[4] = { &live_.temp_hour, &live_.power_hour, &live_.gpu_hour, &live_.cpu_hour };
+-        ++seconds;
+-        for (int i = 0; i < 4; ++i) {
+-            if (read[i]) {
+-                hour_sum[i] += now[i];
+-                ++hour_n[i];
+-            }
+-            if (seconds % 30 == 0) {
+-                if (hour_n[i] > 0) {
+-                    push(*hour[i], (float) (hour_sum[i] / hour_n[i]));
+-                }
+-                hour_sum[i] = 0;
+-                hour_n[i] = 0;
+-            }
+-        }
+         last_wall = wall;
+         last_cpu  = cpu;
+     }
