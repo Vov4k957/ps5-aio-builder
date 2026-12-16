@@ -1,0 +1,73 @@
+name: Swift v2 Q2_K_XL
+on:
+  push:
+    branches: [ci/swift-q2-xl]
+    paths:
+      - '.github/swift-q2/**'
+      - '.github/workflows/swift-q2.yml'
+permissions:
+  contents: read
+jobs:
+  quantize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check temporary space on the hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h .
+          free_bytes() { df -B1 --output=avail . | tail -1; }
+          if [[ "${{ runner.environment }}" == "github-hosted" ]]; then
+            # Optional preinstalled SDKs on this disposable Ubuntu VM only.
+            for sdk in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL; do
+              if (( $(free_bytes) >= 35000000000 )); then break; fi
+              if [[ -d "$sdk" ]]; then sudo rm -rf -- "$sdk"; fi
+            done
+          fi
+          df -h .
+          (( $(free_bytes) >= 31500000000 ))
+      - name: Fetch llama.cpp b13269
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 467be7e230bcba3ba9464fd6b3e594b3c6ed1beb
+          path: vendor/llama.cpp
+          persist-credentials: false
+      - name: Build CPU quantizers and GGUF reader
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/quant"
+          "$RUNNER_TEMP/quant/bin/python" -m pip install --only-binary=:all: --disable-pip-version-check numpy==2.2.6
+          cmake -S vendor/llama.cpp -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DBUILD_SHARED_LIBS=ON
+          cmake --build build --target ggml-base -j4
+          bash .github/swift-q2/compile.sh vendor/llama.cpp build
+      - name: Quantize BF16 tensors and audit the GGUF pair
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/quant/bin/python" .github/swift-q2/build.py
+          cd result
+          sha256sum --check SHA256SUMS.txt
+          {
+            echo '### Swift Q2_K_XL · BF16 v2'
+            echo 'Both files are required. Open 00001-of-00002. Use a fresh cache.'
+            echo
+            du -h *.gguf
+            echo
+            cat SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the checked pair
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Swift-Qwen4-35B-A3B-Abliterated-v2-Q2_K_XL
+          path: result/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
