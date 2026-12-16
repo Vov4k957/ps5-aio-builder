@@ -1,0 +1,93 @@
+name: Swift v2 - GGUF first shards
+on:
+  push:
+    branches: [ci/swift-first-shards]
+    paths: ['.github/workflows/swift-first-shards.yml']
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  primary:
+    name: ${{ matrix.quant }} - first GGUF only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - quant: Q2_K_XL
+            source_run: '49786412438'
+            source_id: '16995342902'
+            bytes: 16161538016
+            sha: '6d0180d9aaa58d45e02812fbe0d8dbf6a4a0da922eafc7e691f5530e84ca4c2a'
+          - quant: IQ2_S
+            source_run: '49789606702'
+            source_id: '16996838152'
+            bytes: 14020075488
+            sha: '3c9904f4b51fe6df328a21b0e5efce3d70caa2660b1c8cfd3f8061c7142d7554'
+    env:
+      FILE: Swift-Qwen4-35B-A3B-Abliterated-v2-${{ matrix.quant }}-00001-of-00002.gguf
+    steps:
+      - name: Check temporary space on hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          free_bytes() { df -B1 --output=avail . | tail -1; }
+          if [[ "${{ runner.environment }}" == "github-hosted" ]]; then
+            # Only unused preinstalled SDKs on this disposable hosted VM.
+            for sdk in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL; do
+              if (( $(free_bytes) >= 33000000000 )); then break; fi
+              if [[ -d "$sdk" ]]; then sudo rm -rf -- "$sdk"; fi
+            done
+          fi
+          df -h .
+          (( $(free_bytes) >= 29000000000 ))
+      - name: Retrieve the existing GGUF pair from this repository
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.source_run }}
+          artifact-ids: ${{ matrix.source_id }}
+          merge-multiple: true
+          path: incoming
+          digest-mismatch: error
+      - name: Verify the first shard against the original build
+        shell: bash
+        env:
+          SHA: ${{ matrix.sha }}
+          EXPECTED: ${{ matrix.bytes }}
+        run: |
+          set -euo pipefail
+          mapfile -d '' -t found < <(find incoming -type f -name "$FILE" -print0)
+          [[ "${#found[@]}" -eq 1 ]]
+          mkdir -p output
+          mv -- "${found[0]}" "output/$FILE"
+          cd output
+          [[ "$(stat -c %s -- "$FILE")" == "$EXPECTED" ]]
+          printf '%s  %s\n' "$SHA" "$FILE" | sha256sum --check -
+      - name: Upload one GGUF without the PLE file or ZIP wrapper
+        id: gguf
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.FILE }}
+          path: output/${{ env.FILE }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 5
+      - name: Record download and matching PLE checksum
+        env:
+          DOWNLOAD: ${{ steps.gguf.outputs.artifact-url }}
+          SOURCE: ${{ matrix.source_run }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          {
+            echo "[$FILE]($DOWNLOAD)"
+            echo
+            echo "First shard SHA-256 \`$SHA\`"
+            echo
+            echo 'Requires the matching PLE with SHA-256 `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`.'
+            echo
+            echo "[Original pair, license, attribution and conversion audit]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$SOURCE)"
+          } >> "$GITHUB_STEP_SUMMARY"
