@@ -491,15 +491,14 @@ index 45634c4..d0f63d9 100644
      pool = nullptr;
      cmd_buffers.clear();
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index f13292d..c57b06a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -1,3 +1,4 @@
 +#include "ps5lm-v13.h"
  #include "ggml-vulkan-common.h"
- 
- #define GGML_COMMON_DECL_CPP
-@@ -1064,6 +1065,8 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
+ #include "ggml-vulkan-uma.h"
+ #include <atomic>
+@@ -1067,6 +1068,8 @@
          1);
      const std::vector<vk::CommandBuffer> cmd_buffers = device->device.allocateCommandBuffers(command_buffer_alloc_info);
      p.cmd_buffers.push_back({ cmd_buffers.front(), 0, true });
@@ -508,7 +507,7 @@ index f13292d..c57b06a 100644
      return &p.cmd_buffers[p.cmd_buffers.size()-1];
  }
  
-@@ -1286,7 +1289,14 @@ static vk_semaphore * ggml_vk_create_timeline_semaphore(ggml_backend_vk_context
+@@ -1300,7 +1303,14 @@
  
  static vk::Event ggml_vk_create_event(ggml_backend_vk_context * ctx) {
      if (ctx->event_idx >= ctx->gc.events.size()) {
@@ -524,7 +523,7 @@ index f13292d..c57b06a 100644
      }
      return ctx->gc.events[ctx->event_idx++];
  }
-@@ -6704,6 +6714,7 @@ vk_subbuffer ggml_vk_tensor_subbuffer(
+@@ -6875,6 +6885,7 @@
  static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk_command_pool& pool) {
      for (auto& cmd_buffer : pool.cmd_buffers) {
          if (!cmd_buffer.in_use) {
@@ -532,7 +531,7 @@ index f13292d..c57b06a 100644
              cmd_buffer.use_counter++;
              cmd_buffer.in_use = true;
              return &cmd_buffer;
-@@ -6714,11 +6725,21 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
+@@ -6885,11 +6896,21 @@
  
  static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
      vk_submission s;
@@ -559,7 +558,7 @@ index f13292d..c57b06a 100644
      }
  
      return s;
-@@ -14416,6 +14437,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+@@ -14587,6 +14608,7 @@
      for (auto& event : ctx->gc.events) {
          ctx->device->device.destroyEvent(event);
      }
@@ -567,7 +566,7 @@ index f13292d..c57b06a 100644
      ctx->gc.events.clear();
  
      for (auto & sem : ctx->gc.semaphores) {
-@@ -14438,6 +14460,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+@@ -14609,6 +14631,7 @@
          for (auto & event : ctx->alt_bank.gc.events) {
              ctx->device->device.destroyEvent(event);
          }
@@ -575,7 +574,7 @@ index f13292d..c57b06a 100644
          ctx->alt_bank.gc.events.clear();
          for (auto & sem : ctx->alt_bank.gc.semaphores) {
              ctx->device->device.destroySemaphore(sem.s);
-@@ -16468,6 +16491,7 @@ static void ggml_backend_vk_graph_prerecord(ggml_backend_t backend, ggml_cgraph
+@@ -16658,6 +16681,7 @@
      ctx->prerec_recording = false;
  
      if (!ok || ctx->prerec_aborted) {
@@ -583,7 +582,7 @@ index f13292d..c57b06a 100644
          if (ctx->ps5lm_prerec_logs < 3) {
              ++ctx->ps5lm_prerec_logs;
              GGML_LOG_WARN("PS5LM Vulkan: prerecord discarded (ok=%d, aborted=%d)\n", (int) ok, (int) ctx->prerec_aborted);
-@@ -17021,21 +17045,13 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
+@@ -17211,20 +17235,12 @@
      vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
      auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
  
@@ -598,19 +597,19 @@ index f13292d..c57b06a 100644
 -    } else {
 -        vkev->event = vkev->events_free.back();
 -        vkev->events_free.pop_back();
+-    }
+-
+-    vkev->has_event = true;
 +    try {
 +        ps5lm13::next_event(*vkev, [&] { return ctx->device->device.createEvent({}); });
 +    } catch (...) {
 +        ps5lm13::caught("event_record");
 +        throw;
-     }
++    }
  
--    vkev->has_event = true;
--
      ggml_vk_set_event(compute_ctx, vkev->event);
  
-     vkev->tl_semaphore.value++;
-@@ -18014,6 +18030,10 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
+@@ -18204,6 +18220,10 @@
  
      vk_event *vkev = (vk_event *)event->context;
  
@@ -621,7 +620,7 @@ index f13292d..c57b06a 100644
      device->device.destroySemaphore(vkev->tl_semaphore.s);
      for (auto& event : vkev->events_free) {
          device->device.destroyEvent(event);
-@@ -18046,6 +18066,8 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
+@@ -18236,6 +18256,8 @@
              device->device.resetEvent(event);
          }
          vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
@@ -1875,7 +1874,6 @@ index 99a261a..8911a15 100644
                          task.id, completion_id.c_str(), trace_kind, (size_t)task.n_tokens(), (int)task.params.cache_prompt);
              }
 diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
-index 75daebb..503560a 100644
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
 @@ -1,3 +1,4 @@
@@ -1883,8 +1881,8 @@ index 75daebb..503560a 100644
  #include "server-task.h"
  #include "server-queue.h"
  
-@@ -25,6 +26,18 @@ static bool task_resets_idle_timer(server_task_type type) {
-     return type != SERVER_TASK_TYPE_METRICS;
+@@ -29,6 +30,18 @@
+     return type != SERVER_TASK_TYPE_METRICS && type != SERVER_TASK_TYPE_SLOT_GET;
  }
  
 +// Single PS5LM queue. The mutex also preserves request order across HTTP workers.
@@ -1902,23 +1900,23 @@ index 75daebb..503560a 100644
  int server_queue::post(server_task && task, bool front) {
      std::unique_lock<std::mutex> lock(mutex_tasks);
      GGML_ASSERT(task.id != -1);
-@@ -32,6 +45,7 @@ int server_queue::post(server_task && task, bool front) {
+@@ -36,6 +49,7 @@
      if (task.type == SERVER_TASK_TYPE_CANCEL) {
          cleanup_pending_task(task.id_target);
      }
 +    trace_post13(task);
      const int  task_id     = task.id;
      const bool reset_timer = task_resets_idle_timer(task.type);
-     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
-@@ -58,6 +72,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+     const bool is_urgent   = task_aborts_presave(task.type);
+@@ -68,6 +82,7 @@
          if (task.type == SERVER_TASK_TYPE_CANCEL) {
              cleanup_pending_task(task.id_target);
          }
 +        trace_post13(task);
          reset_timer |= task_resets_idle_timer(task.type);
+         is_urgent   |= task_aborts_presave(task.type);
          QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
-         if (front) {
-@@ -76,6 +91,8 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+@@ -91,6 +106,8 @@
  void server_queue::defer(server_task && task) {
      std::unique_lock<std::mutex> lock(mutex_tasks);
      QUE_DBG("defer task, id = %d\n", task.id);
@@ -1927,7 +1925,7 @@ index 75daebb..503560a 100644
      queue_tasks_deferred.push_back(std::move(task));
      time_last_task = ggml_time_ms();
      condition_tasks.notify_one();
-@@ -372,16 +389,22 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+@@ -444,16 +461,22 @@
  
  void server_queue::cleanup_pending_task(int id_target) {
      // no need lock because this is called exclusively by post()
@@ -1952,18 +1950,14 @@ index 75daebb..503560a 100644
          std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
          queue_tasks_unhandled.end());
 diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
-index f9d66be..0eed26c 100644
 --- a/tools/server/server-queue.h
 +++ b/tools/server/server-queue.h
-@@ -1,6 +1,7 @@
+@@ -1,3 +1,4 @@
++#include "ps5lm-trace.hpp"
  #pragma once
  
  #include "server-task.h"
-+#include "ps5lm-trace.hpp"
- 
- #include <condition_variable>
- #include <deque>
-@@ -29,6 +30,8 @@ private:
+@@ -30,6 +31,8 @@
      std::deque<server_task> queue_tasks_unhandled;
  
      std::mutex mutex_tasks;
@@ -1973,17 +1967,14 @@ index f9d66be..0eed26c 100644
  
      // used by yield_to_queue, all fields are guarded by mutex_tasks
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index d60bdfe..3a68c43 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -1,5 +1,6 @@
+@@ -1,3 +1,4 @@
++#include "ps5lm-v13.h"
  #include "server-slot-sched.h"
  #include "ps5lm-trace.hpp"
-+#include "ps5lm-v13.h"
  
- #include "common.h"
- #include "llama.h"
-@@ -2158,6 +2159,10 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+@@ -6201,6 +6202,10 @@
  }
  
  bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
@@ -1994,7 +1985,7 @@ index d60bdfe..3a68c43 100644
      llama_token dummy_tok = 0;
  
      // the slot is about to use this state: keep it out of eviction while it loads. The
-@@ -2178,14 +2183,14 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+@@ -6221,14 +6226,14 @@
          // erased into its place (load is called with a reference into entries)
          SRV_WRN("system cache: %s is missing/truncated (%ju != %zu)\n",
                  entry.path_seq.c_str(), (uintmax_t) size_seq, entry.size_seq);
@@ -2011,7 +2002,7 @@ index d60bdfe..3a68c43 100644
          }
      }
  
-@@ -2199,7 +2204,7 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+@@ -6242,7 +6247,7 @@
          disk_stream_reader reader(2u << 20);
          if (!reader.open(entry.path_seq)) {
              SRV_WRN("system cache: cannot open %s\n", entry.path_seq.c_str());
@@ -2020,7 +2011,7 @@ index d60bdfe..3a68c43 100644
          }
          size_t n_tok = 0;
          const size_t n = llama_state_seq_load_stream(ctx_tgt, id_slot, &dummy_tok, 1, &n_tok, stream_read_cb, &reader);
-@@ -2207,7 +2212,7 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+@@ -6250,7 +6255,7 @@
                  reader.checksum() != entry.hash_seq || !reader.at_eof()) {
              SRV_WRN("system cache: %s is corrupt (read=%zu/%zu), ignoring\n",
                      entry.path_seq.c_str(), reader.bytes_read(), entry.size_seq);
@@ -2029,7 +2020,7 @@ index d60bdfe..3a68c43 100644
          }
      }
  
-@@ -2215,7 +2220,7 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+@@ -6258,7 +6263,7 @@
          disk_stream_reader reader(2u << 20);
          if (!reader.open(entry.path_dft)) {
              SRV_WRN("system cache: cannot open %s\n", entry.path_dft.c_str());
@@ -2038,7 +2029,7 @@ index d60bdfe..3a68c43 100644
          }
          size_t n_tok = 0;
          const size_t n = llama_state_seq_load_stream(ctx_dft, id_slot, &dummy_tok, 1, &n_tok, stream_read_cb, &reader);
-@@ -2223,7 +2228,7 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+@@ -6266,7 +6271,7 @@
                  reader.checksum() != entry.hash_dft || !reader.at_eof()) {
              SRV_WRN("system cache: %s is corrupt (read=%zu/%zu), ignoring\n",
                      entry.path_dft.c_str(), reader.bytes_read(), entry.size_dft);
@@ -2047,7 +2038,7 @@ index d60bdfe..3a68c43 100644
          }
      }
  
-@@ -2235,23 +2240,27 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+@@ -6278,23 +6283,27 @@
  }
  
  bool server_sys_cache::load_spec(const server_sys_cache_entry & entry, std::vector<uint8_t> & out) const {

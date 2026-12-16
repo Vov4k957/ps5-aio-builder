@@ -16,7 +16,7 @@ tmp=Path(sys.argv[1])
 for label,source in [('before',tmp/'before.cpp'),('after',Path(sys.argv[2]))]:
     text=source.read_text()
     start=text.index('    const bool is_empty =',text.index('bool server_prompt_cache::load('))
-    stop=text.index('    if (it_best != states.end()) {',start)
+    stop=text.index('        if (it_best == states.end()) {',start)
     (tmp/(label+'.inc')).write_text(text[start:stop])
 PY
 c++ -std=c++17 -O1 -I"$server" -I"$tmp" -I"$llama/common" -I"$llama/ggml/include" -I"$llama/vendor" \

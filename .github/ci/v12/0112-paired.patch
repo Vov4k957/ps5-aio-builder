@@ -568,10 +568,10 @@ index 820cf7b..99a261a 100644
                          n_swa_reuse == 0 && llama_model_is_hybrid(model_tgt);
                      const int64_t total9 = (int64_t)slot.task->n_tokens();
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 74553ec..d60bdfe 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -1029,6 +1029,8 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -4014,8 +4014,10 @@
+         return save_incremental(prompt, ctx_tgt, ctx_dft, id_slot, tail_spec, should_abort, preserve_slot_lineage, out_aborted);
      }
  
 -    writer11.finish();
@@ -581,9 +581,12 @@ index 74553ec..d60bdfe 100644
 +    if (!indexed11 && !prompt.checkpoints.empty()) writer11.finish();
      const size_t ckpts_est = indexed11 ? 0 : estimate_checkpoints_bytes(prompt.checkpoints);
      const size_t total_est = cur_size + 4096 + ckpts_est;
-@@ -1245,4 +1247,5 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
-                     }
-                 }
-+                if (ok && bool(ctx_dft) != !it_best->disk_path_dft.empty()) ok=false;
-                 if (ok && !it_best->disk_path_dft.empty()) {
-                     GGML_ASSERT(ctx_dft);
+     if (disk_disabled || compact_kpool || (limit_disk_size > 0 && total_est > limit_disk_size)) {
+@@ -4536,6 +4538,7 @@
+                 if (it_best->disk_is_seq_file) {
+                     ok = load_seq_file(ctx_tgt, id_slot, it_best->disk_path,
+                                        it_best->disk_size_tgt, it_best->disk_hash_tgt, "target");
++                    if (ok && bool(ctx_dft) != !it_best->disk_path_dft.empty()) ok=false;
+                     if (ok && !it_best->disk_path_dft.empty()) {
+                         GGML_ASSERT(ctx_dft);
+                         ok = load_seq_file(ctx_dft, id_slot, it_best->disk_path_dft,

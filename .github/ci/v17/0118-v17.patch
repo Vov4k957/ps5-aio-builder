@@ -1,0 +1,374 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index 3aac2fb..0f39fb5 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V16 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V17 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 9c07e50..ef509fb 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -917,6 +917,13 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+         lay.n_pool_real += (uint32_t) sq.pools.size();
+     }
+ 
++    // #162: compact pools can restart slot numbering only when all
++    // references are gone. Keep the v14 Vulkan event ownership model.
++    if (compact_kpool && lay.next_slot && lay.free_slots.size()==lay.next_slot) {
++        lay.free_slots.clear();
++        lay.next_slot=0;
++    }
++
+     return lay;
+ }
+ 
+diff --git a/tools/server/ps5lm-roles.hpp b/tools/server/ps5lm-roles.hpp
+new file mode 100644
+index 0000000..2972140
+--- /dev/null
++++ b/tools/server/ps5lm-roles.hpp
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <string_view>
++#include <utility>
++#include <iterator>
++namespace ps5lm17 {
++enum class Role : uint8_t { chat, recall, extract, generation, side };
++inline bool auxiliary(Role r) { return r != Role::chat; }
++inline bool background(Role r) { return r == Role::extract || r == Role::generation || r == Role::side; }
++template<class Headers> Role role(const Headers &headers, std::string_view hint) {
++    constexpr std::string_view key="x-ps5lm-task";
++    for (const auto &h:headers) {
++        if (h.first.size()!=key.size()) continue;
++        size_t i=0;
++        for (;i<key.size();++i) {
++            char c=h.first[i];
++            if (c>='A' && c<='Z') c=char(c+32);
++            if (c!=key[i]) break;
++        }
++        if (i!=key.size()) continue;
++        if (h.second=="recall") return Role::recall;
++        if (h.second=="extract") return Role::extract;
++        if (h.second=="generation") return Role::generation;
++        if (h.second=="side") return Role::side;
++        if (h.second=="chat") return Role::chat;
++    }
++    // A native marker is a display hint for unmodified clients only.
++    return hint=="memory_hint" ? Role::extract :
++           hint=="suggestion_hint" ? Role::side : Role::chat;
++}
++// Never reorder cancellation, control, or parent/child batches. Keep FIFO
++// within each class. Recall is a dependency of the foreground turn.
++template<class Q, class Task, class Eligible>
++void enqueue(Q &q, Task &&task, Eligible eligible) {
++    auto it=q.end();
++    if (eligible(task) && !background(task.role17)) {
++        while (it!=q.begin() && eligible(*std::prev(it)) && background(std::prev(it)->role17)) --it;
++    }
++    q.insert(it,std::move(task));
++}
++struct Context {
++    uint32_t chat=0;
++    Role owner=Role::chat;
++    void finish(uint32_t used,bool aborted) {
++        if (!auxiliary(owner) && !aborted) chat=used;
++    }
++    uint32_t shown(uint32_t used,bool live) const {
++        return live && !auxiliary(owner) ? used : chat;
++    }
++};
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index ed0c48f..60ff530 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -648,6 +648,7 @@ struct server_slot {
+     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
+     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
+     std::unique_ptr<const server_task> task;
++    ps5lm17::Context view17;
+     std::unique_ptr<const server_task> task_prev; // used for debugging
+ 
+     // used to determine the slot that has been used the longest
+@@ -1063,6 +1064,7 @@ struct server_slot {
+         if (is_processing()) {
+             GGML_ASSERT(task);
+ 
++            if (task->type == SERVER_TASK_TYPE_COMPLETION) view17.finish(prompt.n_tokens(),aborted13);
+             if (!aborted13) {
+                 pending13.poll(prompt.checkpoints);
+                 // Never attach an unfinished write to a different prompt.
+@@ -1276,6 +1278,10 @@ struct server_slot {
+ 
+         if (ptask) {
+             res["id_task"] = ptask->id;
++            const bool live17 = task && is_processing() && state != SLOT_STATE_STARTED;
++            res["ps5lm_chat_tokens"] = view17.shown(prompt.n_tokens(),live17);
++            res["ps5lm_task_tokens"] = live17 ? int32_t(prompt.n_tokens()) : 0;
++            res["ps5lm_task_kind"] = task && is_processing() ? int(task->role17)+1 : 0;
+             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
+             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
+             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
+@@ -2622,7 +2628,7 @@ private:
+         int64_t       min_rem_ms   = -1;
+ 
+         for (auto & slot : slots) {
+-            if (slot.prompt.tokens.empty() || slot.t_last_used < 0) {
++            if (ps5lm17::auxiliary(slot.view17.owner) || slot.prompt.tokens.empty() || slot.t_last_used < 0) {
+                 continue;
+             }
+             if (slot.t_presave_done == slot.t_last_used) {
+@@ -2639,7 +2645,7 @@ private:
+                 min_rem_ms = (min_rem_ms < 0) ? rem_ms : std::min(min_rem_ms, rem_ms);
+                 continue;
+             }
+-            if (!prompt_cache->has_other_disk_entry(slot.prompt)) {
++            if (slots.size()!=1 && !prompt_cache->has_other_disk_entry(slot.prompt)) {
+                 if (prompt_cache->is_shadow_spill_active()) {
+                     min_rem_ms = (min_rem_ms < 0) ? 100 : std::min<int64_t>(min_rem_ms, 100);
+                 }
+@@ -2697,7 +2703,10 @@ private:
+ 
+         const int64_t t_start = ggml_time_us();
+ 
+-        const bool saved = slot.prompt_save(*prompt_cache, spec.get());
++        // Throwaway auxiliary sequences must not replace the parked chat.
++        const bool transient17 = slots.size()==1 && ps5lm17::auxiliary(slot.view17.owner);
++        const bool saved = !transient17 && slot.prompt_save(*prompt_cache, spec.get());
++        if (transient17) slot.prompt_clear();
+         const int64_t after_save = ggml_time_us();
+         const bool ok = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), spec.get(), task.id);
+         SRV_INF("PS5TRACE switch task=%d slot=%d stored=%d save_ms=%.1f lookup_ok=%d lookup_ms=%.1f disk_mib=%.1f budget_mib=%.1f\n",
+@@ -2979,6 +2988,7 @@ private:
+             }
+         }
+ 
++        slot.view17.owner=task.role17;
+         slot.task = std::make_unique<const server_task>(std::move(task));
+         slot.aborted13=slot.checked13=false;
+         slot.diag13={};
+@@ -3871,7 +3881,7 @@ private:
+         ps5lm13::log("capture task=%d n=%lld us=%llu",id_task,(long long)cur.n_tokens,ps5lm13::us()-capture13);
+         const auto bytes11=cur.size();
+         if (disk11) ps5lm13::log("enqueue task=%d n=%lld bytes=%zu",id_task,(long long)cur.n_tokens,size_t(bytes11));
+-        if (disk11 && !prompt_cache->queue_checkpoint11(cur)) {
++        if (disk11 && !prompt_cache->queue_checkpoint11(cur,ps5lm17::auxiliary(slot.view17.owner))) {
+             ps5lm13::log("skip task=%d n=%lld reason=queue",id_task,(long long)cur.n_tokens);
+             SLT_WRN(slot, "V11 SSD checkpoint skipped n=%lld, check disk space\n", (long long)cur.n_tokens);
+             return;
+@@ -4073,7 +4083,7 @@ private:
+                 SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                 return 0;
+             }
+-            if (disk_points11() && !prompt_cache->queue_checkpoint11(cur)) {
++            if (disk_points11() && !prompt_cache->queue_checkpoint11(cur,ps5lm17::auxiliary(slot.view17.owner))) {
+                 SLT_WRN(slot,"V11 could not import checkpoint %u from saved slot\n",i);
+                 continue;
+             }
+@@ -4279,7 +4289,24 @@ private:
+                                 id_task, slot->id, (size_t)slot->prompt.n_tokens(),
+                                 !prompt_cache ? "disabled" : plan.update_cache ? "search" : "live_only");
+                     }
+-                    if (plan.update_cache && prompt_cache) {
++                    const bool solo17 = slots.size()==1 && task.type==SERVER_TASK_TYPE_COMPLETION &&
++                            !task.is_child() && !task.is_parent() && prompt_cache && !prompt_cache->disk_disabled;
++                    const bool from_aux17 = ps5lm17::auxiliary(slot->view17.owner);
++                    if (solo17 && ps5lm17::auxiliary(task.role17)) {
++                        // Auxiliary work can reuse its own live prefix, but never
++                        // consumes the chat's SSD entry. Save before giving up KV.
++                        if (!from_aux17 && !slot->prompt.tokens.empty()) {
++                            const int64_t start17 = ggml_time_us();
++                            const bool saved17 = slot->prompt_save(*prompt_cache,spec.get());
++                            const bool safe17 = saved17 || prompt_cache->has_exact_entry(slot->prompt);
++                            ps5lm13::log("park task=%d fresh=%d safe=%d usec=%lld",task.id,int(saved17),int(safe17),
++                                         (long long)(ggml_time_us()-start17));
++                            if (!safe17) {
++                                send_error(task,"PS5LM: cannot preserve active chat for auxiliary request");
++                                break;
++                            }
++                        }
++                    } else if (prompt_cache && (plan.update_cache || (solo17 && from_aux17))) {
+                         update_prompt_cache(*slot, task);
+                     }
+ 
+@@ -7389,6 +7416,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+                 // This ID was generated by the server, never taken from a request header.
+                 task.queued13=ps5lm13::us();
+                 task.retry13=ps5lm_trace::retry_header(req.headers);
++                task.role17=ps5lm17::role(req.headers,trace_kind);
++                ps5lm13::log("role task=%d kind=%d",task.id,int(task.role17)+1);
+                 task.session15=ps5lm15::session_key(req.headers);
+                 if (!task.tokens.has_mtmd && files.empty())
+                     task.tag13=ps5lm_trace::input_tag(task.tokens,ps5lm13::stats().run);
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 4480c1f..16d3508 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -42,6 +42,10 @@ void server_queue::trace_post13(server_task & task) {
+     task.tag13=0;
+ }
+ 
++static bool independent17(const server_task & t) {
++    return t.type==SERVER_TASK_TYPE_COMPLETION && !t.is_parent() && !t.is_child();
++}
++
+ int server_queue::post(server_task && task, bool front) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     GGML_ASSERT(task.id != -1);
+@@ -57,7 +61,7 @@ int server_queue::post(server_task && task, bool front) {
+     if (front) {
+         queue_tasks.push_front(std::move(task));
+     } else {
+-        queue_tasks.push_back(std::move(task));
++        ps5lm17::enqueue(queue_tasks,std::move(task),independent17);
+     }
+     if (reset_timer) {
+         time_last_task = ggml_time_ms();
+@@ -89,7 +93,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+         if (front) {
+             queue_tasks.push_front(std::move(task));
+         } else {
+-            queue_tasks.push_back(std::move(task));
++            ps5lm17::enqueue(queue_tasks,std::move(task),independent17);
+         }
+     }
+     if (reset_timer) {
+@@ -108,7 +112,7 @@ void server_queue::defer(server_task && task) {
+     QUE_DBG("defer task, id = %d\n", task.id);
+     if (task.queued13) ps5lm13::log("defer task=%d waiting=%zu wait_ms=%llu",task.id,
+         queue_tasks_deferred.size()+1,(ps5lm13::us()-task.queued13)/1000);
+-    queue_tasks_deferred.push_back(std::move(task));
++    ps5lm17::enqueue(queue_tasks_deferred,std::move(task),independent17);
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
+ }
+@@ -125,7 +129,7 @@ void server_queue::pop_deferred_task(int id_slot) {
+         // try to find a task that uses the specified slot
+         bool found = false;
+         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+-            if (it->id_slot == id_slot) {
++            if (it->id_slot == id_slot || (it->id_slot == -1 && independent17(*it) && !ps5lm17::background(it->role17))) {
+                 QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+                 queue_tasks.emplace_front(std::move(*it));
+                 queue_tasks_deferred.erase(it);
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 6b9f648..b806f3d 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1221,7 +1221,7 @@ bool server_prompt_cache::has_exact_entry(const server_prompt & prompt) const {
+     }
+     for (const auto & st : states) {
+         const int cur_lcp_len = st.prompt.tokens.get_common_prefix(prompt.tokens);
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora)) {
++        if (st.prompt.tokens.size() == prompt.tokens.size() && cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora)) {
+             return true;
+         }
+     }
+@@ -2175,13 +2175,20 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
+     return true;
+ }
+ 
+-bool server_prompt_cache::queue_checkpoint11(common_prompt_checkpoint & cp) {
++bool server_prompt_cache::queue_checkpoint11(common_prompt_checkpoint & cp, bool transient17) {
+     if (!ps5lm_ssd::fits15(cp.data_tgt.size(),cp.data_dft.size(),cp.data_spec.size(),SIZE_MAX)) return false;
+     const size_t n = cp.data_tgt.size()+cp.data_dft.size()+cp.data_spec.size();
+     if (disk_disabled || n == 0 || !ps5lm_ssd::fits(0,n,limit_disk_size)) return false;
+     writer11.finish();
+-    evict_disk_for(n, -1, 0, true);
+-    if (!ps5lm_ssd::fits(disk_size(), n, limit_disk_size) || !ensure_disk_free_space(n)) return false;
++    if (transient17) {
++        std::error_code ec;
++        const auto free17=std::filesystem::space(disk_dir,ec).available;
++        if (ec || free17 < (128ull<<20) || n > free17-(128ull<<20) ||
++            !ps5lm_ssd::fits(disk_size(),n,limit_disk_size)) return false;
++    } else {
++        evict_disk_for(n, -1, 0, true);
++    }
++    if (!ps5lm_ssd::fits(disk_size(), n, limit_disk_size) || (!transient17 && !ensure_disk_free_space(n))) return false;
+     const auto path=(std::filesystem::path(disk_dir) /
+         ("ps5lm_ckpt_v11_"+std::to_string(next_disk_id++)+".chk")).string();
+     return writer11.post(cp,path);
+@@ -2294,7 +2301,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end(); ++it) {
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (it->prompt.tokens.size() == prompt.tokens.size() && cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+             return nullptr;
+         }
+@@ -2357,7 +2364,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         if (it->on_disk()) {
+             // Already shadow-spilled to SSD: dropping RAM takes < 1 ms with 0 SSD I/O!
+             it->data.reset();
+-            it->prompt.checkpoints.clear();
++            if (!ps5lm_ssd::indexed(it->prompt.checkpoints)) it->prompt.checkpoints.clear();
+             need_arena_trim |= had_arena_ram;
+             return state_ram;
+         }
+@@ -2513,7 +2520,7 @@ bool server_prompt_cache::save_incremental(
+ 
+     for (auto it = states.begin(); it != states.end(); ++it) {
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (it->prompt.tokens.size() == prompt.tokens.size() && cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+             return false;
+         }
+@@ -4719,7 +4726,7 @@ void server_prompt_cache::update() {
+             const bool   had_arena_ram = state_has_arena_ram(*it);
+             if (it->on_disk()) {
+                 it->data.reset();
+-                it->prompt.checkpoints.clear();
++                if (!ps5lm_ssd::indexed(it->prompt.checkpoints)) it->prompt.checkpoints.clear();
+                 need_arena_trim |= had_arena_ram;
+             } else if (!spill_state_to_disk(*it)) {
+                 SRV_WRN(" - RAM cache size limit reached, removing oldest entry (size = %.3f MiB)\n",
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index e7c3abe..d9e9d83 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -481,7 +481,7 @@ struct server_prompt_cache {
+     bool   disk_disabled = true;
+     uint64_t next_disk_id = 1;
+     ps5lm_ssd::Writer writer11;
+-    bool queue_checkpoint11(common_prompt_checkpoint & cp);
++    bool queue_checkpoint11(common_prompt_checkpoint & cp, bool transient17=false);
+ 
+     size_t size() const;
+     size_t ram_size() const;
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 8b304cf..df30326 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -1,3 +1,4 @@
++#include "ps5lm-roles.hpp"
+ #include "ps5lm-v13.h"
+ #pragma once
+ 
+@@ -177,6 +178,7 @@ struct task_result_state {
+ struct server_task {
+     int id = -1; // to be filled by server_queue
+     uint64_t tag13 = 0; // ephemeral input equality, never logged
++    ps5lm17::Role role17 = ps5lm17::Role::chat;
+     uint64_t session15 = 0; // optional run-local hash, never logged
+     int retry13 = -1;
+     uint64_t queued13 = 0; // monotonic, preserved across deferral
+@@ -340,6 +342,7 @@ struct server_task {
+ 
+         copy.id        = id_child;
+         copy.id_parent = id_parent;
++        copy.role17 = role17;
+         copy.session15 = session15;
+         copy.params    = params;
+         copy.type      = type;

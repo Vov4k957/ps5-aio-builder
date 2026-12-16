@@ -22,8 +22,17 @@ struct Prompt { Tokens tokens; int lora=0; };
 struct State {
     Prompt prompt;
     bool disk=true;
+    bool disk_is_incremental=false;
+    bool has_ram() const { return !disk; }
     bool on_disk() const { return disk; }
 };
+#include <unordered_set>
+static const size_t attempt=0;
+static const std::unordered_set<const State *> skip_states;
+static void *ctx_dft=nullptr;
+enum class incr_load_mode { none, valid };
+struct TestPlan { incr_load_mode mode; };
+static TestPlan plan_incremental_load(const State &s,int lcp,const Tokens &,void *) { return {lcp<40 ? incr_load_mode::none : incr_load_mode::valid}; }
 bool lora_should_clear_cache(int a,int b) { return a!=b; }
 #define SRV_TRC(...) ((void)0)
 #define SRV_INF(...) ((void)0)
@@ -71,10 +80,10 @@ int main() {
     assert(observe(empty,{100,0},{{{{100,50},1}}},&why)==-1 && why=="lora_mismatch");
     assert(observe(empty,{100,0},{},&why)==-1 && why=="no_ssd_entry");
     int n=0;
-    for(int live:{0,30,90}) for(int first=0;first<=100;++first) for(int second=0;second<=100;++second) {
+    for(bool incr:{false,true}) for(int live:{0,30,90}) for(int first=0;first<=100;++first) for(int second=0;second<=100;++second) {
         Prompt prompt={{100,live}};
         const Tokens query={100,0};
-        std::list<State> states={{{{100,first}}},{{{160,second}},false},{{{100,second},1}}};
+        std::list<State> states={{{{100,first}},true,incr},{{{160,second}},false},{{{100,second},1}}};
         assert(baseline(prompt,query,states)==observe(prompt,query,states));
         ++n;
     }

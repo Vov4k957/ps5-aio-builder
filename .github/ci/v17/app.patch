@@ -1,0 +1,108 @@
+diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
+index 6e8df70..ff623bf 100644
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -1638,10 +1638,15 @@ void Dashboard::draw_home(gfx::DrawList & l) const {
+         put(l, f.regular, format("%.1f", used) + " of " + gb(live_.pool_gib), kLeft + 400, my, 22, kInk,
+              gfx::Align::right);
+         meter(l, kLeft, my + 16, 400, live_.pool_gib > 0 ? (float) (used / live_.pool_gib) : 0, kInk.with_alpha(0.8f));
+-        put(l, f.regular, "Context", kLeft + 460, my, 22, kInk2);
+-        put(l, f.regular, thousands(live_.ctx_used) + " of " + (live_.ctx > 0 ? thousands(live_.ctx) : std::string("—")), kLeft + 860, my, 22, kInk,
+-             gfx::Align::right);
+-        meter(l, kLeft + 460, my + 16, 400, live_.ctx > 0 ? (float) live_.ctx_used / (float) live_.ctx : 0, kInk.with_alpha(0.8f));
++        const char *roles[] = {"Idle","Chat","Recall","Memory","Generation","Service"};
++        const auto kind=live_.role17 < 6 ? live_.role17 : 5u;
++        put(l,f.regular,"Chat",kLeft+460,my,21,kInk2);
++        put(l,f.regular,thousands(live_.chat17)+" / "+(live_.ctx ? thousands(live_.ctx) : std::string("—")),
++            kLeft+860,my,21,kInk,gfx::Align::right);
++        meter(l,kLeft+460,my+13,400,live_.ctx ? std::min(1.0f,float(live_.chat17)/float(live_.ctx)) : 0,kInk.with_alpha(0.8f));
++        put(l,f.regular,"Task",kLeft+460,my+46,19,kInk2);
++        put(l,f.regular,kind ? std::string(roles[kind])+"   "+thousands(live_.task17) : std::string("Idle"),
++            kLeft+860,my+46,19,kInk,gfx::Align::right);
+     }
+ 
+     // Right: what the network asks of it, as it happens. A single panel, as a
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+index 5da535e..479eac0 100644
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -899,7 +899,7 @@ int main(int, char **) {
+         setenv(key.c_str(),line.c_str()+eq+1,1);
+         ps5lm::log_line("env %s\n",key.c_str());
+     }
+-    ps5lm13::log("boot version=16 ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    ps5lm13::log("boot version=17 ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
+     ps5lm::log_line("start\n");
+     // What the system gave the title, before the screen and the GPU take any
+     // of it: the pool size follows sce_sys/param.json.
+@@ -1181,7 +1181,7 @@ int main(int, char **) {
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V16 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V17 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+@@ -1212,7 +1212,7 @@ int main(int, char **) {
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V16 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V17 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
+diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
+index 9cec4de..770ec0b 100644
+--- a/ps5/app/profile11.inc
++++ b/ps5/app/profile11.inc
+@@ -63,6 +63,8 @@ Lines server_args(const Map &m,const std::string &root) {
+                 v=root+v.substr(std::string("/data/PS5LM").size());
+             }
+             out.insert(out.end(),{key,v});
++            // Only activate idle writes when the user enabled disk caching.
++            if (key=="--cache-disk") out.insert(out.end(),{"--cache-disk-presave-ms","3000"});
+         }
+     }
+     return out;
+diff --git a/ps5/app/prompt_cache_writer.cpp b/ps5/app/prompt_cache_writer.cpp
+index 1865d52..49b4c5d 100644
+--- a/ps5/app/prompt_cache_writer.cpp
++++ b/ps5/app/prompt_cache_writer.cpp
+@@ -183,6 +183,9 @@ extern "C" int ps5lm_prompt_cache_write_ex(int channel, int op, const char * pat
+             ftp_connected = false;
+         }
+ 
++        if (began_ok) {
++            ps5lm::log_line("V17 disk_channel=%d path=ftp port=%d\n",channel,ch.ftp.port());
++        }
+         if (began_ok) {
+             std::lock_guard<std::mutex> lock(ch.mu);
+             ch.connected = true;
+diff --git a/ps5/app/stats.cpp b/ps5/app/stats.cpp
+index 78762d4..ff26999 100644
+--- a/ps5/app/stats.cpp
++++ b/ps5/app/stats.cpp
+@@ -508,6 +508,9 @@ void StatsCollector::run() {
+                 if (capacity > 0 && capacity <= UINT32_MAX) {
+                     live_.ctx = (uint32_t) capacity;
+                 }
++                live_.chat17 = (uint32_t) json_int(slots, "ps5lm_chat_tokens");
++                live_.task17 = (uint32_t) json_int(slots, "ps5lm_task_tokens");
++                live_.role17 = (uint32_t) json_int(slots, "ps5lm_task_kind");
+                 live_.ctx_used = (uint32_t) json_int(slots, "n_prompt_tokens");
+                 // The server's counters move only when a request ends, so during a
+                 // long reply the speed comes from the slot's decoded count.
+diff --git a/ps5/app/stats.hpp b/ps5/app/stats.hpp
+index 6b95ed8..c89568b 100644
+--- a/ps5/app/stats.hpp
++++ b/ps5/app/stats.hpp
+@@ -117,6 +117,7 @@ struct Live {
+     uint64_t tokens    = 0;  // generated since start
+     uint64_t prompt_tokens = 0;
+     uint64_t requests  = 0;
++    uint32_t chat17 = 0, task17 = 0, role17 = 0;
+     uint32_t ctx_used  = 0;  // in the running slot
+ 
+     std::vector<ModelRow> models;

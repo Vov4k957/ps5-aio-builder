@@ -29,11 +29,9 @@ index 7bb25f5..5da535e 100644
                  int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
              model_part.model_label=base_name(path);
              model_part.model_arch=info.arch;
-diff --git a/ps5/app/prompt_cache_writer.cpp b/ps5/app/prompt_cache_writer.cpp
-index f7c84ac..b252ef8 100644
 --- a/ps5/app/prompt_cache_writer.cpp
 +++ b/ps5/app/prompt_cache_writer.cpp
-@@ -12,6 +12,7 @@
+@@ -16,6 +16,7 @@
  #include <cstddef>
  #include <cstring>
  #include <mutex>
@@ -41,9 +39,9 @@ index f7c84ac..b252ef8 100644
  #include <string>
  
  namespace {
-@@ -114,3 +115,44 @@ extern "C" int ps5lm_prompt_cache_write(int op, const char * path, const void *
-             return 1;
-     }
+@@ -300,3 +301,44 @@
+ extern "C" int ps5lm_prompt_cache_write(int op, const char * path, const void * data, size_t size) {
+     return ps5lm_prompt_cache_write_ex(0, op, path, data, size);
  }
 +
 +// Each checkpoint owns its control and data sockets for the entire STOR.

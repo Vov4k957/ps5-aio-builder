@@ -700,10 +700,9 @@ index dba8c68..68409e7 100644
                          }
                          // break at the last user message, or at user messages at least min step past the last checkpoint
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index be7ad6a..76af187 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -49,6 +49,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
+@@ -65,6 +65,7 @@
          checkpoints.rend(),
          [&](const auto & ckpt) {
              const auto & cur = *ckpt;
@@ -711,34 +710,71 @@ index be7ad6a..76af187 100644
              // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
              SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
              // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-@@ -515,7 +516,7 @@ size_t server_prompt_cache::ram_size() const {
+@@ -209,12 +210,21 @@
+     }
+ 
+     // Case 1: full prefix match with usable recr_tail (tail.pos_min < pos_min_thold leaves >= 1 token to eval)
+-    if (lcp_cur == (int) state.prompt.tokens.size() &&
++    // A partial hit can also restore the *original* complete slot and
++    // then use the normal verified paired rewind in server-context. Keep
++    // its original tokens until that rewind succeeds. No synthetic prefix.
++    const bool rollback11 = std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
++        [&](const auto & cp) {
++            return cp && cp->ssd11 && cp->ssd11->state.load() == 1 &&
++                   cp->n_tokens > 0 && cp->n_tokens <= lcp_cur && cp->pos_max < pos_min_thold &&
++                   cp->pos_min >= 0 && bool(ctx_dft) == bool(cp->ssd11->sizes[1]);
++        });
++    if ((lcp_cur == (int) state.prompt.tokens.size() || rollback11) &&
+         (!state.disk_dft_tail_file || state.disk_dft_tail_raw_size == 0 || ctx_dft != nullptr) &&
+         (!has_idx_part || is_compact_idx || all_segs_have_idx(state.disk_attn_segs.size())) &&
+         state.disk_recr_tail.file != nullptr &&
+         state.disk_recr_tail.pos_min >= 0 &&
+-        state.disk_recr_tail.pos_min < pos_min_thold) {
++        (state.disk_recr_tail.pos_min < pos_min_thold || rollback11)) {
+         plan.mode   = incr_load_mode::case1_tail;
+         plan.n_segs = state.disk_attn_segs.size();
+         return plan;
+@@ -1036,7 +1046,7 @@
  }
  
  size_t server_prompt_cache::disk_size() const {
 -    size_t res = 0;
 +    size_t res = writer11.bytes();
+     std::unordered_set<const disk_file_ref *> seen;
  
-     for (const auto & state : states) {
-         res += state.disk_size();
-@@ -779,7 +780,7 @@ void server_prompt_cache::evict_disk_for(size_t incoming_bytes) {
+     const auto add_ref = [&](const std::shared_ptr<disk_file_ref> & ref) {
+@@ -1451,10 +1461,10 @@
          return;
      }
-     size_t cur_disk = disk_size();
--    while (cur_disk + incoming_bytes > limit_disk_size) {
-+    while (!ps5lm_ssd::fits(cur_disk, incoming_bytes, limit_disk_size)) {
-         auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
-             return s.on_disk();
-         });
-@@ -791,7 +792,7 @@ void server_prompt_cache::evict_disk_for(size_t incoming_bytes) {
-                 evicted / (1024.0 * 1024.0));
-         remove_disk_file(*it);
-         states.erase(it);
--        cur_disk = cur_disk >= evicted ? cur_disk - evicted : 0;
-+        cur_disk = disk_size();
-     }
- }
  
-@@ -830,17 +831,29 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes) {
+-    const size_t ckpt_est = estimate_checkpoints_bytes(candidate->prompt.checkpoints);
++    const size_t ckpt_est = ps5lm_ssd::indexed(candidate->prompt.checkpoints) ? 0 : estimate_checkpoints_bytes(candidate->prompt.checkpoints);
+     const size_t total = candidate->data->size() + 28 + ckpt_est;
+     // Speculative background spill: avoid main-thread evict_disk_for/drain stalls.
+-    if (limit_disk_size > 0 && disk_size() + total > limit_disk_size) {
++    if (limit_disk_size > 0 && !ps5lm_ssd::fits(disk_size(), total, limit_disk_size)) {
+         return;
+     }
+     {
+@@ -1472,7 +1482,7 @@
+     auto job = std::make_shared<ShadowSpillJob>();
+     job->state_id = candidate->id;
+     job->path     = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".bin")).string();
+-    if (!candidate->prompt.checkpoints.empty()) {
++    if (ckpt_est && !candidate->prompt.checkpoints.empty()) {
+         job->ckpt_path = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".chk")).string();
+         job->ckpts     = candidate->prompt.checkpoints;
+     }
+@@ -2082,7 +2092,7 @@
+         return;
+     }
+     drain_deferred_removals();
+-    while (disk_size() + incoming_bytes > limit_disk_size) {
++    while (!ps5lm_ssd::fits(disk_size(), incoming_bytes, limit_disk_size)) {
+         auto it = std::find_if(states.begin(), states.end(), [&](const server_prompt_cache_state & s) {
+             return s.on_disk() && (protected_state_id == 0 || s.id != protected_state_id);
+         });
+@@ -2163,6 +2173,17 @@
      return true;
  }
  
@@ -746,7 +782,7 @@ index be7ad6a..76af187 100644
 +    const size_t n = cp.data_tgt.size()+cp.data_dft.size()+cp.data_spec.size();
 +    if (disk_disabled || n == 0 || !ps5lm_ssd::fits(0,n,limit_disk_size)) return false;
 +    writer11.finish();
-+    evict_disk_for(n);
++    evict_disk_for(n, -1, 0, true);
 +    if (!ps5lm_ssd::fits(disk_size(), n, limit_disk_size) || !ensure_disk_free_space(n)) return false;
 +    const auto path=(std::filesystem::path(disk_dir) /
 +        ("ps5lm_ckpt_v11_"+std::to_string(next_disk_id++)+".chk")).string();
@@ -754,42 +790,81 @@ index be7ad6a..76af187 100644
 +}
 +
  bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state) {
-     if (disk_disabled || state.on_disk()) {
+     if (disk_disabled || state.on_disk() || !state.data) {
          return false;
+@@ -2172,13 +2193,13 @@
+     if (state.on_disk() || !state.data) {
+         return state.on_disk();
      }
 -    const size_t ckpt_est = estimate_checkpoints_bytes(state.prompt.checkpoints);
-+    const bool indexed11 = ps5lm_ssd::indexed(state.prompt.checkpoints);
-+    const size_t ckpt_est = indexed11 ? 0 : estimate_checkpoints_bytes(state.prompt.checkpoints);
-     const size_t total = state.data.size() + 28 + ckpt_est;
++    const size_t ckpt_est = ps5lm_ssd::indexed(state.prompt.checkpoints) ? 0 : estimate_checkpoints_bytes(state.prompt.checkpoints);
+     const size_t total = state.data->size() + 28 + ckpt_est;
      if (limit_disk_size > 0 && total > limit_disk_size) {
          return false;
      }
-     evict_disk_for(total);
--    if (!ensure_disk_free_space(total)) {
-+    if (!ps5lm_ssd::fits(disk_size(), total, limit_disk_size) || !ensure_disk_free_space(total)) {
+     evict_disk_for(total, /*protected_slot=*/-1, /*protected_state_id=*/0, /*protect_active_slots=*/true);
+-    if (limit_disk_size > 0 && disk_size() + total > limit_disk_size) {
++    if (limit_disk_size > 0 && !ps5lm_ssd::fits(disk_size(), total, limit_disk_size)) {
          return false;
      }
-     const uint64_t fid = next_disk_id++;
-@@ -853,7 +866,7 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
-     std::string ckpt_path;
-     size_t ckpt_bytes = 0;
-     uint64_t ckpt_hash = 0;
+     if (!ensure_disk_free_space(total)) {
+@@ -2194,7 +2215,7 @@
+     bool chk_sync_fallback = false;
+     std::atomic<bool> chk_cancel{ false };
+     std::thread chk_thread;
 -    if (!state.prompt.checkpoints.empty()) {
-+    if (!indexed11 && !state.prompt.checkpoints.empty()) {
++    if (ckpt_est && !state.prompt.checkpoints.empty()) {
          ckpt_path = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".chk")).string();
-         if (!write_checkpoints_file(ckpt_path, state.prompt.checkpoints, &ckpt_bytes, &ckpt_hash)) {
-             std::remove(path.c_str());
-@@ -875,7 +888,7 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
-     state.data.main.shrink_to_fit();
-     state.data.drft.clear();
-     state.data.drft.shrink_to_fit();
+         try {
+             chk_thread = std::thread([&]() {
+@@ -2245,7 +2266,7 @@
+     state.disk_is_seq_file  = false;
+     state.spill_in_flight   = false;
+     state.data.reset();
 -    state.prompt.checkpoints.clear();
-+    if (!indexed11) state.prompt.checkpoints.clear();
-     SRV_TRC(" - spilled prompt cache state to disk: %s (%.3f MiB)\n",
-             path.c_str(), state.disk_size() / (1024.0 * 1024.0));
-     return true;
-@@ -1014,7 +1027,9 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
-         }
++    if (!ps5lm_ssd::indexed(state.prompt.checkpoints)) state.prompt.checkpoints.clear();
+     if (had_arena_ram) {
+         maybe_ps5lm_heap_trim();
+     }
+@@ -2774,7 +2795,7 @@
+     }
+     auto compute_projected_disk_size = [&]() -> size_t {
+         std::unordered_set<const disk_file_ref *> seen;
+-        size_t proj = 0;
++        size_t proj = writer11.bytes();
+         auto add_r = [&](const std::shared_ptr<disk_file_ref> & ref) {
+             if (ref && seen.insert(ref.get()).second) {
+                 proj += ref->bytes;
+@@ -2901,7 +2922,7 @@
+                 for (size_t k = 0; k + 1 < other_disk.size(); ++k) {
+                     sim_evict.insert(other_disk[k]);
+                     std::unordered_set<const disk_file_ref *> seen;
+-                    size_t proj = 0;
++                    size_t proj = writer11.bytes();
+                     auto add_r = [&](const std::shared_ptr<disk_file_ref> & ref) {
+                         if (ref && seen.insert(ref.get()).second) {
+                             proj += ref->bytes;
+@@ -3289,7 +3310,7 @@
+     server_prompt_cache_state st;
+     st.prompt = {
+         /*.tokens      =*/ prompt.tokens.clone(),
+-        /*.checkpoints =*/ {},
++        /*.checkpoints =*/ ps5lm_ssd::indexed(prompt.checkpoints) ? prompt.checkpoints : decltype(prompt.checkpoints){},
+         /*.lora        =*/ prompt.lora,
+     };
+     st.disk_is_incremental    = true;
+@@ -3717,7 +3738,8 @@
+     }
+ 
+     prompt = std::move(it_best->prompt);
+-    prompt.checkpoints.clear();
++    ps5lm_ssd::prune_failed(prompt.checkpoints);
++    if (plan.mode != incr_load_mode::case1_tail) prompt.checkpoints.clear();
+     if (plan.mode == incr_load_mode::case2_ckpt) {
+         const size_t keep_n = std::min<size_t>(prompt.tokens.size(), static_cast<size_t>(ckpt_n_tokens));
+         prompt.tokens.keep_first(keep_n);
+@@ -3991,7 +4013,9 @@
+         return save_incremental(prompt, ctx_tgt, ctx_dft, id_slot, tail_spec, should_abort, preserve_slot_lineage, out_aborted);
      }
  
 -    const size_t ckpts_est = estimate_checkpoints_bytes(prompt.checkpoints);
@@ -797,67 +872,64 @@ index be7ad6a..76af187 100644
 +    const bool indexed11 = ps5lm_ssd::indexed(prompt.checkpoints);
 +    const size_t ckpts_est = indexed11 ? 0 : estimate_checkpoints_bytes(prompt.checkpoints);
      const size_t total_est = cur_size + 4096 + ckpts_est;
-     if (disk_disabled || (limit_disk_size > 0 && total_est > limit_disk_size)) {
+     if (disk_disabled || compact_kpool || (limit_disk_size > 0 && total_est > limit_disk_size)) {
          return false;
-@@ -1039,7 +1054,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
-     }
- 
-     evict_disk_for(total_est);
--    if (!ensure_disk_free_space(total_est)) {
-+    if (!ps5lm_ssd::fits(disk_size(), total_est, limit_disk_size) || !ensure_disk_free_space(total_est)) {
-         return false;
-     }
- 
-@@ -1097,7 +1112,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
-     std::string path_chk;
-     size_t wrote_chk = 0;
-     uint64_t hash_chk = 0;
--    if (!prompt.checkpoints.empty()) {
-+    if (!indexed11 && !prompt.checkpoints.empty()) {
-         path_chk = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".chk")).string();
-         if (!write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk)) {
-             std::remove(path_tgt.c_str());
-@@ -1112,7 +1127,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
-     states.push_back({
-         /*.prompt =*/ {
-             /*.tokens      =*/ prompt.tokens.clone(),
--            /*.checkpoints =*/ {},
-+            /*.checkpoints =*/ indexed11 ? prompt.checkpoints : decltype(prompt.checkpoints){},
-             /*.lora        =*/ prompt.lora,
-         },
-         /*.data              =*/ {},
-@@ -1354,6 +1369,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -4013,7 +4037,7 @@
          }
  
+         evict_disk_for(total_est, id_slot);
+-        if (!ensure_disk_free_space(total_est, id_slot)) {
++        if (!ps5lm_ssd::fits(disk_size(),total_est,limit_disk_size) || !ensure_disk_free_space(total_est, id_slot)) {
+             return false;
+         }
+     } else {
+@@ -4032,7 +4056,7 @@
+         }
+         auto disk_size_excluding = [&](const std::unordered_set<const server_prompt_cache_state *> & skip) -> size_t {
+             std::unordered_set<const disk_file_ref *> seen;
+-            size_t total_b = 0;
++            size_t total_b = writer11.bytes();
+             auto add_r = [&](const std::shared_ptr<disk_file_ref> & ref) {
+                 if (ref && seen.insert(ref.get()).second) {
+                     total_b += ref->bytes;
+@@ -4127,7 +4151,7 @@
+ 
+     // Strict Memory-First transient budget: <= 2 MiB total across concurrent channels
+     // (2 x 512 KiB ring on ch0 + 1 MiB lazy slab on ch1 when .chk runs; full 2 x 1 MiB ring on ch0 when solo).
+-    const bool has_checkpoints = !prompt.checkpoints.empty();
++    const bool has_checkpoints = !indexed11 && !prompt.checkpoints.empty();
+     const size_t ch0_slot_bytes = should_abort
+             ? kAbortAsyncSlotCap
+             : (has_checkpoints ? (512u << 10) : kDiskAsyncSlotSize);
+@@ -4290,7 +4314,7 @@
+     server_prompt_cache_state st;
+     st.prompt = {
+         /*.tokens      =*/ prompt.tokens.clone(),
+-        /*.checkpoints =*/ {},
++        /*.checkpoints =*/ ps5lm_ssd::indexed(prompt.checkpoints) ? prompt.checkpoints : decltype(prompt.checkpoints){},
+         /*.lora        =*/ prompt.lora,
+     };
+     st.id               = next_state_id_++;
+@@ -4641,6 +4665,7 @@
+                 (it_best->data && (is_arena_alloc(it_best->data->main.size()) || is_arena_alloc(it_best->data->drft.size())));
+         release_slot_lineage(id_slot, /*defer=*/true);
          prompt = std::move(it_best->prompt);
-+        if (ps5lm_ssd::indexed(prompt.checkpoints)) {
-+            SRV_INF("V11 restored index of %zu SSD checkpoints, payload reads deferred\n",prompt.checkpoints.size());
-+        }
++        ps5lm_ssd::prune_failed(prompt.checkpoints);
          if (!loaded_ckpts.empty()) {
              prompt.checkpoints = std::move(loaded_ckpts);
          }
-@@ -1400,7 +1418,7 @@ void server_prompt_cache::update() {
-                     evicted / (1024.0 * 1024.0));
-             remove_disk_file(*it);
-             states.erase(it);
--            cur_disk = cur_disk >= evicted ? cur_disk - evicted : 0;
-+            cur_disk = disk_size();
-         }
-     }
- 
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index af1fe8e..52a9006 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -2,6 +2,7 @@
  
  #include "server-common.h"
- #include "server-task.h"
+ #include "server-disk-io.h"
 +#include "ps5lm-ssd.hpp"
+ #include "server-task.h"
+ #include "ggml-backend.h"
  
- #include <filesystem>
- #include <list>
-@@ -123,6 +124,8 @@ struct server_prompt_cache {
+@@ -479,6 +480,8 @@
      size_t limit_disk_size = 0;
      bool   disk_disabled = true;
      uint64_t next_disk_id = 1;

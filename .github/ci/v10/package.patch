@@ -58,11 +58,11 @@
                 "-c", std::to_string(p.ctx), "-fa", "on", "-ctk", p.kv_type, "-ctv", p.kv_type,
                 "-b", std::to_string(causal_vision ? kVisionImageCap : std::max<uint32_t>(256, p.ubatch)),
                 "-ub", std::to_string(p.ubatch), "-np", "1",
--               // One prompt checkpoint and no RAM cache: llama-server's defaults
-+               // Two pinned checkpoints and no RAM cache: llama-server's defaults
+-               // One prompt checkpoint and bounded/no RAM cache: llama-server's defaults
++               // Two pinned checkpoints and bounded/no RAM cache: llama-server's defaults
                 // (32 checkpoints, 8 GiB) are for a PC, and the CPU shares this pool.
--               "-ctxcp", "1", "-cram", "0",
-+               "-ctxcp", "2", "-cram", "0",
+-               "-ctxcp", "1", "-cram", std::to_string(cram_mib),
++               "-ctxcp", "2", "-cram", std::to_string(cram_mib),
                 "--host", "0.0.0.0", "--port", "8081" };
      if (disk_enabled) {
          p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });

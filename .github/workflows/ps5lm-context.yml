@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V16 - Isolated checkpoint writes and bounded rollback
+name: PS5LM PPSA99575 V17 - Disk Cache v2 and foreground chat priority
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -41,9 +41,9 @@ jobs:
         run: |
           git init ps5lm
           cd ps5lm
-          git fetch --depth=1 https://github.com/cobanov/PS5LM.git 95dc512fc3b469341e8f42e72203ec0df78b08b1
+          git fetch --depth=1 https://github.com/cobanov/PS5LM.git 96efdab0b15c9d568fd5d6ac7c81154b69935086
           git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "95dc512fc3b469341e8f42e72203ec0df78b08b1"
+          test "$(git rev-parse HEAD)" = "96efdab0b15c9d568fd5d6ac7c81154b69935086"
       - name: Pinned llama.cpp and UI sources
         run: |
           # Container root differs from the runner owner. Trust only this checkout,
@@ -80,11 +80,10 @@ jobs:
           up=https://github.com/cobanov/PS5LM.git
           plan=830ad75abdd7808ac2ef15958fce33bd72ae311e
           base=dc46c95999e7a263bfaed2b31854f519547d40c3
-          state=41205dbda952551f7b9788c9e3db4fcadf92d0b5
-          prefix=6ae06b85b5d8800d5eb18588f45f262477986c7b
+          prefix=870384b91dced6a57052cab9a73b6f8b3f90a224
           iq=519c5c1bf00cecadd8aa62444dc75ecdf4fbad60
           warm=8edfef5ed7dadd4105a186da5bbea14a3ff8cb9e
-          git fetch --no-tags --depth=1 "$up" "$base" "$plan" "$state" "$prefix" "$iq" "$warm"
+          git fetch --no-tags --depth=1 "$up" "$base" "$plan" "$prefix" "$iq" "$warm"
           git diff "$base" "$plan" -- ps5/app/main.cpp ps5/app/model_plan{.cpp,.hpp,_test.cpp} | git apply -
           c++ -std=c++17 -O1 ps5/app/model_plan{_test,}.cpp -o /tmp/check-plan
           /tmp/check-plan
@@ -97,9 +96,18 @@ jobs:
               done
           }
           extract "$plan" 0046
-          extract "$state" 0094
+          test -s patches/0094-hybrid-idx-compact-state.patch
           extract "$prefix" '009[5-9]|010[1-7]'
           extract "$iq" 0109
+          python3 - <<'PY'
+          from pathlib import Path
+          p, = Path("patches").glob("0109-*.patch")
+          old = '@@ -1,5 +1,9 @@\n #include "ggml-vulkan-common.h"\n'
+          new = '@@ -1,8 +1,12 @@\n #include "ggml-vulkan-common.h"\n #include "ggml-vulkan-uma.h"\n #include <atomic>\n #include <chrono>\n'
+          text = p.read_text()
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, new))
+          PY
           git diff HEAD "$warm" -- ps5/app/main.cpp | git apply -
           python3 - <<'PY'
           from pathlib import Path
@@ -730,6 +738,9 @@ jobs:
       - name: Check V16 isolated checkpoint I/O, cancellation and rollback
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v16/check.sh"
+      - name: Check V17 disk cache, paired rewind and foreground scheduling
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v17/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -769,11 +780,11 @@ jobs:
           assert not config.exists() or (config.is_dir() and not any(config.iterdir()))
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-V16.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-V17.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   if p != config:
                       z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-V16.zip') as z:
+          with ZipFile('PS5LM-V17.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert not any(n.startswith('PPSA99575/config/') for n in z.namelist())
@@ -783,8 +794,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-PPSA99575-V16
+          name: PS5LM-PPSA99575-V17
           path: |
-            ps5lm/PS5LM-V16.zip
+            ps5lm/PS5LM-V17.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
