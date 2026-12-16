@@ -1,0 +1,22 @@
+Swift-Qwen4-35B-A3B-Abliterated v2, IQ2_S (independent GGUF conversion)
+Derived from Qwen/Qwen4-35B-A3B, copyright 2026 Alibaba Cloud, under Apache 2.0.
+Swift post-training by UkisAI and BF16 modifications by andrewting.
+Source, license and evaluation notes
+https://huggingface.co/Qwen/Qwen4-35B-A3B
+https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/tree/660ec6cb76afef682697c24d03c331ee2d9c0d05/IQ2_S
+https://huggingface.co/andrewting/Swift-Qwen4-35B-A3B-Abliterated/tree/2e050aed36a45369c7b7b7d54f4fdb84606e24b6
+https://huggingface.co/mradermacher/Swift-Qwen4-35B-A3B-i1-GGUF/tree/ecc3a3b4ebf26a01ec7c05b3ee38e7da8753190d
+
+Modifications in this conversion
+The first GGUF contains 90 updated output projections from the v2 BF16 weights.
+They were encoded directly into the UkisAI IQ2_S tensor layout using llama.cpp
+b13269, with the original Swift importance matrix from mradermacher for the
+attention, shared and routed expert projections. The rest of the original UkisAI GGUF
+payload was retained, including the MTP head. The second file (PLE) is an
+unmodified copy with a matching filename. The license is in LICENSE.
+See audit.json for digests and sampled alignment checks. These are conversion
+checks. Application-level tool use and code quality require separate testing.
+
+Keep both GGUF files together in a fresh directory. Open 00001-of-00002.
+Use a fresh KV cache and checkpoints when switching models. Retain the old pair
+separately for rollback. Use a llama.cpp build with qwen4exp support.
