@@ -1,4 +1,4 @@
-name: Swift v2 - GGUF first shards
+name: Swift v2 - Q2_K_XL first GGUF
 on:
   push:
     branches: [ci/swift-first-shards]
@@ -12,7 +12,7 @@ jobs:
   primary:
     name: ${{ matrix.quant }} - first GGUF only
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -22,11 +22,6 @@ jobs:
             source_id: '16995342902'
             bytes: 16161538016
             sha: '6d0180d9aaa58d45e02812fbe0d8dbf6a4a0da922eafc7e691f5530e84ca4c2a'
-          - quant: IQ2_S
-            source_run: '49789606702'
-            source_id: '16996838152'
-            bytes: 14020075488
-            sha: '3c9904f4b51fe6df328a21b0e5efce3d70caa2660b1c8cfd3f8061c7142d7554'
     env:
       FILE: Swift-Qwen4-35B-A3B-Abliterated-v2-${{ matrix.quant }}-00001-of-00002.gguf
     steps:
