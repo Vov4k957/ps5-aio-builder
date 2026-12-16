@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Apply only after the v14 baseline checks. Preserve the last packaged profile.
+# Apply only after the v14 baseline checks. Validate the new menu in v12 and pin its digest in v16.
 set -euo pipefail
 ci=$(cd "$(dirname "$0")" && pwd)
 llama="$PWD/third_party/llama.cpp"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-test "$(git hash-object "$ci/../v12/menu-defaults.json")" = 8434ce861cb3b7713381a5fee7647e6a488e4349
 cp "$ci/0116-v15.patch" patches/
 scripts/apply-patches.sh "$llama" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
 python3 - "$llama" "$tmp" "$ci" <<'PY'

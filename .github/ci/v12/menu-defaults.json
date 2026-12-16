@@ -1,7 +1,7 @@
 {
   "version": 1,
   "menu": {
-    "-c": "65536",
+    "-c": "98304",
     "--ctx-checkpoints": "16",
     "--checkpoint-min-step": "2048",
     "--cache-disk": "/data/PS5LM/disk-cache/",
@@ -18,7 +18,7 @@
     "-ub": "256",
     "-b": "auto",
     "--moe-stream": "on",
-    "--moe-cache-mib": "7168",
+    "--moe-cache-mib": "7680",
     "--spec-type": "draft-dflash2",
     "--spec-draft-n-max": "3",
     "-ngl": "999",

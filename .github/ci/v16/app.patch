@@ -1,0 +1,88 @@
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+index 7bb25f5..5da535e 100644
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -899,7 +899,7 @@ int main(int, char **) {
+         setenv(key.c_str(),line.c_str()+eq+1,1);
+         ps5lm::log_line("env %s\n",key.c_str());
+     }
+-    ps5lm13::log("boot version=15 ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    ps5lm13::log("boot version=16 ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
+     ps5lm::log_line("start\n");
+     // What the system gave the title, before the screen and the GPU take any
+     // of it: the pool size follows sce_sys/param.json.
+@@ -1181,7 +1181,7 @@ int main(int, char **) {
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V15 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V16 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+@@ -1212,7 +1212,7 @@ int main(int, char **) {
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V15 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V16 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
+diff --git a/ps5/app/prompt_cache_writer.cpp b/ps5/app/prompt_cache_writer.cpp
+index f7c84ac..b252ef8 100644
+--- a/ps5/app/prompt_cache_writer.cpp
++++ b/ps5/app/prompt_cache_writer.cpp
+@@ -12,6 +12,7 @@
+ #include <cstddef>
+ #include <cstring>
+ #include <mutex>
++#include <memory>
+ #include <string>
+ 
+ namespace {
+@@ -114,3 +115,44 @@ extern "C" int ps5lm_prompt_cache_write(int op, const char * path, const void *
+             return 1;
+     }
+ }
++
++// Each checkpoint owns its control and data sockets for the entire STOR.
++// Full-slot saves may overlap. Never borrow g_ftp or hold g_mu here.
++// op 0 = open (port on success, -1 if unavailable before STOR, 0 on error),
++// 1 = send, 2 = finish with 226, 3 = abort. Both terminal ops consume *handle.
++extern "C" int ps5lm_checkpoint_stream(void **handle, int op, const char *path,
++                                        const void *data, size_t size) noexcept {
++    if (!handle) return 0;
++    try {
++        std::string error;
++        if (op == 0) {
++            if (*handle || !path || !*path) return 0;
++            if (requires_title_posix_write(path)) return -1;
++            // Only use already running loopback services. A new connection
++            // also avoids reusing an idle, silently expired control socket.
++            for (int port : {ps5lm::kFtpsrvPort, ps5lm::kOwnFtpsrvPort}) {
++                auto ftp = std::make_unique<ps5lm::FtpWriter>("127.0.0.1", port);
++                ftp->set_timeout(6);
++                if (!ftp->connect(error)) continue;
++                if (!ftp->begin(path, 0, error)) return 0;
++                *handle = ftp.release();
++                return port;
++            }
++            return -1;
++        }
++        auto *ftp = static_cast<ps5lm::FtpWriter *>(*handle);
++        if (!ftp) return 0;
++        if (op == 1) return ftp->send(static_cast<const char *>(data), size, error) ? 1 : 0;
++        std::unique_ptr<ps5lm::FtpWriter> done(ftp);
++        *handle = nullptr;
++        // Close data now, including on cancellation. Drain the final
++        // reply before unlink so a slow STOR cannot recreate the temp file.
++        // Never send another chunk or publish an aborted transfer.
++        const bool acknowledged = done->end(error);
++        return (op == 3 || (op == 2 && acknowledged)) ? 1 : 0;
++    } catch (...) {
++        delete static_cast<ps5lm::FtpWriter *>(*handle);
++        *handle = nullptr;
++        return 0;
++    }
++}
