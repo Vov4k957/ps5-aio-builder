@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V14 - DFlash2 event reuse and prompt checkpoints
+name: PS5LM PPSA99575 V15 - SSD checkpoint scheduling and cache telemetry
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -724,6 +724,9 @@ jobs:
       - name: Check V14 event lifetime, failure responses, SSD pins and APR comparison
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v14/check.sh"
+      - name: Check V15 checkpoint scheduling, MoE, session KV and model metadata
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v15/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -763,11 +766,11 @@ jobs:
           assert not config.exists() or (config.is_dir() and not any(config.iterdir()))
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-V14.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-V15.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   if p != config:
                       z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-V14.zip') as z:
+          with ZipFile('PS5LM-V15.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert not any(n.startswith('PPSA99575/config/') for n in z.namelist())
@@ -777,8 +780,8 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-PPSA99575-V14
+          name: PS5LM-PPSA99575-V15
           path: |
-            ps5lm/PS5LM-V14.zip
+            ps5lm/PS5LM-V15.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error

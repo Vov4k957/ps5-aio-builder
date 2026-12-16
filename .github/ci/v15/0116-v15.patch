@@ -1,0 +1,770 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index 02d3840..fab7f1e 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -41,7 +41,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V14 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V15 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/ggml/include/ps5lm-v15.h b/ggml/include/ps5lm-v15.h
+new file mode 100644
+index 0000000..cecfae5
+--- /dev/null
++++ b/ggml/include/ps5lm-v15.h
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ps5lm-v13.h"
++
++namespace ps5lm15 {
++using ps5lm13::Count;
++using ps5lm13::U;
++using ps5lm13::log;
++using ps5lm13::us;
++
++// Sample at the start of a request, at its first sampled token and at release.
++// The PS5 profile has one slot. Never attribute a shared batch to one client.
++inline void add(Count & dst, U n) {
++    dst.fetch_add(n, std::memory_order_relaxed);
++}
++struct Counters {
++    Count routes{0}, route_hits{0}, probes{0}, hits{0}, misses{0}, evicted{0};
++    Count file_bytes{0}, file_us{0}, sync_submit_bytes{0}, pf_submit_bytes{0};
++    Count io_errors{0};
++    void plan(U n, U hot, U distinct, U hit, U miss, U victims) {
++        add(routes,n); add(route_hits,hot); add(probes,distinct);
++        add(hits,hit); add(misses,miss); add(evicted,victims);
++    }
++    void read(U bytes, U elapsed) {
++        add(file_bytes,bytes); add(file_us,elapsed);
++    }
++};
++inline Counters & counters() { static Counters c; return c; }
++
++struct Counts {
++    U routes, route_hits, probes, hits, misses, evicted;
++    U bytes, elapsed, sync_bytes, pf_bytes, errors;
++    U pf_hit, pf_miss, sync_wait, pf_wait, drain;
++    static Counts sample() {
++        auto & c=counters();
++        auto & a=ps5lm13::apr();
++        return {c.routes,c.route_hits,c.probes,c.hits,c.misses,c.evicted,
++                c.file_bytes,c.file_us,c.sync_submit_bytes,c.pf_submit_bytes,c.io_errors,
++                a.hit,a.miss,a.wait,a.pf_wait,a.drain};
++    }
++    Counts since(const Counts & b) const {
++        return {routes-b.routes,route_hits-b.route_hits,probes-b.probes,
++                hits-b.hits,misses-b.misses,evicted-b.evicted,bytes-b.bytes,elapsed-b.elapsed,
++                sync_bytes-b.sync_bytes,pf_bytes-b.pf_bytes,errors-b.errors,
++                pf_hit-b.pf_hit,pf_miss-b.pf_miss,sync_wait-b.sync_wait,pf_wait-b.pf_wait,drain-b.drain};
++    }
++    bool valid() const {
++        return probes==hits+misses && evicted<=misses && route_hits<=routes &&
++               hits<=route_hits && misses<=routes-route_hits;
++    }
++};
++struct Percent {
++    char value[24]{};
++    Percent(U n,U total) {
++        if (total) std::snprintf(value,sizeof(value),"%.2f",100.0*double(n)/double(total));
++        else std::snprintf(value,sizeof(value),"n/a");
++    }
++};
++struct Request {
++    Counts base{};
++    U started=0, first=0, wait_us=0, skips=0, writer_joins=0, wait_max=0;
++    bool single=false, cancelled=false;
++    void begin(bool one_slot) {
++        *this=Request{};
++        single=one_slot;
++        started=us();
++        base=Counts::sample();
++    }
++    void skipped(int id,int64_t n,bool prompt) {
++        ++skips;
++        if (skips<=2 || (skips & (skips-1))==0)
++            log("skip task=%d n=%lld reason=writer_busy prompt=%d total=%llu",
++                 id,(long long)n,int(prompt),skips);
++    }
++    void joined(U wait) {
++        ++writer_joins; wait_us+=wait; wait_max=std::max(wait_max,wait);
++    }
++    void phase(int id,const char * name) {
++        if (!single) return;
++        const Counts now=Counts::sample(), d=now.since(base);
++        base=now;
++        // A probe is one unique expert in one layer plan. Routes also count
++        // repeated assignments in the batch against the pre-plan residency.
++        log("moe task=%d phase=%s probes=%llu hit=%llu miss=%llu hit_pct=%s evicted=%llu routes=%llu route_hit=%llu route_miss=%llu route_hit_pct=%s valid=%d",
++            id,name,d.probes,d.hits,d.misses,Percent(d.hits,d.probes).value,d.evicted,
++            d.routes,d.route_hits,d.routes-d.route_hits,Percent(d.route_hits,d.routes).value,int(d.valid()));
++        log("storage task=%d phase=%s expert_req_B=%llu expert_read_us=%llu apr_sync_submit_B=%llu apr_pf_submit_B=%llu pf_hit=%llu pf_miss=%llu pf_hit_pct=%s sync_wait_us=%llu pf_wait_us=%llu drain_us=%llu apr_errors=%llu",
++            id,name,d.bytes,d.elapsed,d.sync_bytes,d.pf_bytes,d.pf_hit,d.pf_miss,
++            Percent(d.pf_hit,d.pf_hit+d.pf_miss).value,d.sync_wait,d.pf_wait,d.drain,d.errors);
++    }
++    void generated(int id) {
++        if (!started || first) return;
++        first=us();
++        phase(id,"prefill");
++    }
++    void finish(int id, U queued, bool aborted) {
++        if (!started) return;
++        const U now=us();
++        phase(id,first?"decode":"prefill");
++        log("request_end task=%d aborted=%d cancelled=%d first=%d ttft_us=%llu runtime_us=%llu queue_us=%llu wait_us=%llu max_wait_us=%llu joins=%llu skipped=%llu shared_batch=%d",
++            id,int(aborted),int(cancelled),int(first!=0),first?first-started:0ULL,now-started,
++            queued && queued<=started?started-queued:0ULL,wait_us,wait_max,writer_joins,skips,int(!single));
++        started=0;
++    }
++};
++} // namespace ps5lm15
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f230c8b..28039b2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1,4 +1,4 @@
+-#include "ps5lm-v13.h"
++#include "ps5lm-v15.h"
+ #include "llama-model.h"
+ 
+ #include "llama-arch.h"
+@@ -2113,7 +2113,9 @@ struct ps5_apr_engine {
+             pf_cur     = next;
+             pf_submits++;
+             ps5lm13::apr().submits.fetch_add(1,std::memory_order_relaxed);
++            ps5lm15::add(ps5lm15::counters().pf_submit_bytes,used);
+         } else {
++            ps5lm15::add(ps5lm15::counters().io_errors,1);
+             bk.slots.clear();
+         }
+     }
+@@ -2134,6 +2136,7 @@ struct ps5_apr_engine {
+         if (!rc13 && w.end>w.beg) {
+             const auto &last13=chunks_tmp[w.end-1];
+             sync_used13(bank,last13.buf_off+last13.a_len);
++            ps5lm15::add(ps5lm15::counters().sync_submit_bytes,last13.buf_off+last13.a_len);
+         }
+         return rc13;
+     }
+@@ -2163,6 +2166,7 @@ struct ps5_apr_engine {
+             if (rc != 0) {
+                 pf_banks[b].valid = false;
+                 pf_used13(b,0);
++                ps5lm15::add(ps5lm15::counters().io_errors,1);
+                 bank_ok[b] = false;
+             }
+         }
+@@ -2181,6 +2185,11 @@ struct ps5_apr_engine {
+                 pf_hit_bytes += r.size;
+                 ps5lm13::apr().bytes.fetch_add(r.size,std::memory_order_relaxed);
+             } else {
++                // A failed prefetch is a real miss even when the fallback succeeds.
++                ++pf_miss_ranges;
++                pf_miss_bytes+=r.size;
++                ps5lm13::apr().miss.fetch_add(1,std::memory_order_relaxed);
++                ps5lm13::apr().bytes.fetch_add(r.size,std::memory_order_relaxed);
+                 files[r.file]->read_at(r.offs, r.dst, r.size);
+             }
+         }
+@@ -2425,6 +2434,7 @@ struct ps5_apr_engine {
+                     pf_submitted = true;
+                 }
+ 
++                if (rc) ps5lm15::add(ps5lm15::counters().io_errors,1);
+                 finish_wave_copy_locked(wi, cur_bank, rc, files);
+                 sync_used13(cur_bank,0);
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 3281f5e..c752b3c 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,4 @@
+-#include "ps5lm-v13.h"
++#include "ps5lm-v15.h"
+ #include "llama-moe-cache.h"
+ 
+ #include "llama-ext.h"
+@@ -241,9 +241,11 @@ struct moe_cache_lru {
+             std::fill(seen.begin(), seen.end(), 0);
+             seen_gen = 1;
+         }
++        size_t route_hits15=0, evictions15=0;
+         uniq.clear();
+         for (size_t i = 0; i < n_ids; ++i) {
+             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
++            route_hits15 += slot_map[il][ids[i]] < n_slots;
+             if (seen[ids[i]] != seen_gen) {
+                 seen[ids[i]] = seen_gen;
+                 uniq.push_back(ids[i]);
+@@ -327,6 +329,7 @@ struct moe_cache_lru {
+         for (int32_t e : misses) {
+             const int32_t s = victim(il);
+             if (key_of[s] >= 0) {
++                ++evictions15;
+                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+             } else {
+                 n_filled++;
+@@ -346,6 +349,10 @@ struct moe_cache_lru {
+         if (!is_prefill) {
+             clock[il] += n_tokens;
+         }
++        // Count only completed LRU plans. Phase 2 of APR overlap reuses
++        // the plan and must not double count a lookup or a replacement.
++        ps5lm15::counters().plan(n_ids, route_hits15, uniq.size(), n_hit,
++                                 fills.size()+cpu.size(), evictions15);
+         return true;
+     }
+ };
+@@ -1540,6 +1547,7 @@ struct llama_moe_cache::impl {
+                 stats_file.calls  += 1;
+                 stats_file.ranges += ovl.n_ranges;
+                 stats_file.bytes  += ovl.bytes;
++                ps5lm15::counters().read(ovl.bytes,dt_us);
+             } else if (ovl.used_shadow_pf) {
+                 if (!split_a_shadow1 && p1_ptr != nullptr) { model.prefetch_ranges(p1_ptr, p1_n); }
+                 if (!split_a_shadow2 && p2_ptr != nullptr) { model.prefetch_ranges(p2_ptr, p2_n); }
+@@ -2278,6 +2286,7 @@ struct llama_moe_cache::impl {
+                 stats_file.calls  += 1;
+                 stats_file.ranges += reqs.size();
+                 stats_file.bytes  += bytes;
++                ps5lm15::counters().read(bytes,dt_us);
+                 reqs.clear();
+             }
+             return bytes;
+@@ -2300,7 +2309,9 @@ struct llama_moe_cache::impl {
+                 // the slot map already counts on these experts
+                 GGML_ABORT("failed to read the experts of layer %d from the model file (--moe-stream): %s", il, err.what());
+             }
+-            stats_file.t_us   += ggml_time_us() - t_start_us;
++            const auto dt15=ggml_time_us()-t_start_us;
++            stats_file.t_us += dt15;
++            ps5lm15::counters().read(used,dt15);
+             prof.t_read += ggml_time_us() - t_start_us;
+             const int64_t t_up0 = ggml_time_us();
+             stats_file.calls  += 1;
+diff --git a/tools/server/ps5lm-session.hpp b/tools/server/ps5lm-session.hpp
+new file mode 100644
+index 0000000..7c14235
+--- /dev/null
++++ b/tools/server/ps5lm-session.hpp
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ps5lm-v15.h"
++#include <mutex>
++#include <string_view>
++
++namespace ps5lm15 {
++// Never store or print client identifiers. Qwen Code 0.30.2 can supply
++// X-PS5LM-Session via the per-model customHeaders session_id placeholder.
++template<class Headers> U session_key(const Headers & headers) {
++    constexpr std::string_view key="x-ps5lm-session";
++    for (const auto & item:headers) {
++        if (item.first.size()!=key.size()) continue;
++        size_t i=0;
++        for (;i<key.size();++i) {
++            char c=item.first[i];
++            if (c>='A' && c<='Z') c=char(c+32);
++            if (c!=key[i]) break;
++        }
++        if (i!=key.size()) continue;
++        if (item.second.empty() || item.second.size()>128) return 0;
++        U h=14695981039346656037ULL ^ ps5lm13::stats().run;
++        for (unsigned char c:item.second) {
++            if (c<33 || c>126 || c=='$' || c=='{' || c=='}') return 0;
++            h=(h^c)*1099511628211ULL;
++        }
++        return h?h:1;
++    }
++    return 0;
++}
++struct KV {
++    U cached=0, evaluated=0, requests=0;
++    void record(U c,U e) { cached+=c; evaluated+=e; ++requests; }
++    U total() const { return cached+evaluated; }
++    template<class Json> Json format() const {
++        Json obj={{"cached",cached},{"evaluated",evaluated},{"requests",requests},{"reuse_pct",nullptr}};
++        if (total()) obj["reuse_pct"]=100.0*double(cached)/double(total());
++        else obj["status"]="нет данных";
++        return obj;
++    }
++};
++struct Ledger {
++    struct Row { U key=0,stamp=0,number=0; KV counts; };
++    // Small LRU, no unbounded growth or client data in logs.
++    Row rows[64]{};
++    KV run{};
++    U next=0;
++    std::mutex guard;
++    Row record(U key, U cached, U evaluated) {
++        std::lock_guard<std::mutex> hold(guard);
++        run.record(cached,evaluated);
++        if (!key) return {0,0,0,run};
++        Row * target=rows;
++        for (auto & row:rows) {
++            if (row.key==key) { target=&row; break; }
++            if (row.stamp<target->stamp) target=&row;
++        }
++        if (target->key!=key) *target=Row{key,0,++next,{}};
++        target->stamp=run.requests;
++        target->counts.record(cached,evaluated);
++        return *target;
++    }
++    KV lookup(U key) {
++        std::lock_guard<std::mutex> hold(guard);
++        if (!key) return run;
++        for (const auto & row:rows) if (row.key==key) return row.counts;
++        return {};
++    }
++    void report(int task,U key,int64_t cached,int64_t evaluated) {
++        const U c=cached>0 ? U(cached):0, e=evaluated>0 ? U(evaluated):0;
++        const auto row=record(key,c,e);
++        const auto & t=row.counts;
++        log("kv task=%d scope=%s session=%llu cached=%llu evaluated=%llu sum_cached=%llu sum_evaluated=%llu reuse_pct=%s requests=%llu",
++            task,key?"session":"run",row.number,c,e,t.cached,t.evaluated,
++            t.total()?Percent(t.cached,t.total()).value:"нет данных",t.requests);
++    }
++};
++inline Ledger & ledger() { static Ledger instance; return instance; }
++} // namespace ps5lm15
+diff --git a/tools/server/ps5lm-ssd.hpp b/tools/server/ps5lm-ssd.hpp
+index ef4006e..f8562c1 100644
+--- a/tools/server/ps5lm-ssd.hpp
++++ b/tools/server/ps5lm-ssd.hpp
+@@ -10,6 +10,7 @@
+ #include <cerrno>
+ #include <list>
+ #include <chrono>
++#include <time.h>
+ #include <iterator>
+ #include <memory>
+ #include <string>
+@@ -49,19 +50,62 @@ inline uint64_t checksum(uint64_t h, const unsigned char *p, size_t n) {
+     for (size_t i=0;i<n;++i) h = (h ^ p[i]) * UINT64_C(1099511628211);
+     return h;
+ }
+-struct Times14 { ps5lm13::U io=0,checksum=0; };
++// Negative denotes unavailable. Process CPU time is not a substitute.
++inline int64_t thread_cpu15() {
++#if defined(CLOCK_THREAD_CPUTIME_ID) && !defined(_WIN32)
++    struct timespec ts{};
++    if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)==0)
++        return int64_t(ts.tv_sec)*1000000+ts.tv_nsec/1000;
++#endif
++    return -1;
++}
++struct Times14 {
++    ps5lm13::U io=0,checksum=0,bytes=0,chunks=0,max_io=0,max_hash=0;
++};
++constexpr size_t chunk15=1024u*1024u;
+ template<class V> bool transfer(FILE *f,V &v,bool reading,uint64_t &hash,Times14 & times) {
+-    if (v.empty()) return true;
+-    const auto t=ps5lm13::us();
+-    const auto n=reading ? std::fread(v.data(),1,v.size(),f) : std::fwrite(v.data(),1,v.size(),f);
+-    const auto mid=ps5lm13::us();
+-    times.io+=mid-t;
+-    if (n!=v.size()) return false;
+-    hash=checksum(hash,v.data(),v.size());
+-    times.checksum+=ps5lm13::us()-mid;
++    for (size_t off=0;off<v.size();) {
++        const auto count=std::min(chunk15,v.size()-off);
++        const auto t=ps5lm13::us();
++        auto *data=v.data()+off;
++        const auto n=reading ? std::fread(data,1,count,f) : std::fwrite(data,1,count,f);
++        const auto mid=ps5lm13::us();
++        ++times.chunks;
++        times.bytes+=n;
++        times.io+=mid-t;
++        times.max_io=std::max(times.max_io,mid-t);
++        if (n!=count) return false;
++        hash=checksum(hash,data,count);
++        const auto d=ps5lm13::us()-mid;
++        times.checksum+=d;
++        times.max_hash=std::max(times.max_hash,d);
++        off+=count;
++    }
+     return true;
+ }
++inline bool optional_pin15(int64_t at,int64_t resume,int64_t tail,int64_t system,
++                           int64_t anchor,int64_t user) {
++    return at>0 && at<tail && at!=resume && at!=system && at!=anchor && at!=user;
++}
++inline bool fits15(uint64_t a,uint64_t b,uint64_t c,uint64_t cap) {
++    return a<=cap && b<=cap-a && c<=cap-a-b;
++}
++// A sys-cache file with another fingerprint belongs to a different
++// profile. Never read or remove its payload as part of this scan.
++enum class SysCheck { accept, foreign, malformed, oversized };
++template<class H> SysCheck check_header15(const H & h,uint64_t fp,size_t limit,size_t anchor_limit) {
++    if (h.fp!=fp) return SysCheck::foreign;
++    if (h.n_tokens==0 || h.n_tokens>(1u<<20) || !h.size_tgt || (h.flags & ~7u) ||
++        ((h.flags & 1u)!=0)!=(h.size_dft!=0) ||
++        ((h.flags & 4u)!=0)!=(h.size_spec!=0)) return SysCheck::malformed;
++    const auto cap=limit?uint64_t(limit):uint64_t(SIZE_MAX);
++    if (!fits15(h.size_tgt,h.size_dft,h.size_spec,cap) ||
++        ((h.flags&2u) && anchor_limit && !fits15(h.size_tgt,h.size_dft,h.size_spec,anchor_limit)))
++        return SysCheck::oversized;
++    return SysCheck::accept;
++}
+ template<class C> bool io(const std::shared_ptr<Ticket>& t,C &c,bool read,const char *& why) {
++    const auto start_cpu15=thread_cpu15();
+     std::string path=read?t->path:t->path+".part";
+     FILE *f=std::fopen(path.c_str(),read?"rb":"wb");
+     if (!f) {why="open"; return false;}
+@@ -81,8 +125,12 @@ template<class C> bool io(const std::shared_ptr<Ticket>& t,C &c,bool read,const
+         if (failure) std::remove(path.c_str());
+         else t->hash=h;
+     }
+-    ps5lm13::log("disk task=%d n=%lld read=%d io_us=%llu checksum_us=%llu close_publish_us=%llu",
+-        t->task13,t->n13,int(read),times.io,times.checksum,ps5lm13::us()-closing);
++    const auto publish_us15=ps5lm13::us()-closing;
++    const auto end_cpu15=thread_cpu15();
++    const auto cpu15=start_cpu15>=0 && end_cpu15>=start_cpu15 ? end_cpu15-start_cpu15 : -1;
++    ps5lm13::log("disk task=%d n=%lld read=%d io_us=%llu checksum_us=%llu close_publish_us=%llu chunks=%llu chunk_B=%zu transferred_B=%llu max_io_us=%llu max_hash_us=%llu thread_cpu_us=%lld result=%s",
++        t->task13,t->n13,int(read),times.io,times.checksum,publish_us15,
++        times.chunks,chunk15,times.bytes,times.max_io,times.max_hash,(long long)cpu15,failure?failure:"ok");
+     why=failure?failure:"ok";
+     return !failure;
+ }
+@@ -112,6 +160,16 @@ template<class C> struct ReadScratch {
+ struct Writer {
+     std::shared_ptr<std::atomic<size_t>> meter=std::make_shared<std::atomic<size_t>>(0);
+     std::thread worker;
++    // Server thread owns this weak reference. The worker only updates
++    // Ticket::state, after dropping its large buffer and publishing the file.
++    std::weak_ptr<Ticket> active;
++    bool busy() const {
++        const auto current=active.lock();
++        return current && current->state.load(std::memory_order_acquire)==0;
++    }
++    bool skip(bool optional,bool pin,bool system) const {
++        return optional && !pin && !system && busy();
++    }
+     void finish(){ if(worker.joinable())worker.join(); }
+     ~Writer(){ finish(); }
+     size_t bytes() const {return meter->load();}
+@@ -149,6 +207,7 @@ struct Writer {
+                     t->task13,t->n13,int(ok),t->bytes(),why,ps5lm13::us()-started);
+                 if (!ok) std::fprintf(stderr,"PS5LM V11 checkpoint write failed: %s\n", t->path.c_str());
+             };
++            active=t;
+             try { worker=std::thread(run); } catch (...) { run(); }
+             return t->state.load()>=0;
+         } catch (...) { return false; }
+@@ -163,6 +222,9 @@ struct Writer {
+                 task,t->task13,t->n13,int(ok),why,ps5lm13::us()-start);
+         };
+         if (t->state.load()!=1) {report(false,"unpublished");return {};}
++        if (!t->sizes[0] || !fits15(t->sizes[0],t->sizes[1],t->sizes[2],SIZE_MAX)) {
++            t->state.store(-1); report(false,"size"); return {};
++        }
+         try {
+             auto temp=scratch?scratch->acquire():std::make_shared<C>();
+             temp->n_tokens=index->n_tokens; temp->id_task=index->id_task;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 871c5e4..3185529 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,6 +1,7 @@
+ #include "ps5lm-v13.h"
+ #include "server-context.h"
+ #include "ps5lm-pair.hpp"
++#include "ps5lm-session.hpp"
+ // N is a count: removing [N, end) at a compact pool boundary only needs
+ // complete pooled keys. Raw keys for incomplete groups expire in the ring.
+ #include <algorithm>
+@@ -579,6 +580,7 @@ struct server_batch {
+ struct server_slot {
+     int id;
+     ps5lm13::Window diag13;
++    ps5lm15::Request perf15;
+     ps5lm13::HintTrial trial14;
+     ps5lm_ssd::Pending<common_prompt_checkpoint> pending13;
+     bool aborted13=false, checked13=false;
+@@ -1017,6 +1019,11 @@ struct server_slot {
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
+             if (task->type == SERVER_TASK_TYPE_COMPLETION) {
++                if (perf15.started) {
++                    perf15.finish(task->id,task->queued13,aborted13);
++                    // stats are reset below. Never include generated tokens or draft verification.
++                    ps5lm15::ledger().report(task->id,task->session15,stats.n_prompt_cached,stats.n_prompt_processed);
++                }
+                 if (ctx_dft) SLT_INF(*this,"PS5TRACE draft task=%d proposed=%d accepted=%d rounds=%d\n",
+                        task->id,(int)stats.n_draft_tokens,(int)stats.n_draft_accepted,(int)stats.n_draft_verif_steps);
+                 SLT_INF(*this, "PS5TRACE end task=%d cached=%lld evaluated=%lld generated=%lld truncated=%d\n",
+@@ -2676,6 +2683,7 @@ private:
+         slot.trial14={};
+         if (slot.task->type==SERVER_TASK_TYPE_COMPLETION) {
+             slot.diag13.begin(0);
++            slot.perf15.begin(slots.size()==1);
+             ps5lm13::stats().task=slot.task->id;
+             ps5lm13::stats().progress=0;
+             ps5lm13::log("launch task=%d slot=%d wait_ms=%llu paired=%d",slot.task->id,slot.id,
+@@ -3413,11 +3421,12 @@ private:
+ 
+     using ref11 = std::shared_ptr<const common_prompt_checkpoint>;
+     using Scratch13=ps5lm_ssd::ReadScratch<common_prompt_checkpoint>;
+-    ref11 open_point11(const ref11 &cp, int task12, Scratch13 &scratch) const {
++    ref11 open_point11(const ref11 &cp, int task12, Scratch13 &scratch, ps5lm15::Request * perf=nullptr) const {
+         if (!cp || !cp->ssd11) return cp;
+         const auto t_wait=ggml_time_us();
+         prompt_cache->writer11.finish();
+         const auto start=ggml_time_us();
++        if (perf) perf->joined(start-t_wait);
+         SRV_INF("PS5TRACE writer task=%d before=read source_task=%d wait_ms=%.3f\n",task12,cp->id_task,(start-t_wait)/1000.0);
+         auto temp=prompt_cache->writer11.read(cp,task12,&scratch);
+         if (temp) {
+@@ -3430,13 +3439,20 @@ private:
+     }
+ 
+     // n_tokens_cur is the number of tokens just added to the batch for this slot.
+-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false, bool prompt_pin14 = false) {
++    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false, bool prompt_pin14 = false, bool optional15 = false) {
+         const int id_task = slot.task->id;
+ 
+         const bool disk11=disk_points11();
+         if (disk11) {
++            // Never wait or allocate another payload for an interior point.
++            // Required boundaries still drain and commit in the original order.
++            if (prompt_cache->writer11.skip(optional15,pinned,sys_boundary)) {
++                slot.perf15.skipped(id_task,int64_t(slot.prompt.n_tokens())-n_tokens_cur,prompt_pin14);
++                return;
++            }
+             const auto t_wait=ggml_time_us();
+             prompt_cache->writer11.finish();
++            slot.perf15.joined(ggml_time_us()-t_wait);
+             SLT_INF(slot,"PS5TRACE writer task=%d before=capture wait_ms=%.3f\n",id_task,(ggml_time_us()-t_wait)/1000.0);
+             // The one writer has released its payload. Commit the last
+             // forward pin before deciding what may be evicted next.
+@@ -3569,6 +3585,7 @@ private:
+                     std::any_of(points11.begin(),points11.end(),same)) {
+                 const auto wait=ggml_time_us();
+                 prompt_cache->writer11.finish();
++                slot.perf15.joined(ggml_time_us()-wait);
+                 SLT_INF(slot,"PS5TRACE writer task=%d before=replace wait_ms=%.3f\n",id_task,(ggml_time_us()-wait)/1000.0);
+                 if (cur.ssd11->state.load()!=1) return;
+                 points11.remove_if(same);
+@@ -3986,7 +4003,11 @@ private:
+                     // release slot linked with the task id
+                     for (auto & slot : slots) {
+                         if (slot.task && slot.task->id == task.id_target) {
+-                            ps5lm13::log("cancel task=%d stage=active gen=%lld",task.id_target,(long long)slot.stats.n_gen);
++                            ps5lm13::log("cancel task=%d stage=active gen=%lld cached=%lld eval=%lld elapsed_us=%llu writer_busy=%d",
++                                task.id_target,(long long)slot.stats.n_gen,(long long)slot.stats.n_prompt_cached,
++                                (long long)slot.stats.n_prompt_processed,slot.perf15.started?ps5lm13::us()-slot.perf15.started:0ULL,
++                                int(disk_points11() && prompt_cache->writer11.busy()));
++                            slot.perf15.cancelled=true;
+                             slot.release();
+                             break;
+                         }
+@@ -4996,7 +5017,7 @@ private:
+                         slot.prompt.tokens.pos_next()==here &&
+                         llama_memory_seq_pos_min(mem,slot.id)==here-1 &&
+                         llama_memory_seq_pos_max(mem,slot.id)==here-1) {
+-                        create_checkpoint(slot,0,(llama_pos)(here-1),(llama_pos)(here-1));
++                        create_checkpoint(slot,0,(llama_pos)(here-1),(llama_pos)(here-1),false,false,false,true);
+                     }
+                 }
+             }
+@@ -5288,7 +5309,7 @@ private:
+                                 Scratch13 scratch;
+                                 ref11 read11;
+                                 while (reuse.ckpt) {
+-                                    read11=open_point11(reuse.ckpt,slot.task->id,scratch);
++                                    read11=open_point11(reuse.ckpt,slot.task->id,scratch,&slot.perf15);
+                                     if (read11 && (!paired12() ||
+                                           (read11->n_tokens==reuse.n_past && restore_pair12(*read11,slot,false)))) break;
+                                     if (read11 && read11->n_tokens!=reuse.n_past)
+@@ -5548,7 +5569,7 @@ private:
+                                     points.pop_back();
+                                     continue;
+                                 }
+-                                auto read11=open_point11(points.back(),slot.task->id,scratch);
++                                auto read11=open_point11(points.back(),slot.task->id,scratch,&slot.perf15);
+                                 if (!read11) { points.pop_back(); continue; }
+                                 const auto & cp = *read11;
+                                 if (n > 0 && n <= p0 && n < (int64_t)slot.task->n_tokens() &&
+@@ -5685,7 +5706,8 @@ private:
+                                     while (!disk_points11() && points.size() >= 2) {
+                                         points.pop_back();
+                                     }
+-                                    create_checkpoint(slot, 0, lo, hi, false, false, true);
++                                    create_checkpoint(slot, 0, lo, hi, false, false, true,
++                                        ps5lm_ssd::optional_pin15(here,slot.resume11,tail9,sys13,slot.anchor_pos,user13));
+                                 }
+                                 SLT_WRN(slot, "V11 pin %s n=%d reused=%d count=%zu stride=%u origin=%d\n",
+                                     role, (int)here, (int)existing, points.size(), (unsigned)stride10, (int)origin10);
+@@ -5939,7 +5961,9 @@ private:
+                         // both pinned checkpoints are worth keeping on disk: the boundary for a
+                         // new conversation with the same system, the one before it as the fallback
+                         // when the date or the <env> block changed
+-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, sys_ckpt, sys_ckpt);
++                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, sys_ckpt, sys_ckpt, false,
++                            !is_last_user_message && !near_prompt_end && !is_anchor && !slot.prompt.checkpoints.empty()
++                            && n_tokens_start>slot.resume11 && n_tokens_start<total9);
+                     }
+                 }
+ 
+@@ -6434,6 +6458,7 @@ private:
+             slot.stats.n_gen += 1;
+ 
+             if (slot.stats.n_gen == 1) {
++                slot.perf15.generated(slot.task->id);
+                 ps5lm13::log("first task=%d slot=%d cached=%lld eval=%lld prefill_ms=%llu",
+                     slot.task->id,slot.id,(long long)slot.stats.n_prompt_cached,(long long)slot.stats.n_prompt_processed,
+                     slot.diag13.start?(ps5lm13::us()-slot.diag13.start)/1000:0ULL);
+@@ -6999,6 +7024,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+                 // This ID was generated by the server, never taken from a request header.
+                 task.queued13=ps5lm13::us();
+                 task.retry13=ps5lm_trace::retry_header(req.headers);
++                task.session15=ps5lm15::session_key(req.headers);
+                 if (!task.tokens.has_mtmd && files.empty())
+                     task.tag13=ps5lm_trace::input_tag(task.tokens,ps5lm13::stats().run);
+                 ps5lm13::log("request task=%d kind=%s in=%d stream=%d limit=%d",task.id,trace_kind,
+@@ -7235,6 +7261,7 @@ static json get_res_model_info(const server_context_meta & meta) {
+ 
+     return {
+         {"id",       meta.model_name},
++        {"n_ctx",    meta.slot_n_ctx},
+         {"aliases",  meta.model_aliases},
+         {"tags",     meta.model_tags},
+         {"object",   "model"},
+@@ -7570,15 +7597,21 @@ void server_routes::init_routes() {
+         return res;
+     };
+ 
+-    this->get_props = [this](const server_http_req &) {
++    this->get_props = [this](const server_http_req & req) {
+         auto res = create_response(true);
+-        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep
++        // Use the cached model metadata during sleep, but always read live totals.
++        json props15;
+         if (queue_tasks.is_sleeping()) {
+             std::unique_lock<std::mutex> lock(mutex_cache);
+-            res->ok(cached_props);
++            props15=cached_props;
+         } else {
+-            res->ok(get_res_props(*meta, params, false));
++            props15=get_res_props(*meta, params, false);
+         }
++        const auto key15=ps5lm15::session_key(req.headers);
++        auto kv15=ps5lm15::ledger().lookup(key15).format<json>();
++        kv15["scope"]=key15?"session":"run";
++        props15["ps5lm_kv"]=std::move(kv15);
++        res->ok(props15);
+         return res;
+     };
+ 
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 3a68c43..ad72589 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -834,6 +834,7 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes) {
+ }
+ 
+ bool server_prompt_cache::queue_checkpoint11(common_prompt_checkpoint & cp) {
++    if (!ps5lm_ssd::fits15(cp.data_tgt.size(),cp.data_dft.size(),cp.data_spec.size(),SIZE_MAX)) return false;
+     const size_t n = cp.data_tgt.size()+cp.data_dft.size()+cp.data_spec.size();
+     if (disk_disabled || n == 0 || !ps5lm_ssd::fits(0,n,limit_disk_size)) return false;
+     writer11.finish();
+@@ -1739,6 +1740,7 @@ void server_sys_cache::scan() {
+         std::filesystem::remove(base + ".spec", e);
+     };
+ 
++    size_t other15=0,oversized15=0,invalid15=0;
+     for (const auto & it : std::filesystem::directory_iterator(dir, ec)) {
+         if (ec) {
+             break;
+@@ -1759,18 +1761,19 @@ void server_sys_cache::scan() {
+             discard(base);
+             continue;
+         }
+-        if (hdr.fp != fp) {
+-            // made for another model/context (or an old build): leave it for that build, a
+-            // shared --sys-cache-dir must not lose one model's cache when another starts
+-            continue;
+-        }
+-        if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 20)) {
++        const auto check=ps5lm_ssd::check_header15(hdr,fp,limit_bytes,limit_anchor_bytes);
++        if (check==ps5lm_ssd::SysCheck::foreign) { ++other15; continue; }
++        // Enforce a reduced cap on this profile as before, without loading
++        // the token array or attempting to allocate an oversized payload.
++        if (check==ps5lm_ssd::SysCheck::oversized) { ++oversized15; discard(base); continue; }
++        if (check==ps5lm_ssd::SysCheck::malformed) {
++            ++invalid15;
+             discard(base);
+             continue;
+         }
+ 
+         llama_tokens tokens(hdr.n_tokens);
+-        if (!reader.read(tokens.data(), tokens.size() * sizeof(llama_token))) {
++        if (!reader.read(tokens.data(), tokens.size() * sizeof(llama_token)) || !reader.at_eof()) {
+             discard(base);
+             continue;
+         }
+@@ -1838,6 +1841,8 @@ void server_sys_cache::scan() {
+         entries[i].use_seq = i + 1;
+     }
+     next_use_seq_ = entries.size() + 1;
++    ps5lm13::log("sys_scan compatible=%zu other_fp=%zu over_budget=%zu invalid_sizes=%zu limit_B=%zu",
++        entries.size(),other15,oversized15,invalid15,limit_bytes);
+ }
+ 
+ bool server_sys_cache::has(const llama_tokens & tokens) const {
+@@ -2098,6 +2103,10 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+         hash_spec = sys_fnv1a(kSysFnvOffset, spec->data(), spec->size());
+     }
+ 
++    if (!ps5lm_ssd::fits15(size_tgt,size_dft,size_spec,SIZE_MAX)) {
++        remove_files();
++        return fail(true);
++    }
+     const size_t total = size_tgt + size_dft + size_spec;
+     if (limit_bytes > 0 && total > limit_bytes) {
+         // writing then letting enforce_limits delete it would return true with no cache
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 799970e..e8d418b 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -419,6 +419,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
+     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
+     }
++    ps5lm13::log("finish task=%d stream=0 finish_reason=%s",id,finish_reason.c_str());
+ 
+     json choice {
+         {"finish_reason", finish_reason},
+@@ -461,6 +462,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
+     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+         finish_reason = oaicompat_msg.tool_calls.empty() ? "stop" : "tool_calls";
+     }
++    ps5lm13::log("finish task=%d stream=1 finish_reason=%s",id,finish_reason.c_str());
+ 
+     json deltas = json::array();
+     for (const auto & diff : oaicompat_msg_diffs) {
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index e6f0a48..8b304cf 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -177,6 +177,7 @@ struct task_result_state {
+ struct server_task {
+     int id = -1; // to be filled by server_queue
+     uint64_t tag13 = 0; // ephemeral input equality, never logged
++    uint64_t session15 = 0; // optional run-local hash, never logged
+     int retry13 = -1;
+     uint64_t queued13 = 0; // monotonic, preserved across deferral
+ 
+@@ -339,6 +340,7 @@ struct server_task {
+ 
+         copy.id        = id_child;
+         copy.id_parent = id_parent;
++        copy.session15 = session15;
+         copy.params    = params;
+         copy.type      = type;
+         copy.tokens    = tokens.clone();
