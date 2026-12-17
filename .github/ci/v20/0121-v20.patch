@@ -1,0 +1,200 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index 804bde42c9527b7fae65d12e81a5d7aaa8a89d96..f95500c0d5469f33fd970c6101bf753640865148 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V19 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V20 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/tools/server/ps5lm-ssd.hpp b/tools/server/ps5lm-ssd.hpp
+index 16899ddfbb33efa6e135996e57e2a5ad818b218c..3cbb5c3980df7ec8085d1a0c35d6ca8e20ae15e9 100644
+--- a/tools/server/ps5lm-ssd.hpp
++++ b/tools/server/ps5lm-ssd.hpp
+@@ -34,6 +34,8 @@ struct Ticket {
+     std::shared_ptr<std::atomic<size_t>> meter;
+     size_t sizes[3] = {};
+     uint64_t hash = 0;
++    // RAM-only policy hint, owned by the server thread. Never part of a file or a validity check.
++    bool turn20=false;
+     int task13=-1;
+     long long n13=0;
+     std::atomic<int> state{0}; // pending, published (+1), invalid (-1)
+@@ -354,6 +356,15 @@ inline bool fits(size_t used, size_t incoming, size_t limit) {
+ template<class P> void prune_failed(P &points) {
+     points.remove_if([](const auto &p){ return p->ssd11 && p->ssd11->state.load()<0; });
+ }
++// Only aligned checkpoints immediately before a user turn are useful for
++// restoring a rewritten user message. The nearest point AFTER it cannot be used.
++template<class Boundary>
++bool before_user20(int64_t n, int64_t total, Boundary is_user) {
++    if (n<=0 || n>=total) return false;
++    for (int64_t k=n;k<total && k-n<=16;++k)
++        if (is_user(k)) return true;
++    return false;
++}
+ template<class P> void trim(P &points,size_t limit,int64_t prompt_end,int64_t resume=0) {
+     prune_failed(points);
+     while (points.size()>limit) {
+@@ -361,14 +372,32 @@ template<class P> void trim(P &points,size_t limit,int64_t prompt_end,int64_t re
+         for(auto it=points.begin();it!=points.end();++it) if((*it)->n_tokens<=prompt_end) pre=it;
+         auto victim=points.end();
+         int64_t closest=INT64_MAX;
++        // Reserve at most two prior user edges on larger lists. Never
++        // displace mandatory pins to keep one. No change for tiny caps.
++        int64_t edge_a=-1, edge_b=-1;
++        if (limit>=8) {
++            for (auto it=points.rbegin();it!=points.rend();++it) {
++                const auto &p=**it;
++                if (p.n_tokens==resume || p.pinned || !p.ssd11 ||
++                    !p.ssd11->turn20 || p.ssd11->state.load()!=1) continue;
++                if (edge_a<0) edge_a=p.n_tokens;
++                else { edge_b=p.n_tokens; break; }
++            }
++        }
+         // Protect the system boundary, the pre-generation point and the newest
+         // point. Thin dense clusters before dropping well-spaced older points.
+         for(auto i=points.begin();i!=points.end();++i) {
+             auto next=std::next(i);
+             if(i==pre || next==points.end() || (*i)->pinned || (*i)->n_tokens==resume) continue;
++            if ((*i)->n_tokens==edge_a || (*i)->n_tokens==edge_b) continue;
+             const auto distance=(*next)->n_tokens-(*i)->n_tokens;
+             if(distance<closest){closest=distance; victim=i;}
+         }
++        if(victim==points.end()) {
++            victim=std::find_if(points.begin(),points.end(),[&](const auto &p){
++                return !p->pinned && p!=points.back() && p->n_tokens!=resume && (pre==points.end() || p!=*pre);
++            });
++        }
+         if(victim==points.end()) {
+             // With a small cap, prefer the latest resume and prompt tail.
+             victim=std::find_if(points.begin(),points.end(),[&](const auto &p){
+@@ -376,6 +405,9 @@ template<class P> void trim(P &points,size_t limit,int64_t prompt_end,int64_t re
+             });
+             if(victim==points.end()) victim=points.begin();
+         }
++        ps5lm13::log("rotate n=%lld cap=%zu resume=%lld tail=%lld edges=%lld,%lld",
++            (long long)(*victim)->n_tokens,limit,(long long)resume,(long long)prompt_end,
++            (long long)edge_a,(long long)edge_b);
+         points.erase(victim);
+     }
+ }
+diff --git a/tools/server/ps5lm-v19.hpp b/tools/server/ps5lm-v19.hpp
+index d4ba74f77076ba2031b9727f62806576ee29a29b..08b67085a2c34894224a86d786aded1087584393 100644
+--- a/tools/server/ps5lm-v19.hpp
++++ b/tools/server/ps5lm-v19.hpp
+@@ -3,6 +3,29 @@
+ #include "ps5lm-pair.hpp"
+ #include <cstdint>
+ 
++namespace ps5lm20 {
++// Identify the first differing position without logging token IDs, message
++// text, or a recoverable fingerprint. A gap may be a template delimiter.
++struct Boundary { int index=-1,role=-1; int64_t offset=-1; };
++template<class Spans> Boundary locate(const Spans &spans, int64_t pos) {
++    if (pos<0) return {};
++    int i=0;
++    for (const auto &s:spans) {
++        if (pos>=int64_t(s.pos) && pos-int64_t(s.pos)<int64_t(s.len))
++            return {i,int(s.role),pos-int64_t(s.pos)};
++        ++i;
++    }
++    return {};
++}
++template<class Task> void trace(const Task &task,const char *src,int64_t pos) {
++    if (pos<0 || pos>=int64_t(task.tokens.size())) return;
++    const auto &m=task.params.message_spans;
++    auto b=locate(m.spans,pos);
++    ps5lm13::log("boundary task=%d src=%s lcp=%lld input=%zu first_user=%d msg=%d role=%d offset=%lld",
++        task.id,src,(long long)pos,size_t(task.tokens.size()),int(m.first_user_message_pos()),
++        b.index,b.role,(long long)b.offset);
++}
++}
+ namespace ps5lm19 {
+ // A list of shared checkpoint tickets is not a serialized sequence.
+ template<class Data> bool payload(const Data *p, bool draft) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index abb814f0fb0c70fdf32143754ea898aa76f03ea9..73c074d5272c9ec2c0119890987b0bfc8648824f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2732,7 +2732,9 @@ private:
+         const bool saved = !transient17 && slot.prompt_save(*prompt_cache, spec.get());
+         if (transient17) slot.prompt_clear();
+         const int64_t after_save = ggml_time_us();
++        prompt_cache->selected20=-1;
+         const bool ok = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), spec.get(), task.id);
++        if (ok) ps5lm20::trace(task,"snapshot",prompt_cache->selected20);
+         SRV_INF("PS5TRACE switch task=%d slot=%d stored=%d save_ms=%.1f lookup_ok=%d lookup_ms=%.1f disk_mib=%.1f budget_mib=%.1f\n",
+                 task.id, slot.id, (int)saved, (after_save-t_start)/1000.0, (int)ok,
+                 (ggml_time_us()-after_save)/1000.0, prompt_cache->disk_size()/1048576.0,
+@@ -3910,6 +3912,13 @@ private:
+             SLT_WRN(slot, "V11 SSD checkpoint skipped n=%lld, check disk space\n", (long long)cur.n_tokens);
+             return;
+         }
++        if (disk11 && cur.ssd11 && slot.task && cur.n_tokens==slot.resume11 &&
++            ps5lm_ssd::before_user20(cur.n_tokens,slot.task->n_tokens(),[&](int64_t n){
++                return slot.task->params.message_spans.is_user_start((int32_t)n);
++            })) {
++            cur.ssd11->turn20=true;
++            ps5lm13::log("turn_edge task=%d n=%lld",id_task,(long long)cur.n_tokens);
++        }
+         auto &points11=slot.prompt.checkpoints;
+         if (disk11) {
+             // Only aligned forward pins and generation points may be
+@@ -5567,6 +5576,8 @@ private:
+                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
++                                if (n_past>0 && n_past<int64_t(slot.prompt.tokens.size()))
++                                    ps5lm20::trace(*slot.task,"live",n_past);
+                                 SLT_INF(slot, "PS5TRACE prefix task=%d common=%lld points=%zu\n",
+                                         slot.task->id, (long long)n_past, slot.prompt.checkpoints.size());
+ 
+@@ -5941,6 +5952,7 @@ private:
+                             // the pre-tail checkpoint already covers a change this close to the end
+                             if (first_user_pos > 0) {
+                                 const size_t lcp = sys_cache->lcp_scan(toks);
++                                if (lcp) ps5lm20::trace(*slot.task,"system",lcp);
+                                 if (lcp >= kAnchorMinPos && lcp + (size_t) n_batch < (size_t) first_user_pos) {
+                                     // snap back to a line start, so prompts whose paths differ
+                                     // mid-line land on the same anchor
+@@ -6153,6 +6165,10 @@ private:
+                                         p.pos_max != p.n_tokens - 1 || (!same && !older) || (same && existing)) {
+                                         it = points.erase(it);
+                                     } else {
++                                        if (same && p.ssd11 && here==slot.resume11 &&
++                                            ps5lm_ssd::before_user20(here,total9,[&](int64_t n){
++                                                return slot.task->params.message_spans.is_user_start((int32_t)n);
++                                            })) p.ssd11->turn20=true;
+                                         existing |= same;
+                                         ++it;
+                                     }
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 846c25b5dd162b2965e26db650f52aa02c76716f..995b8162191a6678c8c46dab1ed1153dc7e9ae93 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -4543,6 +4543,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             }
+         }
+ 
++        // Only report divergence when both sequences have a token here.
++        selected20 = it_best != states.end() && lcp_best < int(it_best->prompt.tokens.size()) ? lcp_best : -1;
+         const bool disk = it_best != states.end() && it_best->on_disk();
+         SRV_INF("PS5TRACE lookup task=%d slot=%d live_prefix=%d ssd_seen=%zu incompatible=%zu best_ssd_prefix=%d best_ssd_size=%zu reason=%s selected=%s selected_prefix=%d\n",
+                 trace_id, (int)id_slot, live_prefix, trace.ssd, trace.incompatible, trace.best_prefix, trace.best_size,
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 24478d8fb590defed381f4916cec7e2d405a4f25..733506fc8e07336216cb3d4575df7224d2c5f24a 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -466,6 +466,7 @@ struct server_prompt_cache_metrics {
+ };
+ 
+ struct server_prompt_cache {
++    int selected20=-1; // unrounded LCP of the selected snapshot, for diagnostics only
+     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens,
+                         std::string disk_dir = "", int32_t limit_disk_mib = 4096,
+                         const pmf1_fingerprint * manifest_fp = nullptr);

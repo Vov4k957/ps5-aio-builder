@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V19 - verified paired restore and FTP
+name: PS5LM PPSA99575 V20 - turn checkpoints and prefix diagnostics
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -16,9 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: V19
+          - variant: V20
             grid: enabled
-          - variant: V19-control
+          - variant: V20-control
             grid: disabled
     name: PS5LM ${{ matrix.variant }} (0109 ${{ matrix.grid }})
     runs-on: ubuntu-24.04
@@ -769,6 +769,9 @@ jobs:
       - name: Test V19 paired restore, Auto-fast selection, M-RoPE and transport
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v19/check.sh"
+      - name: Test V20 turn boundaries, SSD rotation and paired recovery
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v20/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
