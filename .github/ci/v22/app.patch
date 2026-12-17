@@ -142,3 +142,13 @@ diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
                      // Consume before loading. If the process dies before Ready
                      // the next launch has the entire previous working profile.
                      if(valid_menu(candidate) && state(root,confirmed,confirmed)) {
+diff --git a/scripts/build-app.sh b/scripts/build-app.sh
+--- a/scripts/build-app.sh
++++ b/scripts/build-app.sh
+@@ -223,5 +223,5 @@
+ rm -f "$obj/libps5lm_kit.a"
+ "$sdk/bin/llvm-ar" rcs "$obj/libps5lm_kit.a" "${kit_objects[@]}"
+ for src in display dashboard stats usb_input; do
+-    cxx -fexceptions -fcxx-exceptions "${kitflags[@]}" -c "$root/ps5/app/$src.cpp" -o "$obj/$src.o"
++    cxx -fexceptions -fcxx-exceptions "${kitflags[@]}" -I "$llama/ggml/include" -c "$root/ps5/app/$src.cpp" -o "$obj/$src.o"
+ done
