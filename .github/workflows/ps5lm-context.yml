@@ -65,14 +65,18 @@ jobs:
           replace('ps5/app/dashboard.cpp', 'thousands(live_.ctx_used) + " of " + format("%.0fk", live_.ctx / 1024.0)', 'thousands(live_.ctx_used) + " of " + (live_.ctx > 0 ? thousands(live_.ctx) : std::string("—"))')
           replace('scripts/test-native-build.sh', 'timeout 1800 bash "$vk/tools/build-radv.sh" release', 'timeout 1800 bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" radv "$vk" "$mesa_patched"')
           replace('scripts/test-native-build.sh', 'timeout 1800 bash scripts/build-app.sh', 'timeout 1800 bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" title')
-          replace('scripts/test-native-build.sh', 'export PS5LM_PREBUILT_UI=OFF', 'export PS5LM_PREBUILT_UI=ON')
+          # Upstream checks for an unmodified source tree before the title build.
+          # Install only our pinned UI, immediately after that check and cleanup.
+          replace('scripts/test-native-build.sh', 'export PS5LM_PREBUILT_UI=OFF', r'''ui_dist="$llama/ui/apps/chat/dist"
+          echo '88c4eae05d497b4c3a27f0d073d8e378bab9b48ac641eb524c7ee83cff416360  /tmp/ui.tar.gz' | sha256sum -c
+          mkdir -p "$ui_dist"
+          tar -xzf /tmp/ui.tar.gz -C "$ui_dist"
+          test -s "$ui_dist/index.html"
+          export PS5LM_PREBUILT_UI=ON''')
           replace('scripts/test-native-build.sh', "'omitted; native console dashboard is built'", "'pinned b12641; embedded browser and native dashboard'")
           PY
           curl -fL --retry 3 'https://huggingface.co/buckets/ggml-org/llama-ui/resolve/b12641/dist.tar.gz?download=true' -o /tmp/ui.tar.gz
           echo '88c4eae05d497b4c3a27f0d073d8e378bab9b48ac641eb524c7ee83cff416360  /tmp/ui.tar.gz' | sha256sum -c
-          mkdir -p third_party/llama.cpp/ui/apps/chat/dist
-          tar -xzf /tmp/ui.tar.gz -C third_party/llama.cpp/ui/apps/chat/dist
-          test -s third_party/llama.cpp/ui/apps/chat/dist/index.html
       - name: Preflight pinned PRs 137, 157, 159, 165, 166 and package support
         working-directory: ps5lm
         run: |
