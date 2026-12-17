@@ -1,0 +1,144 @@
+diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -22,6 +22,7 @@
+ //   notify       a model is ready (not from a button)
+ //   complete     a download is saved (not from a button)
+ #include "dashboard.hpp"
++#include "ps5lm-v22.h"
+ #include "suggested.hpp"
+ #include "version.hpp"
+ 
+@@ -1632,12 +1633,13 @@
+         }
+ 
+         // Two quiet meters: what the model holds, and how much of its context is used.
+-        const double used = live_.pool_gib - live_.free_gib;
+         const float my = 868;
+-        put(l, f.regular, "Memory", kLeft, my, 22, kInk2);
+-        put(l, f.regular, format("%.1f", used) + " of " + gb(live_.pool_gib), kLeft + 400, my, 22, kInk,
+-             gfx::Align::right);
+-        meter(l, kLeft, my + 16, 400, live_.pool_gib > 0 ? (float) (used / live_.pool_gib) : 0, kInk.with_alpha(0.8f));
++        const int outside=ps5lm22::outside.load(), spare=ps5lm22::spare.load();
++        auto mib=[](int n){ return n>=0 ? std::to_string(n)+" MiB" : std::string("?"); };
++        put(l,f.regular,"Largest free block",kLeft,my,20,kInk2);
++        put(l,f.regular,mib(int(live_.free_gib*1024)),kLeft+400,my,20,kInk,gfx::Align::right);
++        put(l,f.regular,"Other free (sample)  "+mib(outside),kLeft,my+25,17,kInk2);
++        put(l,f.regular,"Heap mapped  "+mib(int(live_.heap_gib*1024))+"   Spare  "+mib(spare),kLeft,my+48,17,kInk2);
+         const char *roles[] = {"Idle","Chat","Recall","Memory","Generation","Service"};
+         const auto kind=live_.role17 < 6 ? live_.role17 : 5u;
+         put(l,f.regular,"Chat",kLeft+460,my,21,kInk2);
+@@ -2103,7 +2105,7 @@
+         { "", "" },
+         { "GPU busy", format("%.0f%%", 100.0 * live_.gpu_busy) },
+         { "CPU use", format("%.0f%%", 100.0 * live_.cpu_use) },
+-        { "Memory", format("%.1f", live_.pool_gib - live_.free_gib) + " of " + gb(live_.pool_gib) },
++        { "Largest free block", gb(live_.free_gib) },
+         { "", "" },
+     };
+     for (const auto & d : live_.drives) {
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -66,6 +66,7 @@
+ 
+ #include "heap_info.hpp"
+ #include "ps5lm-v13.h"
++#include "ps5lm-v22.h"
+ #include <ps5platform/kernel.h>
+ 
+ #include "audio/mixer.hpp"
+@@ -907,7 +908,7 @@
+     auto initial18=package10::discover(sandbox_path("/app0/models"));
+     const auto bytes18=initial18.error.empty()?package10::scratch18(initial18.model,boot11):0;
+     const int env18=setenv("GGML_VK_PREALLOC_X",std::to_string(bytes18).c_str(),1);
+-    ps5lm13::log("boot version=21 grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    ps5lm13::log("boot version=22 grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
+     ps5lm13::log("scratch bytes=%llu env_ok=%d kv_heads=%u dk=%u dv=%u k=%s v=%s ub=%d",
+         (unsigned long long)bytes18,int(env18==0),initial18.model.n_head_kv,
+         initial18.model.key_length,initial18.model.value_length,
+@@ -1195,7 +1196,7 @@
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V21 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V22 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+@@ -1226,7 +1227,7 @@
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V21 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V22 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
+@@ -1428,6 +1429,8 @@
+                                 sceKernelAvailableDirectMemorySize(a,b,2*1024*1024,at,sz);
+                             });
+                         const bool known=h13.has_in_use && h13.mapped>=h13.in_use;
++                        ps5lm22::outside=f.valid ? int(f.outside>>20) : -1;
++                        ps5lm22::spare=known ? int((h13.mapped-h13.in_use)>>20) : -1;
+                         ps5lm13::log("fragment task=%d gen=%llu sample_ok=%d largest_MiB=%zu outside_sample_MiB=%zu ranges_seen=%u heap_known=%d heap_spare_MiB=%zu arenas=%u ev_peak=%llu cmd_peak=%llu",
+                             task13,diag13.progress.load(),int(f.valid),block13>>20,f.outside>>20,f.ranges,
+                             int(known),known?(h13.mapped-h13.in_use)>>20:size_t(0),h13.arenas,
+diff --git a/ps5/app/profile11.hpp b/ps5/app/profile11.hpp
+--- a/ps5/app/profile11.hpp
++++ b/ps5/app/profile11.hpp
+@@ -46,6 +46,15 @@
+     { "Загрузка строк","LLAMA_STREAM_ROWS","0 1",env },
+     { "Загрузка эмбеддингов","LLAMA_STREAM_TOK_EMBD","0 1",env },
+     { "Предзапись Vulkan","GGML_VK_PRERECORD","auto 0 1",env }
++    ,{ "Маршрутизатор MoE","LLAMA_GATE_INP_QUANT","q8_0 f16 none",env }
++    ,{ "Min P чата","PS5LM_MINP","default 0 0.05",env }
++    ,{ "Seed чата","PS5LM_SEED","random 42 109 170121 170122",env }
++    ,{ "Бюджет XHigh","PS5LM_BUDGET","default adaptive",env }
++    ,{ "Подсказки APR проверки","PS5LM_HINTS","abba off on",env }
++    ,{ "Токены ответа","LLAMA_REPLY_AS_GENERATED","0 1",env }
++    ,{ "KPool пакеты","PS5LM_KPOOL","off check on",env }
++    ,{ "Shadow Router пакеты","PS5LM_SHADOW","off probe",env }
++    ,{ "Профиль весов","PS5LM_QUANT","stats off sample",env }
+ };
+ inline constexpr int count=sizeof(entries)/sizeof(*entries);
+ struct Page {
+diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
+--- a/ps5/app/profile11.inc
++++ b/ps5/app/profile11.inc
+@@ -19,7 +19,20 @@
+     );
+     return j;
+ }
+-Map factory_menu() { return factory().at("menu").get<Map>(); }
++static Map upgrade22(Map m) {
++    // Migrate only the complete V21 schema. Keep partial/corrupt V22
++    // configurations invalid so the normal trial rollback still applies.
++    constexpr int old=count-9;
++    if (m.size()==size_t(old)) {
++        for(int i=0;i<old;i++) if(!m.count(entries[i].key)) return m;
++        for(int i=old;i<count;i++){
++            const std::string opts=entries[i].choices;
++            m.emplace(entries[i].key,opts.substr(0,opts.find(' ')));
++        }
++    }
++    return m;
++}
++Map factory_menu() { return upgrade22(factory().at("menu").get<Map>()); }
+ 
+ const char *conflict18(const Map &m) {
+     if (m.count("-fa") && m.count("-ctv") && m.at("-fa")=="off" &&
+@@ -128,11 +141,11 @@
+         try {
+             auto j=Json::parse(read_menu(file));
+             if (j.at("version")==1) {
+-                auto good=j.at("confirmed").get<Map>();
++                auto good=upgrade22(j.at("confirmed").get<Map>());
+                 if(valid_menu(good)) { confirmed=good; has_confirmed=true; }
+                 else { recovered=true; reason18=conflict18(good); }
+                 if (has_confirmed && j.contains("pending")) {
+-                    auto candidate=j.at("pending").get<Map>();
++                    auto candidate=upgrade22(j.at("pending").get<Map>());
+                     // Consume before loading. If the process dies before Ready
+                     // the next launch has the entire previous working profile.
+                     if(valid_menu(candidate) && state(root,confirmed,confirmed)) {

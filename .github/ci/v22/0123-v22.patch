@@ -1,0 +1,1093 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V21 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V22 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/ggml/include/ps5lm-v22.h b/ggml/include/ps5lm-v22.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/include/ps5lm-v22.h
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ps5lm-v13.h"
++#include <cstdlib>
++#include <array>
++#include <cmath>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace ps5lm22 {
++using namespace ps5lm13;
++inline bool is(const char *key,const char *choice) {
++    const char *v=std::getenv(key);return v && !std::strcmp(v,choice);
++}
++inline bool shadow() { static const bool e=is("PS5LM_SHADOW","probe"); return e; }
++inline bool collect() { static const bool e=is("PS5LM_QUANT","sample"); return e; }
++inline bool detail() { static const bool e=shadow() || collect() || is("PS5LM_QUANT","stats"); return e; }
++inline int hints() { static const int h=is("PS5LM_HINTS","off")?0:is("PS5LM_HINTS","on")?1:-1;return h; }
++inline std::atomic<int> outside{-1},spare{-1};
++inline Count fingerprint{0},vk_ok{0},vk_use{0},vk_lost{0},vk_waste{0},vk_us{0},vk_abort[5]{};
++inline std::atomic<int> phase{0},role{0}; // 0 idle, 1 prefill, 2 decode, 3 verify, 4 draft
++inline void report_vk(int id) {
++    log("vk22 task=%d cumulative=1 recorded=%llu used=%llu stale=%llu record_us=%llu waste_us=%llu abort_other=%llu scratch=%llu flops=%llu split=%llu tail=%llu",
++        id,vk_ok.load(),vk_use.load(),vk_lost.load(),vk_us.load(),vk_waste.load(),vk_abort[0].load(),vk_abort[1].load(),
++        vk_abort[2].load(),vk_abort[3].load(),vk_abort[4].load());
++}
++// Exact for Swift's one-token delimiters. Never infer counts from character
++// lengths. Ignore prompt tokens, speculative candidates, and both delimiters.
++struct Output {
++    int start=-1,end=-1;
++    bool valid=false,in=false,closed=false,forced=false;
++    U thought=0,other=0,marks=0,repeat=0,blocks=0,old=0,recent=0,hash=0;
++    std::array<U,2048> seen{};
++    struct Bin { U proposed=0,accepted=0,rounds=0,usec=0; } bins[2];
++    bool repeating() const { return recent>=64 && old*4>=recent*3; }
++    void token(int t) {
++        if(valid && t==start){in=true;++marks;return;}
++        if(valid && t==end){in=false;closed=true;++marks;return;}
++        if(in) ++thought; else ++other;
++        // A rolling decision on non-overlapping eight-token signatures.
++        hash=(hash^unsigned(t))*1099511628211ULL;
++        if(((thought+other)&7)!=0) return;
++        auto &v=seen[(hash^(hash>>32))%seen.size()];
++        const bool same=hash!=0 && v==hash;
++        v=hash;hash=0;++blocks;repeat+=same;
++        if(recent==128){recent/=2;old/=2;}
++        old+=same;++recent;
++    }
++    void report(int id) const {
++        log("tokens22 task=%d valid=%d thinking=%llu other=%llu markers=%llu open=%d blocks8=%llu repeated=%llu",
++            id,int(valid),thought,other,marks,int(in),blocks,repeat);
++        for(int i=0;i<2;i++) {
++            const auto &b=bins[i];
++            log("draft22 task=%d repeated_prefix=%d rounds=%llu proposed=%llu accepted=%llu verify_us=%llu",
++                id,i,b.rounds,b.proposed,b.accepted,b.usec);
++        }
++    }
++};
++struct Totals {
++    U count=0,cached=0,evaluated=0,out=0,queue=0,slot=0,cancel=0,held=0;
++    void add(U c,U e,U n,U q,U s,bool cancelled,bool before) {
++        ++count; cached+=c;evaluated+=e;out+=n;queue+=q;slot+=s;cancel+=cancelled;held+=before;
++    }
++};
++inline std::mutex ledger_lock;
++inline Totals totals[6];
++inline void record(int id,int kind,U cached,U eval,U n,U wait,U duration,bool cancel,bool held=false) {
++    if(kind<1||kind>5)return;
++    std::lock_guard<std::mutex> guard(ledger_lock);
++    for(int i:{0,kind}) totals[i].add(cached,eval,n,wait,duration,cancel,held);
++    const auto &t=totals[kind];
++    const auto &a=totals[0];
++    log("role22 task=%d kind=%d wait_us=%llu slot_us=%llu cancelled=%d held=%d cached=%llu eval=%llu output=%llu run_tasks=%llu role_tasks=%llu role_kv=%llu role_eval=%llu role_gen=%llu role_cancel=%llu role_wait_us=%llu role_slot_us=%llu all_kv=%llu all_eval=%llu all_gen=%llu",
++        id,kind,wait,duration,int(cancel),int(held),cached,eval,n,a.count,t.count,t.cached,t.evaluated,t.out,t.cancel,t.queue,t.slot,a.cached,a.evaluated,a.out);
++}
++
++// All model execution and drain calls run on the scheduler thread. Preserving
++// the original route is essential: the MUL_MAT_ID operands contain cache slots.
++constexpr int NL=64, NE=256;
++struct Route { int n=0,slots=0; int ids[8*256]{}; };
++inline Route route[NL];
++struct Layer {
++    int group=0;
++    U calls=0,routes=0,hit=0,miss=0,evicted=0,bytes=0,io=0,cpu=0,plan=0;
++    U predicted=0,matched=0,predict_us=0,actual=0;
++    unsigned freq[NE]{};
++};
++inline Layer layers[5][NL];
++inline int index() {int p=phase.load();return p>=0 && p<5?p:0;}
++inline U written=0,dropped=0,overhead=0,samples=0,unmapped=0;
++constexpr U cap=64ULL<<20;
++inline FILE *open_log(const char *path) {
++    char prev[128];
++    std::snprintf(prev,sizeof prev,"%s.previous",path);
++    if(auto old=std::fopen(path,"rb")){
++        std::fclose(old);
++        if(std::rename(path,prev)!=0)return nullptr;
++    }
++    return std::fopen(path,"wb");
++}
++inline FILE *datafile() {
++    // One bounded file per boot. No transcript, tokens or raw vectors.
++    static FILE *fp=[]() -> FILE * {
++        FILE *f=open_log("/data/PS5LM/quant-v22.tsv");
++        if(f) std::fprintf(f,"PS5LM22\t%llu\n",stats().run);
++        return f;
++    }();
++    return fp;
++}
++template<class... Args> inline void row(const char *fmt,Args...args) {
++    if(written+1024>cap){++dropped;return;}
++    auto f=datafile();
++    int n=f?std::fprintf(f,fmt,args...):-1;
++    if(n<=0) ++dropped; else written+=n;
++}
++inline void drain(int task) {
++    if(!detail()) return;
++    auto start=us();
++    row("T\t%d\t%llu\t%d\t%d\t%llu\n",task,fingerprint.load(),role.load(),int(collect()),start);
++    for(int p=0;p<5;p++)for(int l=0;l<NL;l++){
++        auto &r=layers[p][l];
++        if(!r.calls && !r.predicted && !r.io) continue;
++        row("L\t%d\t%d\t%d\t%d\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n",
++            task,p,l,r.group,r.calls,r.routes,r.hit,r.miss,r.evicted,r.bytes,r.io,r.cpu,r.plan,r.predicted,r.matched,r.actual,r.predict_us);
++        for(int j=0;j<NE;j+=32) {
++            row("E\t%d\t%d\t%d\t%d",task,p,l,j);
++            for(int i=j;i<j+32;i++)row("\t%u",r.freq[i]);
++            row("\n");
++        }
++        r={};
++    }
++    auto f=datafile();
++    bool ok=f && std::fflush(f)==0 && !std::ferror(f);
++    overhead+=us()-start;
++    log("quant22 task=%d ok=%d fp=%llu bytes=%llu samples=%llu dropped=%llu unmapped=%llu collect_us=%llu",
++        task,int(ok),fingerprint.load(),written,samples,dropped,unmapped,overhead);
++}
++// Deterministic reference check for batched KPool. The source prefix must
++// already be initialized for this sequence. Never carry it over a rollback.
++template<class T> inline void mask(T *dst,const T *prev,unsigned n,unsigned before,unsigned now,T keep,T drop){
++    if(prev && now>=before && now<=n){
++        std::memcpy(dst,prev,n*sizeof(T));
++        std::fill(dst+before,dst+now,keep);
++    }else{
++        std::fill(dst,dst+n,drop);
++        std::fill(dst,dst+std::min(n,now),keep);
++    }
++}
++inline Count krows{0},kbad{0};
++}
++namespace ps5lm22 {
++// Host-visible calibration only. The kernel name is consumed on the
++// recording thread inside a deliberately isolated dispatch, never on a
++// speculative prerecord. The duration includes submit and synchronization.
++inline std::atomic<bool> probing{false};
++inline std::mutex shader_lock;
++inline char shader[112]{};
++inline void pipeline(const char *name) {
++    std::lock_guard<std::mutex> guard(shader_lock);
++    if(probing && name) std::snprintf(shader,sizeof shader,"%s",name);
++}
++struct Moments {
++    unsigned n=0;
++    float peak=0;
++    std::vector<float> sum2;
++    bool add(const float *v,size_t width){
++        if(!width || width>16384 || (n && sum2.size()!=width)) return false;
++        for(size_t i=0;i<width;i++)if(!std::isfinite(v[i]) || std::abs(v[i])>1.e12f)return false;
++        if(!n)sum2.assign(width,0.f);
++        for(size_t i=0;i<width;i++){
++            peak=std::max(peak,std::abs(v[i]));
++            sum2[i]+=v[i]*v[i];
++        }
++        ++n;return true;
++    }
++};
++constexpr U binary_cap=128ULL<<20;
++inline U binary_bytes=0;
++inline FILE *binary(){
++    static FILE *f=[](){
++        auto file=open_log("/data/PS5LM/importance-v22.bin");
++        if(file){
++            U run=stats().run;
++            if(std::fwrite("PS5Q22LE",1,8,file)!=8||std::fwrite(&run,8,1,file)!=1){
++                std::fclose(file);return static_cast<FILE*>(nullptr);
++            }
++            binary_bytes=16;
++        }
++        return file;
++    }();
++    return f;
++}
++inline void save(const char *name,int expert,const Moments &m){
++    // LE, fixed metadata then float32 sums of squares. IDs identify
++    // weights/experts only, never input vocabulary tokens.
++    const auto len=std::strlen(name);
++    U bytes=32+len+4*m.sum2.size();
++    if(!m.n || !len || len>=256 || binary_bytes+bytes>binary_cap){++dropped;return;}
++    uint32_t h[]={uint32_t(len),uint32_t(index()),uint32_t(role.load()),uint32_t(stats().task.load()),
++                  uint32_t(expert),m.n,uint32_t(m.sum2.size())};
++    auto f=binary();
++    if(!f || std::ferror(f)|| std::fwrite(h,1,sizeof h,f)!=sizeof h || std::fwrite(&m.peak,4,1,f)!=1 ||
++        std::fwrite(name,1,len,f)!=len || std::fwrite(m.sum2.data(),4,m.sum2.size(),f)!=m.sum2.size()){
++        ++dropped;binary_bytes=binary_cap;return;
++    }
++    binary_bytes+=bytes;samples+=m.n;
++}
++inline void close_batch(){
++    if(!collect() || !binary_bytes)return;
++    FILE *f=binary();
++    log("importance22 bytes=%llu rows=%llu ok=%d",binary_bytes,samples,int(f && std::fflush(f)==0 && !std::ferror(f)));
++}
++}
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -12,6 +12,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
++#include "ps5lm-calibrate.hpp"
+ 
+ #include <assert.h>
+ #include <limits.h>
+@@ -2324,11 +2325,13 @@
+         }
+ 
+         if (!sched->callback_eval) {
+-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++            const int pos22=ps5lm22::pick(&split->graph);
++            enum ggml_status ec = pos22<0 ? ggml_backend_graph_compute_async(split_backend, &split->graph)
++                                           : ps5lm22::measure(split_backend,&split->graph,pos22);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
+-            if (split_backend->iface.graph_prerecord != NULL &&
++            if (!ps5lm22::collect() && split_backend->iface.graph_prerecord != NULL &&
+                 split_id + 1 < sched->n_splits &&
+                 splits[split_id + 1].backend_id == split_backend_id) {
+                 split_backend->iface.graph_prerecord(split_backend, &splits[split_id + 1].graph);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #pragma once
+ #include "ggml-vulkan-push-constants.h"
+ 
+@@ -296,6 +297,7 @@
+     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
+     const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
+     const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);
++    if(ps5lm22::probing)ps5lm22::pipeline(pipeline->name.c_str());
+     VK_LOG_DEBUG("ggml_vk_dispatch_pipeline(" << pipeline->name << ", {";
+     for (auto& buffer : descriptor_buffer_infos) {
+         std::cerr << "(" << buffer.buffer << ", " << buffer.offset << ", " << buffer.range << "), ";
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1435,6 +1435,8 @@
+     bool prerec_enabled {true};
+     bool prerec_recording {};
+     unsigned ps5lm_prerec_logs = 0;
++    unsigned cause22 = 0;
++    uint64_t cost22 = 0;
+     bool prerec_aborted {};
+     bool skip_next_miss_prefix {};
+     bool alt_bank_initialized {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #include "ps5lm-v13.h"
+ #include "ggml-vulkan-common.h"
+ #include "ggml-vulkan-uma.h"
+@@ -444,6 +445,8 @@
+     ggml_vk_graph_cleanup(ctx);
+     ctx->need_cleanup = false;
+     ggml_vk_swap_bank(ctx);
++    ++ps5lm22::vk_lost;
++    ps5lm22::vk_waste+=ctx->cost22;
+     ctx->prerec_cgraph = nullptr;
+     ctx->prerec_n_nodes = 0;
+     ctx->prerec_first_node = nullptr;
+@@ -13847,7 +13850,7 @@
+         const bool need_sk = (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k));
+         const bool need_arp = (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials));
+         if (subctx || need_x || need_y || need_sk || need_arp) {
+-            ctx->prerec_aborted = true;
++            ctx->cause22=1; ctx->prerec_aborted = true;
+             return;
+         }
+         return;
+@@ -16235,7 +16238,7 @@
+ 
+             if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + node_flops >= flops_per_submit) {
+                 if (prerecord_only) {
+-                    ctx->prerec_aborted = true;
++                    ctx->cause22=2; ctx->prerec_aborted = true;
+                     return false;
+                 }
+                 vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
+@@ -16557,7 +16560,7 @@
+                       (almost_ready && !ctx->almost_ready_fence_pending);
+ 
+         if (prerecord_only && submit && !is_last) {
+-            ctx->prerec_aborted = true;
++            ctx->cause22=3; ctx->prerec_aborted = true;
+             ctx->num_additional_fused_ops = 0;
+             ctx->fused_ops_write_mask = 0;
+             return false;
+@@ -16627,7 +16630,7 @@
+     out_total_flops = total_flops;
+     if (prerecord_only) {
+         if (submitted_nodes == 0 || ctx->compute_ctx.expired() || ctx->tensor_ctxs[submit_node_idx].expired()) {
+-            ctx->prerec_aborted = true;
++            ctx->cause22=4; ctx->prerec_aborted = true;
+             return false;
+         }
+         vk_context final_ctx = ctx->compute_ctx.lock();
+@@ -16675,6 +16678,8 @@
+     }
+ 
+     ctx->prerec_recording = true;
++    ctx->cause22=0;
++    const auto start22=ps5lm13::us();
+     ctx->prerec_aborted = false;
+ 
+     int exit_idx = -1;
+@@ -16683,9 +16688,13 @@
+     bool ok = ggml_vk_record_graph_nodes(ctx, cgraph, /*prerecord_only=*/true, exit_idx, total_flops, final_ctx);
+ 
+     ctx->prerec_recording = false;
++    ctx->cost22=ps5lm13::us()-start22;
++    ps5lm22::vk_us+=ctx->cost22;
+ 
+     if (!ok || ctx->prerec_aborted) {
+         ++ps5lm13::stats().prerecord_abort;
++        ++ps5lm22::vk_abort[ctx->cause22];
++        ps5lm22::vk_waste+=ctx->cost22;
+         if (ctx->ps5lm_prerec_logs < 3) {
+             ++ctx->ps5lm_prerec_logs;
+             GGML_LOG_WARN("PS5LM Vulkan: prerecord discarded (ok=%d, aborted=%d)\n", (int) ok, (int) ctx->prerec_aborted);
+@@ -16715,6 +16724,7 @@
+     ctx->do_add_rms_partials_offset_calculation = saved_do_add_rms_off;
+     ctx->prealloc_size_add_rms_partials_offset = saved_arp_off;
+ 
++    ++ps5lm22::vk_ok;
+     ctx->prerec_cgraph = cgraph;
+     ctx->prerec_n_nodes = cgraph->n_nodes;
+     ctx->prerec_first_node = cgraph->nodes[0];
+@@ -16762,6 +16772,7 @@
+         ctx->prerec_ctx.reset();
+ 
+         ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[exit_idx], exit_idx, false);
++        ++ps5lm22::vk_use;
+         ctx->last_total_flops = total_flops;
+ 
+         if (g_vk_cpu_prof.enabled) {
+diff --git a/ggml/src/ps5lm-calibrate.hpp b/ggml/src/ps5lm-calibrate.hpp
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ps5lm-calibrate.hpp
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ps5lm-v22.h"
++#include "ggml-backend.h"
++namespace ps5lm22 {
++// Rotating sparse sample. Read inputs just before this operation, while
++// their backing region is guaranteed live by the execution plan.
++inline bool eligible(const ggml_tensor *t){
++    if(t->op!=GGML_OP_MUL_MAT && t->op!=GGML_OP_MUL_MAT_ID)return false;
++    auto w=t->src[0],x=t->src[1];
++    if(!w||!x||!w->name[0]||!std::strstr(w->name,"weight")||x->ne[0]!=w->ne[0])return false;
++    return x->type==GGML_TYPE_F32 && x->nb[0]==4 && x->ne[0]>0 && x->ne[0]<=16384 &&
++        x->ne[1]>0 && x->ne[2]>0 && x->ne[3]==1;
++}
++inline uint32_t next22(){
++    static uint32_t r=170121;
++    r^=r<<13;r^=r>>17;r^=r<<5;
++    return r;
++}
++inline int pick(ggml_cgraph *g) {
++    if(!collect() || phase.load()<1 || stats().task.load()<0 || binary_bytes+65536>=binary_cap || (next22()&15))return -1;
++    // A Vulkan zero-miss prefix is an indivisible skip region. Never
++    // sample its placeholder inputs or split it before the aliased add.
++    if(g->n_nodes && !std::strncmp(g->nodes[0]->name,"ffn_moe_slots_miss",18))return -1;
++    int pos=-1,seen=0;
++    for(int i=0;i<g->n_nodes;i++)if(eligible(g->nodes[i]) && next22()%++seen==0)pos=i;
++    return pos;
++}
++inline void observe(ggml_tensor *t) {
++    auto x=t->src[1],w=t->src[0];
++    const size_t width=x->ne[0];
++    std::vector<float> buffer(width);
++    auto load=[&](int a,int b,Moments &m){
++        const size_t offset=x->nb[1]*a+x->nb[2]*b;
++        if(offset+4*width>ggml_nbytes(x)){++unmapped;return;}
++        ggml_backend_tensor_get(x,buffer.data(),offset,4*width);
++        if(!m.add(buffer.data(),width))++unmapped;
++    };
++    if(t->op==GGML_OP_MUL_MAT){
++        Moments m;
++        const int stride=std::max(1,int((x->ne[1]+7)/8));
++        for(int i=int(next22()%stride);i<x->ne[1];i+=stride)load(i,0,m);
++        save(w->name,-1,m);
++        return;
++    }
++    const auto ids=t->src[2];
++    if(!ids || ids->type!=GGML_TYPE_I32 || ids->ne[0]!=8 || ids->ne[1]!=x->ne[2] ||
++       ids->ne[2]!=1 || ids->ne[3]!=1 || ids->nb[0]!=4 || (x->ne[1]!=1 && x->ne[1]!=8)){++unmapped;return;}
++    const bool cached=std::strstr(w->name,"moe_cache.")!=nullptr;
++    const auto layer=std::strstr(w->name,"blk.");
++    int l=-1;
++    if(cached && (!layer || std::sscanf(layer,"blk.%d.",&l)!=1 || unsigned(l)>=NL ||
++        route[l].n!=8*ids->ne[1] || w->ne[2]!=route[l].slots)){++unmapped;return;}
++    int b=int(next22()%ids->ne[1]);
++    int32_t picked[8]{};
++    if(b*ids->nb[1]+sizeof picked>ggml_nbytes(ids)){++unmapped;return;}
++    ggml_backend_tensor_get(ids,picked,b*ids->nb[1],sizeof picked);
++    for(int k=0;k<8;k++){
++        if(picked[k]<0 || picked[k]>=w->ne[2])continue; // other half of overlap
++        int e=cached?route[l].ids[b*8+k]:picked[k];
++        if(unsigned(e)>=NE){++unmapped;continue;}
++        Moments m;load(k%x->ne[1],b,m);save(w->name,e,m);
++    }
++}
++inline ggml_status measure(ggml_backend_t backend,ggml_cgraph *g,int pos) {
++    auto beg=us();
++    auto run=[&](int a,int b){
++        auto v=ggml_graph_view(g,a,b);
++        return ggml_backend_graph_compute_async(backend,&v);
++    };
++    if(pos>0){
++        auto st=run(0,pos);
++        if(st!=GGML_STATUS_SUCCESS)return st;
++    }
++    ggml_backend_synchronize(backend);
++    auto t=g->nodes[pos];
++    try{observe(t);}catch(...){++dropped;}
++    auto start=us();
++    {std::lock_guard<std::mutex> guard(shader_lock);shader[0]=0;probing=true;}
++    auto st=run(pos,pos+1);
++    char label[sizeof shader]{};
++    {std::lock_guard<std::mutex> guard(shader_lock);probing=false;std::memcpy(label,shader,sizeof shader);}
++    if(st!=GGML_STATUS_SUCCESS)return st;
++    ggml_backend_synchronize(backend);
++    const auto elapsed=us()-start;
++    row("K\t%d\t%d\t%s\t%s\t%s\t%s\t%lld\t%lld\t%llu\t%llu\n",stats().task.load(),index(),
++        t->src[0]->name,ggml_type_name(t->src[0]->type),ggml_backend_name(backend),label[0]?label:"unknown",
++        (long long)t->src[1]->ne[1],(long long)t->src[1]->ne[2],elapsed,start-beg);
++    overhead+=us()-beg;
++    return pos+1<g->n_nodes?run(pos+1,g->n_nodes):GGML_STATUS_SUCCESS;
++}
++}
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #include "llama-memory-hybrid-idx.h"
+ 
+ #include "llama-impl.h"
+@@ -1504,6 +1505,12 @@
+             }
+         }
+ 
++        static const bool test22=ps5lm22::is("PS5LM_KPOOL","check");
++        static const bool fast22=ps5lm22::is("PS5LM_KPOOL","on");
++        const bool batch22=(test22||fast22) && compact && has_pcell && by_order && n_tokens>=2 &&
++            n_tokens<=8 && ps5lm13::stats().verifying.load() && sel_mask==nullptr;
++        // Never patch an index across calls. pcell, pidx, ext coords, new
++        // slots, generation and dump padding are rebuilt before reuse.
+         uint32_t last_nv = 0;
+         auto fill_mask = [&](auto * data) {
+             using T = std::remove_pointer_t<decltype(data)>;
+@@ -1515,14 +1522,32 @@
+                 const llama_pos    p = ubatch->pos[i];
+ 
+                 T * row = data + (size_t) i*n_pool;
+-                std::fill(row, row + n_pool, drop);
++                const uint32_t prev22=last_nv;
+ 
+                 const uint32_t p0 = seq_pool_start[s];
+                 const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+                 const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                     (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+                 last_nv = nv;
+-                std::fill(row + p0, row + p0 + nv, keep);
++                const bool reuse22=batch22 && i && p0==0 && ubatch->n_seq_id[i]==1 &&
++                    ubatch->n_seq_id[i-1]==1 && s==ubatch->seq_id[i-1][0] &&
++                    ubatch->pos[i]==ubatch->pos[i-1]+1 && nv>=prev22;
++                if(reuse22) {
++                    ++ps5lm22::krows;
++                    ps5lm22::mask(row,row-n_pool,n_pool,prev22,nv,keep,drop);
++                    if(test22){
++                        bool same=true;
++                        for(uint32_t x=0;x<n_pool;x++){
++                            T ref=x<nv?keep:drop;
++                            same &= !std::memcmp(row+x,&ref,sizeof(T));
++                            row[x]=ref;
++                        }
++                        if(!same)++ps5lm22::kbad;
++                    }
++                } else {
++                    std::fill(row,row+n_pool,drop);
++                    std::fill(row+p0,row+p0+nv,keep);
++                }
+ 
+                 if (gm != nullptr) {
+                     const uint32_t nvc = std::min(nv, n_top);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #include "llama-model-loader.h"
+ 
+ #include "ggml-alloc.h"
+@@ -862,6 +863,11 @@
+ 
+     n_kv      = gguf_get_n_kv(metadata);
+     n_tensors = weights_map.size();
++    if(ps5lm22::detail())for(const auto &item:weights_map){
++        const auto &w=item.second; const auto *t=w.tensor;
++        ps5lm22::row("W\t%u\t%zu\t%s\t%s\t%lld\t%lld\t%lld\t%lld\t%zu\n",unsigned(w.idx),w.offs,
++            t->name,ggml_type_name(t->type),(long long)t->ne[0],(long long)t->ne[1],(long long)t->ne[2],(long long)t->ne[3],ggml_nbytes(t));
++    }
+ 
+     fver = (enum llama_fver) gguf_get_version(metadata);
+ 
+@@ -2038,6 +2044,15 @@
+     std::vector<size_t> ctx_synth_indices;
+     for (struct ggml_tensor * cur : tensors) {
+         auto sit = synth_ops_by_dst.find(cur);
++        if(ps5lm22::detail()) {
++            ps5lm22::row("D\t%s\t%s\t%lld\t%lld\t%lld\t%lld\t%zu\t%d\n",cur->name,ggml_type_name(cur->type),
++                (long long)cur->ne[0],(long long)cur->ne[1],(long long)cur->ne[2],(long long)cur->ne[3],ggml_nbytes(cur),int(sit!=synth_ops_by_dst.end()));
++            if(sit!=synth_ops_by_dst.end()){
++                const auto &op=synth_ops[sit->second];
++                for(auto *w:op.srcs)ps5lm22::row("S\t%s\t%s\t%s\t%s\t%.9g\n",cur->name,w->tensor->name,
++                    ggml_type_name(w->tensor->type),ggml_type_name(cur->type),double(op.scale));
++            }
++        }
+         if (sit != synth_ops_by_dst.end()) {
+             ctx_synth_indices.push_back(sit->second);
+             continue;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #include "ps5lm-v15.h"
+ #include "llama-moe-cache.h"
+ 
+@@ -351,6 +352,15 @@
+         }
+         // Count only completed LRU plans. Phase 2 of APR overlap reuses
+         // the plan and must not double count a lookup or a replacement.
++        if(ps5lm22::detail() && unsigned(il)<ps5lm22::NL) {
++            auto &v=ps5lm22::layers[ps5lm22::index()][il];
++            v.calls++;v.routes+=n_ids;v.hit+=n_hit;v.miss+=fills.size()+cpu.size();
++            v.cpu+=cpu.size();v.evicted+=evictions15;
++            for(size_t j=0;j<n_ids;j++) if(unsigned(ids[j])<ps5lm22::NE)++v.freq[ids[j]];
++            auto &map=ps5lm22::route[il];
++            map.n=n_ids<=sizeof(map.ids)/sizeof(map.ids[0])?int(n_ids):0;map.slots=n_slots;
++            if(map.n)std::copy(ids,ids+map.n,map.ids);
++        }
+         ps5lm15::counters().plan(n_ids, route_hits15, uniq.size(), n_hit,
+                                  fills.size()+cpu.size(), evictions15);
+         return true;
+@@ -792,6 +802,8 @@
+                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
++                    if(ps5lm22::detail())ps5lm22::row("G\t%d\t%d\t%zu\t%s\t%s\t%zu\t%d\n",
++                        int(il),int(ig),ip,l.experts[ip]->name,ggml_type_name(cached->type),cached->nb[2],int(g.n_slots));
+                 }
+                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
+@@ -1480,6 +1492,9 @@
+         }
+     };
+ 
++    int probe_next22=-1,probe_n22=0;
++    float probe_data22[8*256]{};
++    bool probe22[8][256]{};
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+         prof_scope prof_guard(prof, model);
+         const auto it = layer_of.find(src);
+@@ -1548,6 +1563,10 @@
+                 stats_file.ranges += ovl.n_ranges;
+                 stats_file.bytes  += ovl.bytes;
+                 ps5lm15::counters().read(ovl.bytes,dt_us);
++                if(ps5lm22::detail() && unsigned(il)<ps5lm22::NL) {
++                    auto &v=ps5lm22::layers[ps5lm22::index()][il];
++                    v.bytes+=ovl.bytes;v.io+=dt_us;
++                }
+             } else if (ovl.used_shadow_pf) {
+                 if (!split_a_shadow1 && p1_ptr != nullptr) { model.prefetch_ranges(p1_ptr, p1_n); }
+                 if (!split_a_shadow2 && p2_ptr != nullptr) { model.prefetch_ranges(p2_ptr, p2_n); }
+@@ -1643,6 +1662,10 @@
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
+         prof.t_plan += ggml_time_us() - t_plan0;
++        if(ps5lm22::detail() && unsigned(il)<ps5lm22::NL) {
++            auto &r=ps5lm22::layers[ps5lm22::index()][il];
++            r.group=l.ig;r.plan+=ggml_time_us()-t_plan0;
++        }
+         if (has_cpu) {
+             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+             for (int32_t e : l.cpu_experts) {
+@@ -1870,6 +1893,37 @@
+         const int64_t nt13=sel->src[0]->ne[1];
+         const bool verify13=ps5lm13::stats().verifying.load(std::memory_order_acquire);
+         verify_batch13=on_disk && nt13>=2 && nt13<=8 && verify13;
++        // Observe next-layer top-8 only. Never feed these guesses into
++        // actual routing, LRU residency, or the single-token APR path.
++        if (ps5lm22::shadow() && ps5lm22::index()==3 && verify_batch13 && unsigned(il)<ps5lm22::NL && n_used==8) {
++            auto &r=ps5lm22::layers[3][il];
++            const auto t=ggml_time_us();
++            if(probe_next22==il && probe_n22==nt13) {
++                for(int b=0;b<nt13;b++)for(int k=0;k<8;k++) {
++                    int e=ids[b*8+k];
++                    ++r.actual;
++                    if(unsigned(e)<256 && probe22[b][e]) ++r.matched;
++                }
++                r.predicted+=nt13*8;
++            }
++            probe_next22=-1;
++            const auto *out=l.shadow_logits;
++            if(out && out->buffer && out->type==GGML_TYPE_F32 && out->ne[0]==256 &&
++               out->ne[1]==nt13 && ggml_is_contiguous(out) && ggml_nelements(out)==nt13*256) {
++                ggml_backend_synchronize(backend);
++                ggml_backend_tensor_get(out,probe_data22,0,size_t(nt13)*256*sizeof(float));
++                for(int b=0;b<nt13;b++){
++                    auto *row=probe_data22+b*256;
++                    std::fill_n(probe22[b],256,false);
++                    for(int k=0;k<8;k++){
++                        int best=int(std::max_element(row,row+256)-row);
++                        probe22[b][best]=true;row[best]=-INFINITY;
++                    }
++                }
++                probe_next22=il+1;probe_n22=int(nt13);
++            }
++            r.predict_us+=ggml_time_us()-t;
++        }else probe_next22=-1;
+         if (verify13 && on_disk && !verify_batch13) {
+             auto & a=ps5lm13::apr();
+             (nt13<=1?a.single:a.oversize).fetch_add(1,std::memory_order_relaxed);
+@@ -2287,6 +2341,10 @@
+                 stats_file.ranges += reqs.size();
+                 stats_file.bytes  += bytes;
+                 ps5lm15::counters().read(bytes,dt_us);
++                if(ps5lm22::detail() && unsigned(il)<ps5lm22::NL) {
++                    auto &v=ps5lm22::layers[ps5lm22::index()][il];
++                    v.bytes+=bytes;v.io+=dt_us;
++                }
+                 reqs.clear();
+             }
+             return bytes;
+@@ -2312,6 +2370,10 @@
+             const auto dt15=ggml_time_us()-t_start_us;
+             stats_file.t_us += dt15;
+             ps5lm15::counters().read(used,dt15);
++                if(ps5lm22::detail() && unsigned(il)<ps5lm22::NL) {
++                    auto &v=ps5lm22::layers[ps5lm22::index()][il];
++                    v.bytes+=used;v.io+=dt15;
++                }
+             prof.t_read += ggml_time_us() - t_start_us;
+             const int64_t t_up0 = ggml_time_us();
+             stats_file.calls  += 1;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #include "models.h"
+ #include "../llama-moe-cache.h"
+ #include "llama-impl.h"
+@@ -1388,9 +1389,9 @@
+     }();
+     if (moe_cache != nullptr) {
+         const bool has_shexp_pre = (layer.ffn_gate_up_shexp != nullptr || layer.ffn_up_shexp != nullptr);
+-        const bool want_shadow1  = (shadow_k_cfg  > 0 && nt == 1 && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr);
++        const bool want_shadow1  = (((shadow_k_cfg > 0 && nt==1) || (ps5lm22::shadow() && nt>=2 && nt<=8)) && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr);
+         const bool want_shadow2  = (shadow_k2_cfg > 0 && nt == 1 && il + 2 < n_layer && model.layers[il + 2].ffn_gate_inp != nullptr);
+-        const bool shadow1_in_split_a = want_shadow1 && moe_cache->overlap_enabled() && has_shexp_pre;
++        const bool shadow1_in_split_a = want_shadow1 && nt==1 && moe_cache->overlap_enabled() && has_shexp_pre;
+         const bool shadow2_in_split_a = want_shadow2 && moe_cache->overlap_enabled() && has_shexp_pre;
+ 
+         moe_cache->set_shadow_ids(il, nullptr);
+diff --git a/tools/server/ps5lm-ssd.hpp b/tools/server/ps5lm-ssd.hpp
+--- a/tools/server/ps5lm-ssd.hpp
++++ b/tools/server/ps5lm-ssd.hpp
+@@ -36,6 +36,7 @@
+     uint64_t hash = 0;
+     // RAM-only policy hint, owned by the server thread. Never part of a file or a validity check.
+     bool turn20=false;
++    bool early22=false;
+     int task13=-1;
+     long long n13=0;
+     std::atomic<int> state{0}; // pending, published (+1), invalid (-1)
+@@ -384,12 +385,18 @@
+                 else { edge_b=p.n_tokens; break; }
+             }
+         }
++        int64_t early=-1;
++        if(limit>=8)for(const auto &q:points){
++            if(q->ssd11 && q->ssd11->early22 && q->ssd11->state.load()==1){
++                early=q->n_tokens;break;
++            }
++        }
+         // Protect the system boundary, the pre-generation point and the newest
+         // point. Thin dense clusters before dropping well-spaced older points.
+         for(auto i=points.begin();i!=points.end();++i) {
+             auto next=std::next(i);
+             if(i==pre || next==points.end() || (*i)->pinned || (*i)->n_tokens==resume) continue;
+-            if ((*i)->n_tokens==edge_a || (*i)->n_tokens==edge_b) continue;
++            if ((*i)->n_tokens==early || (*i)->n_tokens==edge_a || (*i)->n_tokens==edge_b) continue;
+             const auto distance=(*next)->n_tokens-(*i)->n_tokens;
+             if(distance<closest){closest=distance; victim=i;}
+         }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #include "ps5lm-v13.h"
+ #include "server-context.h"
+ #include "ps5lm-pair.hpp"
+@@ -582,6 +583,9 @@
+     ps5lm13::Window diag13;
+     ps5lm15::Request perf15;
+     ps5lm13::HintTrial trial14;
++    ps5lm22::Output output22;
++    ps5lm13::U verify22=0;
++    bool repeated22=false;
+     ps5lm_ssd::Pending<common_prompt_checkpoint> pending13;
+     bool aborted13=false, checked13=false;
+     void span13(const char * why) {
+@@ -1094,6 +1098,23 @@
+ 
+             if (task->type == SERVER_TASK_TYPE_COMPLETION) {
+                 if (perf15.started) {
++                    if(ps5lm22::detail() && !aborted13 && !ps5lm13::restart_needed()){
++                        ps5lm22::row("R\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%llu\t%llu\t%llu\t%llu\t%d\t%d\t%u\t%.6g\t%llu\n",
++                            task->id,int(task->role17)+1,int(n_ctx),(long long)stats.n_prompt_cached,
++                            (long long)stats.n_prompt_processed,(long long)stats.n_gen,output22.thought,output22.repeat,
++                            output22.blocks,ps5lm13::us()-perf15.started,int(stats.n_draft_tokens),int(stats.n_draft_accepted),
++                            smpl?unsigned(common_sampler_get_seed(smpl.get())):0u,double(task->params.sampling.min_p),
++                            (unsigned long long)ps5lm13::stats().largest.load());
++                    }
++                    output22.report(task->id);
++                    ps5lm22::record(task->id,int(task->role17)+1,stats.n_prompt_cached,stats.n_prompt_processed,
++                        stats.n_gen,task->queued13 && task->queued13<=perf15.started ? perf15.started-task->queued13 : 0,
++                        ps5lm13::us()-perf15.started,perf15.cancelled || aborted13);
++                    ps5lm22::report_vk(task->id);
++                    ps5lm13::log("kpool22 task=%d rows=%llu mismatch=%llu",task->id,ps5lm22::krows.load(),ps5lm22::kbad.load());
++                    if(!aborted13 && !ps5lm13::restart_needed())ps5lm22::drain(task->id);
++                    ps5lm22::close_batch();
++                    ps5lm22::phase=0;
+                     perf15.finish(task->id,task->queued13,aborted13);
+                     // stats are reset below. Never include generated tokens or draft verification.
+                     ps5lm15::ledger().report(task->id,task->session15,stats.n_prompt_cached,stats.n_prompt_processed);
+@@ -1734,6 +1755,7 @@
+         const bool is_resume = sleeping;
+ 
+         params_base = params;
++        package22=0;
+         if (params_base.n_ctx_checkpoints > 16) {
+             params_base.n_ctx_checkpoints = 16;
+         }
+@@ -2221,6 +2243,9 @@
+             }
+             SRV_TRC("%s", "use `--cache-ram 0` to disable the RAM prompt cache\n");
+ 
++            // Bind all flavors of persistent state to every byte of the
++            // installed package. The digest is computed once per load.
++            identity22();
+             pmf1_fingerprint fp;
+             fp.format_version = 1;
+             fp.n_ctx          = n_ctx;
+@@ -2327,6 +2352,8 @@
+                     mh.update(&ybs, sizeof(ybs));
+                     mh.update(&params_base.yarn_orig_ctx, sizeof(params_base.yarn_orig_ctx));
+                 }
++                const auto digest22=identity22();
++                mh.update(&digest22,sizeof digest22);
+                 fp.model_hash = mh.checksum();
+             }
+             if (mctx != nullptr && !params_base.mmproj.path.empty()) {
+@@ -2384,6 +2411,52 @@
+ 
+     // identity of the model and of the context layout: a prefix state made with another
+     // model, quantization, context size or KV type must never be restored
++    mutable uint64_t package22=0;
++    uint64_t identity22() const {
++        if (package22) return package22;
++        const auto start=ps5lm13::us();
++        disk_fast_hasher h;
++        const auto hash=[&](const std::string &name) {
++            h.update(name.data(),name.size());
++            std::FILE *f=std::fopen(name.c_str(),"rb");
++            if(!f)return false;
++            static unsigned char block[256*1024];
++            size_t n; uint64_t bytes=0;
++            while((n=std::fread(block,1,sizeof block,f))!=0){h.update(block,n);bytes+=n;}
++            bool ok=bytes && std::feof(f) && !std::ferror(f);
++            std::fclose(f);h.update(&bytes,sizeof bytes);
++            return ok;
++        };
++        bool ok=hash(params_base.model.path);
++        for(int part=1;part<256 && ok;part++){
++            auto path=std::getenv(("PS5LM_PKG_PART_"+std::to_string(part)).c_str());
++            if(!path || !*path)break;
++            ok=hash(path);
++        }
++        if(ctx_dft)ok=ok && hash(params_base.speculative.draft.mparams.path);
++        for(const char *k:{"LLAMA_GATE_INP_QUANT","LLAMA_STREAM_TOK_EMBD","LLAMA_STREAM_ROWS",
++                            "PS5LM_KPOOL","PS5LM_SHADOW","GGML_VK_RDNA2_MATVEC"}){
++            h.update(k,std::strlen(k));
++            const char *v=std::getenv(k);if(v)h.update(v,std::strlen(v));
++        }
++        const int flags[]={int(params_base.flash_attn_type),int(params_base.n_gpu_layers),
++            int(params_base.n_ubatch),int(params_base.cache_type_k),int(params_base.cache_type_v),int(ps5lm22::collect())};
++        h.update(flags,sizeof flags);
++        if(!ok){const auto salt=ps5lm13::stats().run;h.update(&salt,sizeof salt);}
++        package22=h.checksum()|1ULL;
++        ps5lm22::fingerprint=package22;
++        if(ps5lm22::detail()){
++            ps5lm22::row("P\t%llu\t%u\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
++                (unsigned long long)package22,(unsigned)llama_n_ctx(ctx_tgt),flags[0],flags[1],flags[2],flags[3],flags[4],flags[5],int(ok));
++            for(const auto *k:{"LLAMA_GATE_INP_QUANT","PS5LM_HINTS","PS5LM_KPOOL","PS5LM_SHADOW","PS5LM_QUANT",
++                               "PS5LM_MINP","PS5LM_SEED","PS5LM_BUDGET","LLAMA_REPLY_AS_GENERATED"}){
++                const char *v=std::getenv(k);
++                ps5lm22::row("M\t%s\t%.32s\n",k,v?v:"default");
++            }
++        }
++        ps5lm13::log("identity22 complete=%d hash=%llu ms=%llu",int(ok),(unsigned long long)package22,(ps5lm13::us()-start)/1000);
++        return package22;
++    }
+     uint64_t sys_cache_fingerprint() const {
+         uint64_t h = 14695981039346656037ull;
+         auto mix = [&](const void * p, size_t n) {
+@@ -2395,7 +2468,8 @@
+         };
+         auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
+ 
+-        mix("SYSK1", 5);
++        mix("SYS22", 5);
++        mix_u64(identity22());
+         mix_u64(ps5lm18::sys_tag(disk_fast_hasher::active_mode_tag()));
+         mix_u64(llama_model_n_params(model_tgt));
+         mix_u64(llama_model_size(model_tgt));
+@@ -2733,6 +2807,16 @@
+         if (transient17) slot.prompt_clear();
+         const int64_t after_save = ggml_time_us();
+         prompt_cache->selected20=-1;
++        prompt_cache->system22=0;
++        if (sys_cache && paired12() && task.params.cache_prompt && !task.is_stateless() &&
++            task.n_tokens_shared==0 && get_task_lora(task).empty() && task.type==SERVER_TASK_TYPE_COMPLETION) {
++            if(const auto *e=sys_cache->find(task.tokens,task.tokens.size()?task.tokens.size()-1:0)){
++                if (e->size_seq && e->size_dft) {
++                    prompt_cache->system22=int(e->tokens.size());
++                    prompt_cache->system_bytes22=e->size_seq+e->size_dft+e->size_spec;
++                }
++            }
++        }
+         const bool ok = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), spec.get(), task.id);
+         if (ok) ps5lm20::trace(task,"snapshot",prompt_cache->selected20);
+         SRV_INF("PS5TRACE switch task=%d slot=%d stored=%d save_ms=%.1f lookup_ok=%d lookup_ms=%.1f disk_mib=%.1f budget_mib=%.1f\n",
+@@ -2917,6 +3001,37 @@
+             }
+ 
+             try {
++                auto &cfg22=task.params.sampling;
++                slot.output22={};
++                slot.verify22=0;
++                auto &o22=slot.output22;
++                if(cfg22.reasoning_budget_start.size()==1 && !cfg22.reasoning_budget_end.empty() &&
++                        cfg22.reasoning_budget_end.front().size()==1){
++                    o22.start=cfg22.reasoning_budget_start.front();
++                    o22.end=cfg22.reasoning_budget_end.front()[0];
++                    o22.valid=true;
++                    for(auto t: common_tokenize(llama_model_get_vocab(model_tgt),cfg22.generation_prompt,false,true)){
++                        if(t==o22.start)o22.in=true;
++                        if(t==o22.end)o22.in=false;
++                    }
++                }
++                if(!o22.valid && params_base.model.path.find("Swift-Qwen4")!=std::string::npos){
++                    const auto *v=llama_model_get_vocab(model_tgt);
++                    const auto begin=common_tokenize(v,"<think>",false,true),end=common_tokenize(v,"</think>",false,true);
++                    if(begin.size()==1 && end.size()==1 && begin[0]!=end[0]){
++                        o22.valid=true;o22.start=begin[0];o22.end=end[0];
++                        for(auto t: common_tokenize(v,cfg22.generation_prompt,false,true)){
++                            if(t==o22.start)o22.in=true;
++                            if(t==o22.end)o22.in=false;
++                        }
++                    }
++                }
++                if(task.type==SERVER_TASK_TYPE_COMPLETION && task.role17==ps5lm17::Role::chat){
++                    if(ps5lm22::is("PS5LM_MINP","0"))cfg22.min_p=0;
++                    if(ps5lm22::is("PS5LM_MINP","0.05"))cfg22.min_p=0.05f;
++                    const char *seed22=std::getenv("PS5LM_SEED");
++                    if(seed22 && *seed22>='0' && *seed22<='9')cfg22.seed=uint32_t(std::strtoul(seed22,nullptr,10));
++                }
+                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+             } catch (std::exception & e) {
+                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
+@@ -2998,7 +3113,9 @@
+                     merged.insert(merged.end(), next.begin() + n_next, next.end());
+ 
+                     // the prompt built here must say what the prompt that came in says, or it is not used
+-                    if (!reply_says_the_same(shape, merged, next, n_past)) {
++                    const bool equal22=reply_says_the_same(shape, merged, next, n_past);
++                    ps5lm13::log("reply22 task=%d lcp=%zu cached=%zu incoming=%zu equal=%d",task.id,n_past,n_cached,n_next,int(equal22));
++                    if (!equal22) {
+                         SLT_WRN(slot, "previous reply not kept: with the slot's tokens to %zu the prompt would not say the same (it differs at %zu)\n",
+                                 n_cached, n_past);
+                     } else {
+@@ -3036,6 +3153,8 @@
+         if (slot.task->type==SERVER_TASK_TYPE_COMPLETION) {
+             slot.diag13.begin(0);
+             slot.perf15.begin(slots.size()==1);
++            ps5lm22::role=slots.size()==1 ? int(slot.task->role17)+1 : 0;
++            ps5lm22::phase=slots.size()==1 ? 1:0;
+             ps5lm13::stats().task=slot.task->id;
+             ps5lm13::stats().progress=0;
+             ps5lm13::log("launch task=%d slot=%d wait_ms=%llu paired=%d",slot.task->id,slot.id,
+@@ -3084,6 +3203,20 @@
+         const std::string token_str = result.text_to_send;
+         slot.sampled = result.tok;
+ 
++        slot.output22.token(result.tok);
++        // Only the active thinking span can receive reasoning_end. Preserve
++        // XHigh and allow long productive answers to continue unchanged.
++        auto &r22=slot.output22;
++        if(r22.in && !r22.closed && !r22.forced && r22.valid && slot.smpl &&
++            slot.task->role17==ps5lm17::Role::chat && slot.task->params.sampling.reasoning_control &&
++            ps5lm22::is("PS5LM_BUDGET","adaptive") && r22.repeating()){
++            const auto budget22=std::clamp(slot.task->params.n_predict/3,4096,12288);
++            if(r22.thought>=unsigned(budget22) && r22.old*10>=r22.recent*9){
++                r22.forced=true;
++                const bool applied=common_sampler_reasoning_budget_force(slot.smpl.get());
++                ps5lm13::log("adaptive22 task=%d budget=%d thought=%llu applied=%d",slot.task->id,budget22,r22.thought,int(applied));
++            }
++        }
+         slot.generated.append(token_str, result.tok);
+         if (slot.task->params.return_tokens) {
+             slot.generated_tokens.push_back(result.tok);
+@@ -3932,6 +4065,11 @@
+             })) {
+             cur.ssd11->turn20=true;
+             ps5lm13::log("turn_edge task=%d n=%lld",id_task,(long long)cur.n_tokens);
++        }
++        if (disk11 && cur.ssd11 && slot.task && slot.task->role17==ps5lm17::Role::chat &&
++            cur.n_tokens>0 && std::strcmp(role16,"pre-generation")==0 && !cur.pinned) {
++            cur.ssd11->early22=true;
++            ps5lm13::log("early22 task=%d n=%lld",id_task,(long long)cur.n_tokens);
+         }
+         auto &points11=slot.prompt.checkpoints;
+         if (disk11) {
+@@ -5374,6 +5512,7 @@
+ 
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
++            ps5lm22::phase=slots.size()==1 ? 4:0;
+             const auto start13=ps5lm13::us();
+             queue_tasks.yield_to_queue([&]() {
+                 common_speculative_draft(spec.get());
+@@ -6185,6 +6324,8 @@
+                                             ps5lm_ssd::before_user20(here,total9,[&](int64_t n){
+                                                 return slot.task->params.message_spans.is_user_start((int32_t)n);
+                                             })) p.ssd11->turn20=true;
++                                        if(same && here==tail9 && p.ssd11 && !p.pinned &&
++                                            slot.task->role17==ps5lm17::Role::chat)p.ssd11->early22=true;
+                                         existing |= same;
+                                         ++it;
+                                     }
+@@ -6574,10 +6715,12 @@
+         try {
+             const auto start13=ps5lm13::us();
+             const bool verifying13=paired12() && batch.slot_batched && !batch.slot_batched->spec_draft.empty();
+-            auto * trial14=verifying13 && slots.size()==1 && batch.slot_batched->task && !batch.slot_batched->spec_is_replay
++            auto * trial14=ps5lm22::hints()<0 && verifying13 && slots.size()==1 && batch.slot_batched->task && !batch.slot_batched->spec_is_replay
+                     ? &batch.slot_batched->trial14 : nullptr;
+             const auto before14=trial14 ? ps5lm13::Delta::sample() : ps5lm13::Delta{};
+-            ps5lm13::Verify verify13(verifying13,!trial14 || trial14->enabled());
++            ps5lm13::Verify verify13(verifying13,trial14 ? trial14->enabled() : ps5lm22::hints()!=0);
++            ps5lm22::phase=slots.size()!=1 ? 0 : verifying13?3:(batch.slot_batched && batch.slot_batched->state==SLOT_STATE_GENERATING ? 2:1);
++            if(verifying13)batch.slot_batched->repeated22=batch.slot_batched->output22.repeating();
+             queue_tasks.yield_to_queue([&]() {
+                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                 if (ret == 0 && has_output) {
+@@ -6588,6 +6731,7 @@
+                 auto & window13=batch.slot_batched->diag13;
+                 const auto dt13=ps5lm13::us()-start13;
+                 window13.target+=dt13;
++                if(verifying13) batch.slot_batched->verify22+=dt13;
+                 if (trial14 && batch.slot_batched->task && ret==0 && !ps5lm13::restart_needed()) {
+                     trial14->add(batch.slot_batched->task->id,batch.view.size(),dt13,
+                                  before14,ps5lm13::Delta::sample());
+@@ -7104,6 +7248,9 @@
+             slot.stats.update_gen_last();
+ 
+             // update how many tokens out of those tested were accepted
++            auto &bin22=slot.output22.bins[int(slot.repeated22)];
++            ++bin22.rounds;bin22.proposed+=n_draft;bin22.accepted+=n_accepted;
++            bin22.usec+=slot.verify22;slot.verify22=0;
+             slot.stats.n_draft_accepted += n_accepted;
+             slot.stats.n_draft_verif_steps += 1;
+ 
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-v22.h"
+ #include "ps5lm-v13.h"
+ #include "ps5lm-v18.hpp"
+ #include "server-task.h"
+@@ -491,6 +492,8 @@
+     const char * stage13="queued";
+     auto rm_func = [id_target,&stage13](const server_task & task) {
+         if (task.id == id_target && task.queued13) {
++            if(task.type==SERVER_TASK_TYPE_COMPLETION) ps5lm22::record(task.id,int(task.role17)+1,0,0,0,
++                ps5lm13::us()-task.queued13,0,true,true);
+             ps5lm13::log("cancel task=%d stage=%s wait_ms=%llu",task.id,stage13,(ps5lm13::us()-task.queued13)/1000);
+         }
+         return task.id == id_target;
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -4468,6 +4468,16 @@
+             if (lo>=0) best19.past=ps5lm19::plan(prompt,lcp_best,tokens_new.size(),covers?lo:INT32_MAX).n_past;
+         }
+         ps5lm_trace::Lookup trace;
++        const int live22=best19.past;
++        // The system cache is loaded later with its usual integrity checks.
++        // Leave a verified resident pair intact. If an empty slot prefers SYS
++        // a failed SYS load falls back to safe prompt evaluation.
++        if (paired19 && !best19.past && system22>0) {
++            ps5lm19::Rank sys{system22,system_bytes22,0};
++            if(sys.wins(best19))best19=sys;
++            ps5lm13::log("sys_rank22 task=%d past=%d read_B=%llu net=%lld",trace_id,system22,
++                (unsigned long long)system_bytes22,(long long)sys.net());
++        }
+         auto it_best = states.end();
+ 
+         // find the most similar cached prompt, that would also preserve the most context
+@@ -4551,7 +4561,7 @@
+                 trace.outcome(disk,lcp_best), disk ? "ssd" : it_best != states.end() ? "ram" : is_empty ? "empty" : "live", lcp_best);
+ 
+         if (it_best == states.end()) {
+-            if (paired19 && !had_load_failure && best19.past==0) {
++            if (paired19 && !had_load_failure && live22==0) {
+                 // A miss must not be reported as a successful restore.
+                 clear19();
+                 ps5lm13::log("cache_miss task=%d slot=%d clean=1",trace_id,id_slot);
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -466,7 +466,9 @@
+ };
+ 
+ struct server_prompt_cache {
+-    int selected20=-1; // unrounded LCP of the selected snapshot, for diagnostics only
++    int selected20=-1;
++    int system22=0;
++    uint64_t system_bytes22=0; // unrounded LCP of the selected snapshot, for diagnostics only
+     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens,
+                         std::string disk_dir = "", int32_t limit_disk_mib = 4096,
+                         const pmf1_fingerprint * manifest_fp = nullptr);

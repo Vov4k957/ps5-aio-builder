@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V21 - reasoning control and sampler diagnostics
+name: PS5LM PPSA99575 V22 - paired cache and calibration
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -16,7 +16,7 @@ permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5LM V21 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
+    name: PS5LM V22 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
@@ -31,7 +31,7 @@ jobs:
       BUILD_JOBS: '4'
       PS5LM_V19_FTP: ${{ inputs.legacy_ftp && 'legacy' || 'fast' }}
       IQ_GRID_0109: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'disabled' || 'enabled' }}
-      PS5LM_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'V21-control' || 'V21' }}
+      PS5LM_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'V22-control' || 'V22' }}
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
       - name: Public cross-build prerequisites
@@ -771,7 +771,10 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/ci/v20/check.sh"
       - name: Verify V21 live reasoning control and sampler diagnostics
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v21/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V22/V21}" bash "$GITHUB_WORKSPACE/.github/ci/v21/check.sh"
+      - name: Verify V22 cache selection, menu migration and calibration
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v22/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
