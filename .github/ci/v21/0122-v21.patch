@@ -1,0 +1,45 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V20 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V21 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2027,4 +2027,18 @@
+             }
+ 
++            // V21: report the resolved target sampler, not just request overrides.
++            // No prompt, token IDs, completion IDs or grammar text.
++            if (slot.smpl) {
++                const auto & s21 = task.params.sampling;
++                ps5lm13::log("sampling task=%d temp=%.9g top_k=%d top_p=%.9g min_p=%.9g typical=%.9g "
++                    "repeat=%.9g last_n=%d presence=%.9g frequency=%.9g dry=%.9g xtc=%.9g dyn=%.9g "
++                    "mirostat=%d seed_in=%u seed_chain=%u predict=%d budget=%d ctl=%d start=%zu ends=%zu force=%zu backend=%d",
++                    int(task.id), double(s21.temp), int(s21.top_k), double(s21.top_p), double(s21.min_p), double(s21.typ_p),
++                    double(s21.penalty_repeat), int(s21.penalty_last_n), double(s21.penalty_present), double(s21.penalty_freq),
++                    double(s21.dry_multiplier), double(s21.xtc_probability), double(s21.dynatemp_range), int(s21.mirostat),
++                    unsigned(s21.seed), unsigned(common_sampler_get_seed(slot.smpl.get())), int(task.params.n_predict),
++                    int(s21.reasoning_budget_tokens), int(s21.reasoning_control), s21.reasoning_budget_start.size(),
++                    s21.reasoning_budget_end.size(), s21.reasoning_budget_forced.size(), int(use_backend_sampling));
++            }
+             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
+             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
+@@ -3075,6 +3089,8 @@
+                         }
+                         // act on the live slot mid generation, never defer
+-                        common_sampler_reasoning_budget_force(slot->smpl.get());
+-                        res->success = true;
++                        // False if there is no active reasoning section or it already closed.
++                        res->success = common_sampler_reasoning_budget_force(slot->smpl.get());
++                        ps5lm13::log("reasoning_end task=%d applied=%d", int(slot->task->id), int(res->success));
++                        if (!res->success) res->message = "reasoning is not active";
+                     } else if (slot->rt) {
+                         // a cancel acts now, everything else runs after what is already queued

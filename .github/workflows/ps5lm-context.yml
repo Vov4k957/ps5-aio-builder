@@ -1,9 +1,13 @@
-name: PS5LM PPSA99575 V20 - turn checkpoints and prefix diagnostics
+name: PS5LM PPSA99575 V21 - reasoning control and sampler diagnostics
 on:
   push:
     branches: ['ci/ps5lm-fast']
   workflow_dispatch:
     inputs:
+      disable_0109:
+        description: Build only the diagnostic variant without 0109
+        type: boolean
+        default: false
       legacy_ftp:
         description: Use the v18 FTP transport for rollback or comparison
         type: boolean
@@ -12,15 +16,7 @@ permissions:
   contents: read
 jobs:
   ps5-title:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: V20
-            grid: enabled
-          - variant: V20-control
-            grid: disabled
-    name: PS5LM ${{ matrix.variant }} (0109 ${{ matrix.grid }})
+    name: PS5LM V21 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
@@ -34,7 +30,8 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       BUILD_JOBS: '4'
       PS5LM_V19_FTP: ${{ inputs.legacy_ftp && 'legacy' || 'fast' }}
-      IQ_GRID_0109: ${{ matrix.grid }}
+      IQ_GRID_0109: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'disabled' || 'enabled' }}
+      PS5LM_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'V21-control' || 'V21' }}
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
       - name: Public cross-build prerequisites
@@ -772,6 +769,9 @@ jobs:
       - name: Test V20 turn boundaries, SSD rotation and paired recovery
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v20/check.sh"
+      - name: Verify V21 live reasoning control and sampler diagnostics
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v21/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -809,34 +809,34 @@ jobs:
           import json, os
           param=json.loads((root/'sce_sys/param.json').read_text())
           assert param['titleId']=='PPSA99575'
-          assert param['localizedParameters']['en-US']['titleName']=='PS5LM ${{ matrix.variant }}'
+          assert param['localizedParameters']['en-US']['titleName']=='PS5LM ${{ env.PS5LM_VARIANT }}'
           report=Path('build/native-ci/result.json')
           result=json.loads(report.read_text())
-          result.update(variant='${{ matrix.variant }}',iq_grid=os.environ['IQ_GRID_0109'],ftp=os.environ['PS5LM_V19_FTP'])
+          result.update(variant='${{ env.PS5LM_VARIANT }}',iq_grid=os.environ['IQ_GRID_0109'],ftp=os.environ['PS5LM_V19_FTP'])
           report.write_text(json.dumps(result,indent=2)+'\n')
           (root/'models').mkdir(exist_ok=True)
           config=root/'config'
           assert not config.exists() or (config.is_dir() and not any(config.iterdir()))
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-${{ matrix.variant }}.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-${{ env.PS5LM_VARIANT }}.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   if p != config:
                       z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-${{ matrix.variant }}.zip') as z:
+          with ZipFile('PS5LM-${{ env.PS5LM_VARIANT }}.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert not any(n.startswith('PPSA99575/config/') for n in z.namelist())
               assert z.getinfo('PPSA99575/eboot.bin').file_size>0
           ARCHIVE
-          stat --format='%n %s bytes' PS5LM-${{ matrix.variant }}.zip
-          sha256sum PS5LM-${{ matrix.variant }}.zip
+          stat --format='%n %s bytes' PS5LM-${{ env.PS5LM_VARIANT }}.zip
+          sha256sum PS5LM-${{ env.PS5LM_VARIANT }}.zip
 
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-PPSA99575-${{ matrix.variant }}
+          name: PS5LM-PPSA99575-${{ env.PS5LM_VARIANT }}
           path: |
-            ps5lm/PS5LM-${{ matrix.variant }}.zip
+            ps5lm/PS5LM-${{ env.PS5LM_VARIANT }}.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
