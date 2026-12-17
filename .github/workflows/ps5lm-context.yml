@@ -1,8 +1,13 @@
-name: PS5LM PPSA99575 V18 - paired chat snapshots and IQ grid comparison
+name: PS5LM PPSA99575 V19 - verified paired restore and FTP
 on:
   push:
     branches: ['ci/ps5lm-fast']
   workflow_dispatch:
+    inputs:
+      legacy_ftp:
+        description: Use the v18 FTP transport for rollback or comparison
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -11,9 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: V18
+          - variant: V19
             grid: enabled
-          - variant: V18-control
+          - variant: V19-control
             grid: disabled
     name: PS5LM ${{ matrix.variant }} (0109 ${{ matrix.grid }})
     runs-on: ubuntu-24.04
@@ -28,6 +33,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       BUILD_JOBS: '4'
+      PS5LM_V19_FTP: ${{ inputs.legacy_ftp && 'legacy' || 'fast' }}
       IQ_GRID_0109: ${{ matrix.grid }}
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
@@ -760,6 +766,9 @@ jobs:
       - name: Verify V18 pair I/O, cache version, menu, kpool and deferred queue
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v18/check.sh"
+      - name: Test V19 paired restore, Auto-fast selection, M-RoPE and transport
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v19/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -794,6 +803,14 @@ jobs:
           from pathlib import Path
           from zipfile import ZipFile, ZIP_DEFLATED
           root=Path('build/app-ps5/title/PPSA99575')
+          import json, os
+          param=json.loads((root/'sce_sys/param.json').read_text())
+          assert param['titleId']=='PPSA99575'
+          assert param['localizedParameters']['en-US']['titleName']=='PS5LM ${{ matrix.variant }}'
+          report=Path('build/native-ci/result.json')
+          result=json.loads(report.read_text())
+          result.update(variant='${{ matrix.variant }}',iq_grid=os.environ['IQ_GRID_0109'],ftp=os.environ['PS5LM_V19_FTP'])
+          report.write_text(json.dumps(result,indent=2)+'\n')
           (root/'models').mkdir(exist_ok=True)
           config=root/'config'
           assert not config.exists() or (config.is_dir() and not any(config.iterdir()))

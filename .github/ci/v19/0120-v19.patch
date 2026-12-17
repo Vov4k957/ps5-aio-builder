@@ -1,0 +1,565 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index 0869dd0009e0b31048cb697410e24117b7f1c38e..804bde42c9527b7fae65d12e81a5d7aaa8a89d96 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V18 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V19 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 149bba3ed8995dbc726403a137bbce650efd7538..132fa3fb9e5183459df1b0fe050e10149d2e916d 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -1360,7 +1360,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+                     nrep[0] = (int64_t) sq.pool_slots[pi];
+                     if (npos != nullptr) {
+                         const uint32_t c = sq.cells[j].second;
+-                        const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
++                        const auto &   e = mem->get_mem_attn()->get_cells(s).ext_get(c);
+                         npos[0*n_new_g] = sq.cells[j].first;
+                         npos[1*n_new_g] = e.y;
+                         npos[2*n_new_g] = e.x;
+@@ -1446,7 +1446,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+                     nrep[i_new] = compact ? (int64_t) sq.pool_slots[pi] : gcell(sq, rep);
+                     if (npos != nullptr) {
+                         const uint32_t c = sq.cells[j].second;
+-                        const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
++                        const auto &   e = mem->get_mem_attn()->get_cells(s).ext_get(c);
+                         npos[0*n_new_g + i_new] = sq.cells[j].first;
+                         npos[1*n_new_g + i_new] = e.y;
+                         npos[2*n_new_g + i_new] = e.x;
+diff --git a/tools/server/ps5lm-v19.hpp b/tools/server/ps5lm-v19.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4ba74f77076ba2031b9727f62806576ee29a29b
+--- /dev/null
++++ b/tools/server/ps5lm-v19.hpp
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ps5lm-pair.hpp"
++#include <cstdint>
++
++namespace ps5lm19 {
++// A list of shared checkpoint tickets is not a serialized sequence.
++template<class Data> bool payload(const Data *p, bool draft) {
++    return p && !p->main.empty() && (!p->drft.empty() == draft);
++}
++struct Seal {
++    size_t main=0, draft=0;
++    uint64_t a=0,b=0;
++    template<class D> void capture(const D &d) {
++        main=d.main.size();
++        draft=d.drft.size();
++        a=ps5lm_pair::digest(0,d.main);
++        b=ps5lm_pair::digest(0,d.drft);
++    }
++    template<class D> bool matches(const D &d) const {
++        return main && main==d.main.size() && draft==d.drft.size() &&
++               a==ps5lm_pair::digest(0,d.main) && b==ps5lm_pair::digest(0,d.drft);
++    }
++};
++constexpr bool positioned(int64_t n, int64_t lo, int64_t hi) {
++    return n>0 && lo>=0 && lo<n && hi==n-1;
++}
++// Rough read cost expressed as prefill tokens. The full pair is read twice
++// (integrity preflight + stream). Prefer live on ties, then a smaller read,
++// then the latest snapshot. Never count tokens beyond the actual rollback.
++struct Rank {
++    int past=0;
++    uint64_t bytes=0, id=0;
++    int64_t net() const { return int64_t(past)-int64_t((bytes+1048575)/1048576); }
++    bool wins(const Rank &other) const {
++        return net()>0 && (net()!=other.net() ? net()>other.net() :
++               bytes!=other.bytes ? bytes<other.bytes : id>other.id);
++    }
++};
++template<class P> bool plausible(const P &p, int n) {
++    if (p.n_tokens!=n || n<=0 || p.pos_min!=n-1 || p.pos_max!=n-1) return false;
++    auto t=p.ssd11;
++    return t ? t->state.load()>=0 && t->n13==n && t->sizes[0] && t->sizes[1] &&
++               t->sizes[1]<=ps5lm_pair::max_draft_bytes : ps5lm_pair::valid(p);
++}
++// A hybrid target has only its last recurrent position. Replay of even
++// the last token needs an earlier point. Use the same rule as prefill.
++template<class Prompt>
++auto plan(const Prompt &p,int prefix,int input,int min_pos) {
++    auto r=p.get_reuse(prefix,prefix<input,0,min_pos);
++    while (r.ckpt && !plausible(*r.ckpt,r.n_past)) {
++        const int before=std::min(prefix-1,int(r.ckpt->pos_max));
++        if (before<=0) return decltype(r){};
++        prefix=before;
++        r=p.get_reuse(prefix,false,0,INT32_MAX);
++    }
++    return r;
++}
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 767adab8d43c2351067e0cbcfc37b2fc66365537..abb814f0fb0c70fdf32143754ea898aa76f03ea9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -771,7 +771,9 @@ struct server_slot {
+ 
+     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, common_speculative * spec = nullptr, int trace_id = -1) {
+         std::vector<uint8_t> data_spec;
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, &data_spec, trace_id);
++        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, &data_spec, trace_id,[&] {
++            if (spec) common_speculative_clear_state(spec,id);
++        });
+         if (res && spec != nullptr && !data_spec.empty()) {
+             common_speculative_set_state(spec, id, data_spec);
+         }
+@@ -5655,6 +5657,19 @@ private:
+                                 n_past = 0;
+                             }
+ 
++                            // A token prefix is not proof of resident KV. Recover before
++                            // evaluating get_reuse or indexing stale checkpoints.
++                            const auto mt19 = llama_get_memory(ctx_tgt);
++                            const auto md19 = paired12() ? llama_get_memory(ctx_dft) : nullptr;
++                            const auto min19 = n_past>0 && mt19 ? llama_memory_seq_pos_min(mt19,slot.id) : -1;
++                            if (n_past>0 && n_past<=slot.prompt.n_tokens() &&
++                                (min19<0 || (paired12() && (!md19 ||
++                                 llama_memory_seq_pos_min(md19,slot.id)<0)))) {
++                                SLT_WRN(slot,"V19 missing KV, recomputing %d cached tokens\n",n_past);
++                                slot.prompt_clear();
++                                if (spec) common_speculative_clear_state(spec.get(),slot.id);
++                                n_past=0;
++                            }
+                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
+ 
+                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
+@@ -5664,11 +5679,8 @@ private:
+                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
+ 
+                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+-                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+-                                if (pos_min == -1) {
+-                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
+-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
+-                                }
++                                const auto pos_min = min19;
++                                GGML_ASSERT(pos_min>=0);
+ 
+                                 // when the prompt prefix does not match, print the tokens around the mismatch
+                                 // this is useful for debugging prompt caching
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 095dfc720bcf8dc25f8981ced9862f53793b4830..846c25b5dd162b2965e26db650f52aa02c76716f 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1239,7 +1239,9 @@ bool server_prompt_cache::intact_pair18(const server_prompt & prompt) const {
+ static bool full_pair18(llama_context *t, llama_context *d, int id, int64_t n) {
+     if (!t || !d || !llama_get_memory(t) || !llama_get_memory(d)) return false;
+     auto md=llama_get_memory(d);
+-    return ps5lm18::pair_shape(n,llama_memory_seq_pos_max(llama_get_memory(t),id),
++    return ps5lm19::positioned(n,llama_memory_seq_pos_min(llama_get_memory(t),id),
++                llama_memory_seq_pos_max(llama_get_memory(t),id)) &&
++           ps5lm18::pair_shape(n,llama_memory_seq_pos_max(llama_get_memory(t),id),
+                 llama_memory_seq_pos_min(md,id),llama_memory_seq_pos_max(md,id),
+                 llama_model_n_swa(llama_get_model(d)));
+ }
+@@ -4048,6 +4050,7 @@ bool server_prompt_cache::save(
+                 states.pop_back();
+                 return false;
+             }
++            cur->seal19.capture(*cur->data);
+             release_slot_lineage(id_slot, /*defer=*/true);
+             maybe_start_shadow_spill();
+             refresh_gauge_atomics();
+@@ -4319,6 +4322,18 @@ bool server_prompt_cache::save(
+                                         chk_abort_fn, &chk_aborted, chk_slab_cap);
+     }
+ 
++    // Verify the closed pair before replacing a previous snapshot. Check for
++    // foreground work between slabs, even after the last FTP acknowledgement.
++    auto verified19 = [&](const std::string &path,size_t bytes,uint64_t hash) {
++        disk_stream_reader r(256u << 10);
++        return bytes && r.open(path) && r.read_chunks(bytes,[&](const uint8_t *,size_t) {
++            if (should_abort && should_abort()) any_aborted=true;
++            return !any_aborted;
++        }) && r.at_eof() && r.bytes_read()==bytes && r.checksum()==hash;
++    };
++    if (full18 && seq_ok && dft_ok && chk_ok && !any_aborted && !chk_aborted) {
++        dft_ok=verified19(path_dft,wrote_dft,hash_dft) && verified19(path_tgt,wrote_tgt,hash_tgt);
++    }
+     const bool aborted_now = any_aborted || (chk_aborted && !chk_cancel.load(std::memory_order_acquire)) || (should_abort && should_abort());
+     // A cancellation between the two writes can skip draft entirely.
+     if (full18 && (!wrote_tgt || !wrote_dft)) dft_ok=false;
+@@ -4347,25 +4362,6 @@ bool server_prompt_cache::save(
+         return false;
+     }
+ 
+-    bool retired_arena_ram = false;
+-    if (defer_mutations) {
+-        for (auto it = states.begin(); it != states.end();) {
+-            const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+-            if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+-                if (it->spill_in_flight && spill_job_ && spill_job_->state_id == it->id) {
+-                    cancel_shadow_spill(/*wait=*/true, /*discard_completed=*/true);
+-                }
+-                retired_arena_ram |= state_has_arena_ram(*it);
+-                defer_remove_disk_file(*it);
+-                it = states.erase(it);
+-            } else {
+-                ++it;
+-            }
+-        }
+-    }
+-    if (!preserve_slot_lineage) {
+-        release_slot_lineage(id_slot, /*defer=*/true);
+-    }
+     server_prompt_cache_state st;
+     st.prompt = {
+         /*.tokens      =*/ prompt.tokens.clone(),
+@@ -4385,6 +4381,25 @@ bool server_prompt_cache::save(
+     st.disk_is_seq_file = true;
+     const uint64_t saved_id = st.id;
+     states.push_back(std::move(st));
++    bool retired_arena_ram = false;
++    if (defer_mutations) {
++        for (auto it = states.begin(); it != states.end() && it->id != saved_id;) {
++            const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
++            if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++                if (it->spill_in_flight && spill_job_ && spill_job_->state_id == it->id) {
++                    cancel_shadow_spill(/*wait=*/true, /*discard_completed=*/true);
++                }
++                retired_arena_ram |= state_has_arena_ram(*it);
++                defer_remove_disk_file(*it);
++                it = states.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++    if (!preserve_slot_lineage) {
++        release_slot_lineage(id_slot, /*defer=*/true);
++    }
+     if (defer_mutations && limit_disk_size > 0) {
+         evict_disk_for(0, /*protected_slot=*/id_slot, /*protected_state_id=*/saved_id);
+     }
+@@ -4406,16 +4421,28 @@ bool server_prompt_cache::save(
+     return true;
+ }
+ 
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, std::vector<uint8_t> * out_spec, int trace_id) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, std::vector<uint8_t> * out_spec, int trace_id, const std::function<void()> & reset_spec) {
+     if (out_spec) { out_spec->clear(); }
+     reap_shadow_spill(/*wait=*/false);
+-    bool had_incremental_failure = false;
++    const bool paired19 = ctx_dft && llama_state_seq_park_is_compact(ctx_tgt) &&
++        llama_model_dflash_variant(llama_get_model(ctx_dft))==LLAMA_DFLASH_VARIANT_DFLASH2;
++    bool had_load_failure = false;
+     std::unordered_set<const server_prompt_cache_state *> skip_states;
+     const size_t max_attempts = states.size() + 1;
++    auto clear19 = [&]() {
++        for (auto *ctx : {ctx_tgt,ctx_dft}) {
++            if (ctx && llama_get_memory(ctx)) llama_memory_seq_rm(llama_get_memory(ctx),id_slot,-1,-1);
++        }
++        if (reset_spec) reset_spec();
++        if (out_spec) out_spec->clear();
++        prompt.clear();
++        release_slot_lineage(id_slot,true);
++        had_load_failure=true;
++    };
+ 
+     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
+         if (attempt > 0 && !prompt.tokens.empty()) {
+-            // Prior load_incremental failure cleared ctx_tgt seq memory, so treat slot as empty for fallback candidates.
++            // Prior load failure cleared ctx_tgt seq memory, so treat slot as empty for fallback candidates.
+             prompt.clear();
+         }
+         // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+@@ -4431,6 +4458,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+         }
+ 
+         const int live_prefix = lcp_best;
++        ps5lm19::Rank best19;
++        if (paired19 && lcp_best>0) {
++            const auto mt=llama_get_memory(ctx_tgt), md=llama_get_memory(ctx_dft);
++            const auto lo=mt ? llama_memory_seq_pos_min(mt,id_slot) : -1;
++            const auto eval=lcp_best-int(lcp_best==(int)tokens_new.size());
++            const bool covers=md && ps5lm_pair::covers(eval,llama_memory_seq_pos_min(md,id_slot),
++                llama_memory_seq_pos_max(md,id_slot),llama_model_n_swa(llama_get_model(ctx_dft)),false);
++            if (lo>=0) best19.past=ps5lm19::plan(prompt,lcp_best,tokens_new.size(),covers?lo:INT32_MAX).n_past;
++        }
+         ps5lm_trace::Lookup trace;
+         auto it_best = states.end();
+ 
+@@ -4447,6 +4483,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 continue;
+             }
+ 
++            if (it->prompt.tokens.empty() || tokens_new.empty()) continue;
++            const bool ram19=it->restorable19(ctx_dft!=nullptr);
++            if (!it->on_disk() && !ram19) continue;
+             const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+ 
+             const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
+@@ -4458,6 +4497,28 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                         it->has_ram() ? (it->on_disk() ? "ram+disk" : "ram") : "disk");
+             }
+ 
++            if (paired19) {
++                if (!lcp_cur || it->prompt.tokens.has_media() ||
++                    (!ram19 && (!it->disk_is_seq_file || !it->disk_size_tgt || !it->disk_size_dft))) continue;
++                // The full target stores only the recurrent tail. A shorter
++                // prefix requires a real pair in addition to that attention.
++                auto r=ps5lm19::plan(it->prompt,lcp_cur,tokens_new.size(),it->prompt.n_tokens()-1);
++                const auto point_bytes=r.ckpt && r.ckpt->ssd11 ? r.ckpt->ssd11->bytes() : 0;
++                ps5lm19::Rank rank{r.n_past,(ram19?0:2*it->disk_size())+point_bytes,it->id};
++                const bool win=rank.wins(best19);
++                ps5lm13::log("candidate task=%d id=%llu n=%d prefix=%d usable=%d read_mib=%llu better=%d",
++                    trace_id,(unsigned long long)it->id,it->prompt.n_tokens(),lcp_cur,r.n_past,
++                    (unsigned long long)(rank.bytes>>20),int(win));
++                if (it->on_disk()) trace.consider(it->prompt.tokens.size(),lcp_cur,!r.n_past,win);
++                if (win) {
++                    best19=rank;
++                    it_best=it;
++                    lcp_best=lcp_cur;
++                    f_keep_best=f_keep_cur;
++                    f_sim_best=f_sim_cur;
++                }
++                continue;
++            }
+             const bool better = f_keep_best < f_keep_cur && f_sim_best < f_sim_cur;
+             if (it->on_disk() && f_keep_cur < 0.25f) trace.consider(it->prompt.tokens.size(), lcp_cur, true, false);
+             // don't trash large prompts
+@@ -4488,7 +4549,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 trace.outcome(disk,lcp_best), disk ? "ssd" : it_best != states.end() ? "ram" : is_empty ? "empty" : "live", lcp_best);
+ 
+         if (it_best == states.end()) {
+-            return !had_incremental_failure;
++            if (paired19 && !had_load_failure && best19.past==0) {
++                // A miss must not be reported as a successful restore.
++                clear19();
++                ps5lm13::log("cache_miss task=%d slot=%d clean=1",trace_id,id_slot);
++            }
++            return !had_load_failure;
+         }
+ 
+         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f (%s)\n",
+@@ -4507,12 +4573,49 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             if (!corrupt) {
+                 skip_states.insert(&(*it_best));
+             }
+-            had_incremental_failure = true;
++            had_load_failure = true;
+             continue;
+         }
+ 
+         std::list<std::shared_ptr<const common_prompt_checkpoint>> loaded_ckpts;
+-        if (it_best->on_disk() && !it_best->has_ram()) {
++        auto reject19 = [&]() {
++            ps5lm13::log("restore_rejected task=%d slot=%d n=%d",trace_id,id_slot,it_best->prompt.n_tokens());
++            skip_states.insert(&*it_best);
++            clear19();
++        };
++        // Stage rollback against this exact full attention. No metadata or
++        // removal is committed until both halves reach the selected position.
++        int restored19=it_best->prompt.n_tokens();
++        auto validate19 = [&]() {
++            if (!paired19) return true;
++            if (!full_pair18(ctx_tgt,ctx_dft,id_slot,restored19)) return false;
++            if (reset_spec) reset_spec();
++            if (lcp_best==restored19 && lcp_best<(int)tokens_new.size()) return true;
++            auto stage=it_best->prompt.clone();
++            if (!loaded_ckpts.empty()) stage.checkpoints=loaded_ckpts;
++            ps5lm_ssd::ReadScratch<common_prompt_checkpoint> scratch;
++            for (;;) {
++                auto r=ps5lm19::plan(stage,lcp_best,tokens_new.size(),INT32_MAX);
++                if (!r.ckpt || !r.n_past) return false;
++                auto cp=writer11.read(r.ckpt,trace_id,&scratch);
++                stage.checkpoints.remove(r.ckpt);
++                if (!cp || !ps5lm19::plausible(*cp,r.n_past) || !ps5lm_pair::valid(*cp)) continue;
++                const auto md=llama_get_memory(ctx_dft);
++                if (!llama_memory_seq_rm(md,id_slot,-1,-1) ||
++                    !cp->load_dft(ctx_dft,id_slot,LLAMA_STATE_SEQ_FLAGS_NONE) ||
++                    !ps5lm_pair::covers(r.n_past,llama_memory_seq_pos_min(md,id_slot),
++                        llama_memory_seq_pos_max(md,id_slot),llama_model_n_swa(llama_get_model(ctx_dft)),true)) continue;
++                // A failed target load can invalidate attention. Only a
++                // fresh full snapshot is safe after that point.
++                if (!cp->load_tgt(ctx_tgt,id_slot,LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
++                    !full_pair18(ctx_tgt,ctx_dft,id_slot,r.n_past)) return false;
++                if (out_spec) *out_spec=cp->data_spec;
++                restored19=r.n_past;
++                return true;
++            }
++        };
++        const bool ram19=it_best->restorable19(ctx_dft!=nullptr);
++        if (it_best->on_disk() && !ram19) {
+             const auto t_load_start = std::chrono::steady_clock::now();
+             bool ok = false;
+ 
+@@ -4575,7 +4678,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                             got_hash == expected_hash && eof_ok) {
+                             return true;
+                         }
+-                        SRV_WRN("prompt-cache: %s disk state integrity check failed for %s (read=%zu/%zu, hash=%016" PRIx64 "/%016" PRIx64 "), discarding corrupted entry\n",
++                        SRV_WRN("prompt-cache: %s disk state integrity check failed for %s (read=%zu/%zu, hash=%016" PRIx64 "/%016" PRIx64 "), skipping entry\n",
+                                 label, path.c_str(), got_bytes, expected_size, got_hash, expected_hash);
+                         return false;
+                     };
+@@ -4606,7 +4709,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                     }
+                     if (paired18) {
+                         ok=ok && full_pair18(ctx_tgt,ctx_dft,id_slot,it_best->prompt.tokens.size());
+-                        ps5lm13::log("full_load slot=%d n=%zu ok=%d",id_slot,it_best->prompt.tokens.size(),int(ok));
++                        ps5lm13::log("full_read slot=%d n=%zu ok=%d",id_slot,it_best->prompt.tokens.size(),int(ok));
+                     }
+                 } else {
+                     const std::string path = it_best->disk_path;
+@@ -4618,7 +4721,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                             ctx_tgt, ctx_dft, id_slot,
+                             /*use_prefetch=*/(allow_prefetch && (size_tgt + size_dft) >= (8u << 20)));
+                     if (!ok) {
+-                        SRV_WRN("prompt-cache: disk blob integrity check failed for %s, discarding corrupted entry\n",
++                        SRV_WRN("prompt-cache: disk blob integrity check failed for %s, skipping entry\n",
+                                 path.c_str());
+                     }
+                 }
+@@ -4661,20 +4764,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             const size_t restored_ckpt_bytes = ckpts_restored ? it_best->disk_ckpt_size : 0;
+             const size_t loaded_disk_bytes   = state_disk_bytes + restored_ckpt_bytes;
+             const uint64_t restored_hash     = it_best->disk_hash_tgt;
++            ok=ok && validate19();
++            if (paired19) ps5lm13::log("full_load slot=%d n=%d restored=%d ok=%d",
++                id_slot,it_best->prompt.n_tokens(),ok?restored19:0,int(ok));
+             if (!ok) {
+-                remove_disk_file(*it_best);
+-                if (auto * mem_tgt = llama_get_memory(ctx_tgt)) {
+-                    llama_memory_seq_rm(mem_tgt, id_slot, -1, -1);
+-                }
+-                if (ctx_dft) {
+-                    if (auto * mem_dft = llama_get_memory(ctx_dft)) {
+-                        llama_memory_seq_rm(mem_dft, id_slot, -1, -1);
+-                    }
+-                }
+-                release_slot_lineage(id_slot, /*defer=*/false);
+-                states.erase(it_best);
++                reject19();
+                 maybe_ps5lm_heap_trim();
+-                return false;
++                continue;
+             }
+             const double load_s    = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load_start).count();
+             const double state_mib = state_disk_bytes / (1024.0 * 1024.0);
+@@ -4686,9 +4782,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             metrics_.bytes_read.fetch_add(loaded_disk_bytes, std::memory_order_relaxed);
+             metrics_.last_load_ms.store(load_s > 0.0 ? static_cast<uint64_t>(std::llround(load_s * 1000.0)) : 0,
+                                        std::memory_order_release);
+-            // Defer file unlink onto the background queue AFTER load_s timing and GPU restore
+-            // so removing large .seq/.chk files never stalls prompt prefill / TTFT.
+-            defer_remove_disk_file(*it_best);
+             if (outgoing_ckpt_had_arena) {
+                 maybe_ps5lm_heap_trim();
+             }
+@@ -4696,37 +4789,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             if (it_best->spill_in_flight && spill_job_ && spill_job_->state_id == it_best->id) {
+                 cancel_shadow_spill(/*wait=*/false, /*discard_completed=*/true);
+             }
+-            if (it_best->data) {
+-                {
+-                    const auto & data = it_best->data->main;
+-
+-                    const size_t size = data.size();
+-                    const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+-                    if (n != size) {
+-                        SRV_ERR("failed to restore state with size %zu\n", size);
+-
+-                        return false;
+-                    }
+-                }
+-
+-                {
+-                    const auto & data = it_best->data->drft;
+-
+-                    if (!data.empty()) {
+-                        GGML_ASSERT(ctx_dft);
+-
+-                        const size_t size = data.size();
+-                        const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+-                        if (n != size) {
+-                            SRV_WRN("failed to restore state with size %zu\n", size);
+-
+-                            return false;
+-                        }
+-                    }
+-                }
+-            }
+-            if (it_best->on_disk()) {
+-                defer_remove_disk_file(*it_best);
++            const auto &data=*it_best->data;
++            if (!it_best->seal19.matches(data) ||
++                llama_state_seq_set_data_ext(ctx_tgt,data.main.data(),data.main.size(),id_slot,0)!=data.main.size() ||
++                (ctx_dft && llama_state_seq_set_data_ext(ctx_dft,data.drft.data(),data.drft.size(),id_slot,0)!=data.drft.size()) ||
++                !validate19()) {
++                reject19();
++                continue;
+             }
+             metrics_.ram_hits.fetch_add(1, std::memory_order_relaxed);
+         }
+@@ -4749,6 +4818,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             prompt.checkpoints = std::move(loaded_ckpts);
+         }
+ 
++        if (paired19 && restored19<prompt.n_tokens()) {
++            prompt.tokens.keep_first(restored19);
++            prompt.checkpoints.remove_if([&](const auto &p){return p->n_tokens>restored19;});
++        }
++        // Publish the slot first. Failed candidates remain available for
++        // a future request after transient I/O failure or an interrupted read.
++        if (it_best->on_disk()) defer_remove_disk_file(*it_best);
+         states.erase(it_best);
+         if (ram_hit_freed_arena) {
+             maybe_ps5lm_heap_trim();
+@@ -4759,7 +4835,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+         return true;
+     }
+ 
+-    return !had_incremental_failure;
++    return !had_load_failure;
+ }
+ 
+ void server_prompt_cache::update() {
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 851aee330e5f9d87c83a6d87e83d3bdbcb66509e..24478d8fb590defed381f4916cec7e2d405a4f25 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -2,6 +2,7 @@
+ 
+ #include "server-common.h"
+ #include "ps5lm-v18.hpp"
++#include "ps5lm-v19.hpp"
+ #include "server-disk-io.h"
+ #include "ps5lm-ssd.hpp"
+ #include "server-task.h"
+@@ -349,8 +350,14 @@ struct server_prompt_cache_state {
+     uint64_t                    disk_dft_tail_hash     = 0;
+     std::vector<disk_recr_ckpt> disk_recr_ckpts;
+ 
++    ps5lm19::Seal seal19;
++    bool restorable19(bool draft) const {
++        return ps5lm19::payload(data.get(),draft);
++    }
++    // Eviction counts resident checkpoint contents, never SSD-only tickets.
+     bool has_ram() const {
+-        return (data && data->size() > 0) || !prompt.checkpoints.empty();
++        return (data && data->size() > 0) ||
++               (!prompt.checkpoints.empty() && !ps5lm_ssd::indexed(prompt.checkpoints));
+     }
+ 
+     bool on_disk() const {
+@@ -511,7 +518,8 @@ struct server_prompt_cache {
+ 
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+-              std::vector<uint8_t> * out_spec = nullptr, int trace_id = -1);
++              std::vector<uint8_t> * out_spec = nullptr, int trace_id = -1,
++              const std::function<void()> & reset_spec = {});
+ 
+     void update();
+     void drain_deferred_removals();
