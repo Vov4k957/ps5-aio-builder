@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V17 - Disk Cache v2 and foreground chat priority
+name: PS5LM PPSA99575 V18 - paired chat snapshots and IQ grid comparison
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -7,7 +7,15 @@ permissions:
   contents: read
 jobs:
   ps5-title:
-    name: Full PS5 title cross-build and static package checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: V18
+            grid: enabled
+          - variant: V18-control
+            grid: disabled
+    name: PS5LM ${{ matrix.variant }} (0109 ${{ matrix.grid }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
@@ -20,6 +28,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       BUILD_JOBS: '4'
+      IQ_GRID_0109: ${{ matrix.grid }}
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
       - name: Public cross-build prerequisites
@@ -112,6 +121,9 @@ jobs:
           assert text.count(old) == 1
           p.write_text(text.replace(old, new))
           PY
+          if [[ "$IQ_GRID_0109" == disabled ]]; then
+              mv patches/0109-*.patch "$RUNNER_TEMP/ps5lm-control-0109.patch"
+          fi
           git diff HEAD "$warm" -- ps5/app/main.cpp | git apply -
           python3 - <<'PY'
           from pathlib import Path
@@ -745,6 +757,9 @@ jobs:
       - name: Check V17 disk cache, paired rewind and foreground scheduling
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v17/check.sh"
+      - name: Verify V18 pair I/O, cache version, menu, kpool and deferred queue
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v18/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm
@@ -784,22 +799,24 @@ jobs:
           assert not config.exists() or (config.is_dir() and not any(config.iterdir()))
           assert not list((root/'models').iterdir())
           assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          with ZipFile('PS5LM-V17.zip','w',ZIP_DEFLATED) as z:
+          with ZipFile('PS5LM-${{ matrix.variant }}.zip','w',ZIP_DEFLATED) as z:
               for p in sorted(root.rglob('*')):
                   if p != config:
                       z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-V17.zip') as z:
+          with ZipFile('PS5LM-${{ matrix.variant }}.zip') as z:
               assert z.testzip() is None
               assert z.getinfo('PPSA99575/models/').is_dir()
               assert not any(n.startswith('PPSA99575/config/') for n in z.namelist())
               assert z.getinfo('PPSA99575/eboot.bin').file_size>0
           ARCHIVE
+          stat --format='%n %s bytes' PS5LM-${{ matrix.variant }}.zip
+          sha256sum PS5LM-${{ matrix.variant }}.zip
 
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-PPSA99575-V17
+          name: PS5LM-PPSA99575-${{ matrix.variant }}
           path: |
-            ps5lm/PS5LM-V17.zip
+            ps5lm/PS5LM-${{ matrix.variant }}.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error

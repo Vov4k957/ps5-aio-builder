@@ -1,0 +1,800 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index 0f39fb5..0869dd0 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V17 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V18 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 56e687c..029b7b0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -9940,8 +9940,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+                 const char * v = getenv("GGML_VK_PREALLOC_X");
+                 return v ? (uint64_t) std::strtoull(v, nullptr, 10) : (uint64_t) 0;
+             }();
+-            ctx->prealloc_size_x = std::max<uint64_t>(ctx->prealloc_size_x, prealloc_x_max);
++            const uint64_t plan18=prealloc_x_max<=ctx->device->max_buffer_size &&
++                                  prealloc_x_max<=ctx->device->max_memory_allocation_size ? prealloc_x_max : 0;
++            ctx->prealloc_size_x = std::max<uint64_t>(ctx->prealloc_size_x, plan18);
+             ggml_vk_preallocate_buffers(ctx, subctx);
++            ps5lm13::log("scratch_vk need=%llu planned=%llu reserved=%llu",
++                (unsigned long long)(k_sz+v_sz),(unsigned long long)prealloc_x_max,(unsigned long long)ctx->prealloc_size_x);
+             if (ctx->prerec_recording && ctx->prerec_aborted) { return; }
+         }
+         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index ef509fb..149bba3 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstring>
+ #include <cstdlib>
+ #include <iterator>
+ #include <map>
+@@ -393,14 +394,17 @@ struct llama_memory_hybrid_idx::kpool_layout {
+     std::vector<int32_t>  free_slots;
+     uint32_t              next_slot = 0;
+ 
+-    mutable const void * inc_pcell_ptr = nullptr;
+-    mutable const void * inc_pidx_ptr  = nullptr;
+-    mutable const void * inc_pmask_ptr = nullptr;
+-    mutable llama_seq_id inc_seq       = -1;
+-    mutable uint32_t     inc_n_pool    = 0;
+-    mutable uint32_t     inc_n_written = 0;
+-    mutable uint32_t     inc_n_kv      = 0;
+-    mutable uint64_t     inc_epoch     = 0;
++    mutable bool                     inc_valid      = false;
++    mutable ggml_type                inc_pmask_type = GGML_TYPE_COUNT;
++    mutable llama_seq_id             inc_seq        = -1;
++    mutable uint32_t                 inc_n_pool     = 0;
++    mutable uint32_t                 inc_n_written  = 0;
++    mutable uint32_t                 inc_n_kv       = 0;
++    mutable uint64_t                 inc_epoch      = 0;
++    mutable std::vector<int32_t>     inc_pcell;
++    mutable std::vector<int32_t>     inc_pidx;
++    mutable std::vector<ggml_fp16_t> inc_pmask_f16;
++    mutable std::vector<float>       inc_pmask_f32;
+ };
+ 
+ 
+@@ -680,8 +684,8 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
+         } else {
+             mem_idx_stale.fill(POS_CLEAN);
+         }
+-        // a restored layout invalidates set_input_kpool()'s cached incremental pointers
+-        kpool_lay->inc_pcell_ptr = nullptr;
++        // a restored layout invalidates set_input_kpool()'s cached incremental inputs
++        kpool_lay->inc_valid = false;
+         ++kpool_lay->epoch;
+ 
+     } catch (const std::exception & err) {
+@@ -1065,33 +1069,41 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
+     return ggml_get_rows(ctx, pooled, idxs);
+ }
+ 
++bool llama_memory_hybrid_idx_context::is_kpool_direct_view() const {
++    if (mem == nullptr || !mem->is_compact_kpool()) {
++        return false;
++    }
++    static const bool allow_zc = []() {
++        const char * e = getenv("LLAMA_ZERO_COPY_KPOOL");
++        return !(e && *e && atoi(e) == 0);
++    }();
++    if (!allow_zc) {
++        return false;
++    }
++    const auto & lay = mem->kpool_layout_get();
++    int n_active = 0;
++    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
++        const auto & sq = lay.seqs[s];
++        if (sq.pools.empty()) { continue; }
++        ++n_active;
++        if (n_active > 1 || sq.pool_slots.size() != sq.pools.size()) {
++            return false;
++        }
++        for (size_t i = 0; i < sq.pool_slots.size(); ++i) {
++            if (sq.pool_slots[i] != (int32_t) i) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
+ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
+         ggml_context * ctx, int32_t il, int64_t n_embd) const {
+     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+ 
+     if (mem->is_compact_kpool()) {
+-        static const bool allow_zc = []() {
+-            const char * e = getenv("LLAMA_ZERO_COPY_KPOOL");
+-            return !(e && *e && atoi(e) == 0);
+-        }();
+-        bool direct_view = false;
+-        if (allow_zc) {
+-            const auto & lay = mem->kpool_layout_get();
+-            int n_active = 0;
+-            bool id_ok = true;
+-            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+-                const auto & sq = lay.seqs[s];
+-                if (sq.pools.empty()) { continue; }
+-                ++n_active;
+-                if (n_active > 1 || sq.pool_slots.size() != sq.pools.size()) { id_ok = false; break; }
+-                for (size_t i = 0; i < sq.pool_slots.size(); ++i) {
+-                    if (sq.pool_slots[i] != (int32_t) i) { id_ok = false; break; }
+-                }
+-                if (!id_ok) { break; }
+-            }
+-            direct_view = id_ok;
+-        }
+-        return kpool_access(ctx, mem->get_compact_raw_k(il), mem->get_compact_pool_k(il), direct_view);
++        return kpool_access(ctx, mem->get_compact_raw_k(il), mem->get_compact_pool_k(il), is_kpool_direct_view());
+     }
+ 
+     return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+@@ -1319,21 +1331,21 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+         std::fill(npos, npos + 4*n_new_g, 0);
+     }
+ 
+-    // O(1) incremental fast path for single-token decode on reused host buffers
++    // Keep our own copy. Tensor addresses do not identify their content.
++    // (ggml_gallocr frees and reuses input tensor buffers across computes)
+     bool inc_hit = false;
+-    if (compact && n_tokens == 1 && by_order && sel_mask == nullptr && ubatch->n_seq_id[0] == 1 && n_new <= 1) {
++    if (compact && has_pcell && n_tokens == 1 && by_order && sel_mask == nullptr && ubatch->n_seq_id[0] == 1 && n_new <= 1) {
+         const llama_seq_id s = ubatch->seq_id[0][0];
+         const auto & sq = lay.seqs[s];
+         const uint32_t sq_n_pool = (uint32_t) sq.pools.size();
+         const uint32_t nv = std::min(sq_n_pool, (uint32_t) ((rank[0] + 1) / kpool));
+-        if (st.n_pool_real == sq_n_pool &&
+-            lay.inc_pcell_ptr == (const void *) pcell &&
+-            lay.inc_pidx_ptr  == pool_idxs->data &&
+-            lay.inc_pmask_ptr == pool_mask->data &&
+-            lay.inc_seq       == s &&
+-            lay.inc_n_pool    == n_pool &&
+-            lay.inc_n_kv      == n_kv &&
+-            lay.inc_epoch     == lay.epoch &&
++        if (st.n_pool_real == sq_n_pool && sq_n_pool <= n_pool &&
++            lay.inc_valid &&
++            lay.inc_pmask_type == pool_mask->type &&
++            lay.inc_seq        == s &&
++            lay.inc_n_pool     == n_pool &&
++            lay.inc_n_kv       == n_kv &&
++            lay.inc_epoch      == lay.epoch &&
+             sq_n_pool >= lay.inc_n_written &&
+             sq_n_pool <= lay.inc_n_written + 1 &&
+             nv == sq_n_pool) {
+@@ -1367,17 +1379,24 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+                 if (sq_n_pool == lay.inc_n_written + 1) {
+                     const uint32_t ip = lay.inc_n_written;
+                     const uint32_t j  = sq.pools[ip];
+-                    if (pcell != nullptr) { pcell[ip] = sq.pool_slots[ip]; }
++                    lay.inc_pcell[ip] = sq.pool_slots[ip];
+                     for (uint32_t k = 0; k < kpool; ++k) {
+-                        pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
++                        lay.inc_pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
+                     }
+                     if (pool_mask->type == GGML_TYPE_F16) {
+-                        ((ggml_fp16_t *) pool_mask->data)[ip] = llama_cast<ggml_fp16_t>(0.0f);
++                        lay.inc_pmask_f16[ip] = llama_cast<ggml_fp16_t>(0.0f);
+                     } else {
+-                        ((float *) pool_mask->data)[ip] = 0.0f;
++                        lay.inc_pmask_f32[ip] = 0.0f;
+                     }
+                     lay.inc_n_written = sq_n_pool;
+                 }
++                std::memcpy(pcell, lay.inc_pcell.data(), (size_t) n_pool * sizeof(int32_t));
++                std::memcpy(pidx, lay.inc_pidx.data(), (size_t) kpool * n_pool * sizeof(int32_t));
++                if (pool_mask->type == GGML_TYPE_F16) {
++                    std::memcpy(pool_mask->data, lay.inc_pmask_f16.data(), (size_t) n_pool * sizeof(ggml_fp16_t));
++                } else {
++                    std::memcpy(pool_mask->data, lay.inc_pmask_f32.data(), (size_t) n_pool * sizeof(float));
++                }
+                 inc_hit = true;
+             }
+         }
+@@ -1519,18 +1538,29 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+             fill_mask((float *) pool_mask->data);
+         }
+ 
+-        if (compact && n_tokens == 1 && by_order && sel_mask == nullptr && ubatch->n_seq_id[0] == 1 &&
++        if (compact && has_pcell && n_tokens == 1 && by_order && sel_mask == nullptr && ubatch->n_seq_id[0] == 1 &&
+             st.n_pool_real == n_pool_real && last_nv == n_pool_real) {
+-            lay.inc_pcell_ptr = (const void *) pcell;
+-            lay.inc_pidx_ptr  = pool_idxs->data;
+-            lay.inc_pmask_ptr = pool_mask->data;
+-            lay.inc_seq       = ubatch->seq_id[0][0];
+-            lay.inc_n_pool    = n_pool;
+-            lay.inc_n_written = n_pool_real;
+-            lay.inc_n_kv      = n_kv;
+-            lay.inc_epoch     = lay.epoch;
++            lay.inc_valid = false;
++            lay.inc_pcell.assign(pcell, pcell + n_pool);
++            lay.inc_pidx.assign(pidx, pidx + (size_t) kpool * n_pool);
++            if (pool_mask->type == GGML_TYPE_F16) {
++                const auto * pm = (const ggml_fp16_t *) pool_mask->data;
++                lay.inc_pmask_f16.assign(pm, pm + n_pool);
++                lay.inc_pmask_f32.clear();
++            } else {
++                const auto * pm = (const float *) pool_mask->data;
++                lay.inc_pmask_f32.assign(pm, pm + n_pool);
++                lay.inc_pmask_f16.clear();
++            }
++            lay.inc_pmask_type = pool_mask->type;
++            lay.inc_seq        = ubatch->seq_id[0][0];
++            lay.inc_n_pool     = n_pool;
++            lay.inc_n_written  = n_pool_real;
++            lay.inc_n_kv       = n_kv;
++            lay.inc_epoch      = lay.epoch;
++            lay.inc_valid      = true;
+         } else {
+-            lay.inc_pcell_ptr = nullptr;
++            lay.inc_valid      = false;
+         }
+     }
+ 
+@@ -1845,7 +1875,7 @@ void llama_memory_hybrid_idx::state_park_read_idx(
+             }
+             kpool_layout_update();
+             mem_idx_stale[seq_id] = POS_CLEAN;
+-            kpool_lay->inc_pcell_ptr = nullptr;
++            kpool_lay->inc_valid = false;
+             ++kpool_lay->epoch;
+             compact_raw_valid_from[seq_id] = 0;
+             return;
+@@ -1914,7 +1944,7 @@ void llama_memory_hybrid_idx::state_park_read_idx(
+         }
+ 
+         mem_idx_stale[(size_t) seq_id] = POS_CLEAN;
+-        kpool_lay->inc_pcell_ptr = nullptr;
++        kpool_lay->inc_valid = false;
+         ++kpool_lay->epoch;
+         compact_raw_valid_from[(size_t) seq_id] =
+             sq.pools.empty() ? 0 : (sq.cells[pool_end - 1].first + 1);
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 21fb1ed..0fcb577 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -178,6 +178,7 @@ private:
+ 
+     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
+     bool is_compact_kpool() const { return mem != nullptr && mem->is_compact_kpool(); }
++    bool is_kpool_direct_view() const;
+ 
+     // used for errors
+     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 96fbf26..6c848c6 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -893,6 +893,7 @@ public:
+         // the scatter mask shape follows n_kv
+         res &= n_kv              == idx->get_n_kv();
+         res &= n_new             == mctx->get_n_kpool_new();
++        res &= direct_view       == mctx->is_kpool_direct_view();
+ 
+         return res;
+     }
+@@ -909,9 +910,10 @@ public:
+ 
+     const llama_memory_hybrid_idx_context * mctx;
+     const uint32_t kpool;
+-    uint32_t n_new = 0; // padded to a stable bound, never below 1
+-    uint32_t n_sel = 0;
+-    uint32_t n_kv  = 0;
++    uint32_t n_new       = 0; // padded to a stable bound, never below 1
++    uint32_t n_sel       = 0;
++    uint32_t n_kv        = 0;
++    bool     direct_view = false;
+ };
+ 
+ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+@@ -939,8 +941,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     ggml_build_forward_expand(gf, inp->pool_mask);
+     ggml_build_forward_expand(gf, inp->tail_idxs);
+ 
+-    inp->n_kv  = mctx_idx->get_n_kv();
+-    inp->n_new = mctx_hyb->get_n_kpool_new();
++    inp->n_kv        = mctx_idx->get_n_kv();
++    inp->n_new       = mctx_hyb->get_n_kpool_new();
++    inp->direct_view = mctx_hyb->is_kpool_direct_view();
+     // the top blocks plus the tail
+     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+ 
+diff --git a/tools/server/ps5lm-v18.hpp b/tools/server/ps5lm-v18.hpp
+new file mode 100644
+index 0000000..d59935c
+--- /dev/null
++++ b/tools/server/ps5lm-v18.hpp
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++#include <cstddef>
++#include <algorithm>
++
++namespace ps5lm18 {
++// SYSK v2 did not distinguish the two checksum algorithms. v3 identifies
++// both the format and the exact fast-hash variant used for .seq files.
++constexpr uint32_t sys_tag(uint8_t mode) { return 3u | (uint32_t(mode) << 16); }
++constexpr bool keep_live(bool paired, int64_t past) { return paired && past > 0; }
++constexpr bool expired(uint64_t since, uint64_t now) {
++    return since && now >= since && now - since >= 27000000ULL;
++}
++constexpr bool pair_shape(int64_t n, int64_t target, int64_t lo, int64_t hi, int64_t window) {
++    return n > 0 && window == 2048 && target == n-1 && hi == n-1 &&
++           lo >= 0 && lo <= std::max<int64_t>(0,n-window+1);
++}
++enum class Park { ordinary, full_pair, incompatible, incomplete, too_large };
++constexpr bool permanent(Park p) { return p==Park::incompatible || p==Park::too_large; }
++constexpr Park route(bool compact, bool draft, bool dflash, int window, bool supported, bool complete) {
++    if (!compact || !draft || (!dflash && !window)) return Park::ordinary;
++    if (!supported || !dflash || window!=2048) return Park::incompatible;
++    return complete ? Park::full_pair : Park::incomplete;
++}
++template<class Reader>
++bool verify(Reader &r, const char *path, size_t size, uint64_t hash) {
++    if (!size || !r.open(path)) return false;
++    if (!r.read_chunks(size,[](const uint8_t *,size_t){ return true; })) return false;
++    return r.at_eof() && r.bytes_read()==size && r.checksum()==hash;
++}
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 60ff530..767adab 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -698,6 +698,20 @@ struct server_slot {
+ 
+     int64_t t_presave_done        = -1;
+     int64_t t_presave_retry_after = -1;
++    int64_t blocked_turn18 = -2;
++    int64_t retry_park18 = 0;
++    bool quota18 = false;
++    bool protected18(const server_prompt_cache &cache) const {
++        if (ctx_tgt && ctx_dft && llama_state_seq_park_is_compact(ctx_tgt) &&
++            llama_model_dflash_variant(llama_get_model(ctx_dft))==LLAMA_DFLASH_VARIANT_DFLASH2)
++            return cache.intact_pair18(prompt);
++        return cache.has_exact_entry(prompt);
++    }
++    void failed_park18(ps5lm18::Park reason) {
++        quota18=reason==ps5lm18::Park::too_large;
++        if (ps5lm18::permanent(reason)) blocked_turn18=t_last_used;
++        else retry_park18=ggml_time_us()+5000000;
++    }
+ 
+     bool prompt_save(server_prompt_cache & prompt_cache, common_speculative * spec = nullptr) const {
+         if (prompt.tokens.size() == 0) {
+@@ -1089,6 +1103,8 @@ struct server_slot {
+                         (long long)stats.n_gen, (int)truncated);
+             }
+             t_last_used           = ggml_time_us();
++            blocked_turn18 = -2;
++            retry_park18 = 0;
+             t_presave_done        = -1;
+             t_presave_retry_after = -1;
+ 
+@@ -2378,6 +2394,7 @@ private:
+         auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
+ 
+         mix("SYSK1", 5);
++        mix_u64(ps5lm18::sys_tag(disk_fast_hasher::active_mode_tag()));
+         mix_u64(llama_model_n_params(model_tgt));
+         mix_u64(llama_model_size(model_tgt));
+         mix_u64(llama_model_n_embd(model_tgt));
+@@ -2631,7 +2648,7 @@ private:
+             if (ps5lm17::auxiliary(slot.view17.owner) || slot.prompt.tokens.empty() || slot.t_last_used < 0) {
+                 continue;
+             }
+-            if (slot.t_presave_done == slot.t_last_used) {
++            if (slot.t_presave_done == slot.t_last_used || slot.blocked_turn18==slot.t_last_used) {
+                 continue;
+             }
+             if (slot.t_presave_retry_after > 0 && now_us < slot.t_presave_retry_after) {
+@@ -2651,7 +2668,7 @@ private:
+                 }
+                 continue;
+             }
+-            if (prompt_cache->has_exact_entry(slot.prompt)) {
++            if (slot.protected18(*prompt_cache)) {
+                 slot.t_presave_done = slot.t_last_used;
+                 continue;
+             }
+@@ -2682,12 +2699,17 @@ private:
+             });
+ 
+             if (saved) {
++                ps5lm13::log("idle_saved slot=%d n=%zu",slot.id,slot.prompt.tokens.size());
+                 prompt_cache->update();
+                 slot.t_presave_done        = slot.t_last_used;
+                 slot.t_presave_retry_after = -1;
+             } else if (aborted) {
+                 return -1;
+             } else {
++                slot.failed_park18(prompt_cache->park18);
++                ps5lm13::log("idle_failed slot=%d route=%d permanent=%d",slot.id,int(prompt_cache->park18),
++                             int(slot.blocked_turn18==slot.t_last_used));
++                if (slot.blocked_turn18==slot.t_last_used) continue;
+                 constexpr int64_t kPresaveRetryBackoffUs = 30ll * 1000 * 1000;
+                 slot.t_presave_retry_after = ggml_time_us() + kPresaveRetryBackoffUs;
+                 const int64_t backoff_ms   = 30000;
+@@ -4257,6 +4279,15 @@ private:
+                     // slot scheduling logic
+                     //
+ 
++                    const bool recall18=task.role17==ps5lm17::Role::recall &&
++                        task.type==SERVER_TASK_TYPE_COMPLETION && !task.is_parent() && !task.is_child();
++                    auto expired18=[&] { return recall18 && ps5lm18::expired(task.queued13,ps5lm13::us()); };
++                    if (expired18()) {
++                        ps5lm13::log("recall_expired task=%d",task.id);
++                        send_error(task,"PS5LM: recall deadline expired. Active chat unchanged.",ERROR_TYPE_INVALID_REQUEST);
++                        if (slot && !slot->is_processing()) queue_tasks.pop_deferred_task(slot->id);
++                        break;
++                    }
+                     if (slot == nullptr) {
+                         // if no slot is available, we defer this task for processing later
+                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
+@@ -4292,17 +4323,45 @@ private:
+                     const bool solo17 = slots.size()==1 && task.type==SERVER_TASK_TYPE_COMPLETION &&
+                             !task.is_child() && !task.is_parent() && prompt_cache && !prompt_cache->disk_disabled;
+                     const bool from_aux17 = ps5lm17::auxiliary(slot->view17.owner);
++                    auto decline18=[&](const char *reason,bool permanent) {
++                        ps5lm13::log("park_refused task=%d permanent=%d reason=%s",task.id,int(permanent),reason);
++                        send_error(task,reason,permanent ? ERROR_TYPE_INVALID_REQUEST : ERROR_TYPE_UNAVAILABLE);
++                        // No launch means no release callback. Wake the next waiter ourselves.
++                        queue_tasks.pop_deferred_task(slot->id);
++                    };
++                    if (!solo17 && ps5lm17::auxiliary(task.role17) && !from_aux17 &&
++                        !slot->prompt.tokens.empty() && task.type==SERVER_TASK_TYPE_COMPLETION &&
++                        !task.is_child() && !task.is_parent()) {
++                        decline18("PS5LM: preserving chat requires one slot and disk cache.",true);
++                        break;
++                    }
+                     if (solo17 && ps5lm17::auxiliary(task.role17)) {
+-                        // Auxiliary work can reuse its own live prefix, but never
+-                        // consumes the chat's SSD entry. Save before giving up KV.
+                         if (!from_aux17 && !slot->prompt.tokens.empty()) {
+-                            const int64_t start17 = ggml_time_us();
+-                            const bool saved17 = slot->prompt_save(*prompt_cache,spec.get());
+-                            const bool safe17 = saved17 || prompt_cache->has_exact_entry(slot->prompt);
+-                            ps5lm13::log("park task=%d fresh=%d safe=%d usec=%lld",task.id,int(saved17),int(safe17),
+-                                         (long long)(ggml_time_us()-start17));
+-                            if (!safe17) {
+-                                send_error(task,"PS5LM: cannot preserve active chat for auxiliary request");
++                            const auto start18=ggml_time_us();
++                            bool safe=slot->protected18(*prompt_cache);
++                            bool fresh=false, aborted=false;
++                            if (!safe && slot->blocked_turn18!=slot->t_last_used && start18>=slot->retry_park18) {
++                                // Preserve lineage until both files commit. A recall that has
++                                // already consumed its budget must not displace the chat.
++                                std::vector<uint8_t> pending;
++                                if (spec) common_speculative_get_state(spec.get(),slot->id,pending);
++                                const auto stop=[&] { return expired18() || !queue_tasks.is_running(); };
++                                fresh=prompt_cache->save(slot->prompt,slot->ctx_tgt,slot->ctx_dft,slot->id,
++                                    pending.empty()?nullptr:&pending,stop,true,&aborted);
++                                safe=slot->protected18(*prompt_cache);
++                                if (!safe && !aborted) slot->failed_park18(prompt_cache->park18);
++                            }
++                            ps5lm13::log("park task=%d fresh=%d safe=%d usec=%lld",task.id,int(fresh),int(safe),
++                                         (long long)(ggml_time_us()-start18));
++                            if (expired18() || aborted) {
++                                decline18("PS5LM: auxiliary save cancelled or recall deadline reached. Chat retained.",true);
++                                break;
++                            }
++                            if (!safe) {
++                                const bool hard=slot->blocked_turn18==slot->t_last_used;
++                                decline18(!hard ? "PS5LM: temporary snapshot failure. Chat retained. Retry later." :
++                                    slot->quota18 ? "PS5LM: chat exceeds disk cache limit. Increase cache size." :
++                                    "PS5LM: this slot cannot be saved with the current model and cache settings.",hard);
+                                 break;
+                             }
+                         }
+@@ -5765,12 +5824,18 @@ private:
+                                 // the whole chain as used so eviction keeps it
+                                 sys_cache->touch(slot.task->tokens);
+                                 if (const auto * e = sys_cache->find(slot.task->tokens, (size_t) std::max<int32_t>(0, n_past_max))) {
+-                                    if ((int32_t) e->tokens.size() > n_past) {
++                                    if ((int32_t) e->tokens.size() > n_past && ps5lm18::keep_live(paired12(),n_past)) {
++                                        // No staging slot with -np 1. A partial CP cannot recover target KV
++                                        // overwritten by a failed full load. Keep this verified live pair.
++                                        ps5lm13::log("keep_pair task=%d past=%d candidate=%zu",slot.task->id,n_past,e->tokens.size());
++                                    } else if ((int32_t) e->tokens.size() > n_past) {
+                                         bool sys_ok = false;
++                                        std::vector<uint8_t> spec18;
+                                         try {
+                                             const auto before13=ps5lm13::us();
+                                             const char *why="ok";
+                                             if (bool(ctx_dft)!=!e->path_dft.empty()) why="draft_mode";
++                                            else if (!e->path_spec.empty() && (!spec || !sys_cache->load_spec(*e,spec18))) why="spec_validation";
+                                             else if (!sys_cache->load(*e,ctx_tgt,ctx_dft,slot.id)) why="state_io";
+                                             else if (!draft_covers12(slot.id,e->tokens.size())) why="draft_coverage";
+                                             else if (paired12() && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)!=(int64_t)e->tokens.size()-1)
+@@ -5794,9 +5859,8 @@ private:
+                                             // the speculative pending state travels with the prefix;
+                                             // without it the draft acceptance drops on the restore
+                                             if (spec) {
+-                                                std::vector<uint8_t> spec_state;
+-                                                if (sys_cache->load_spec(*e, spec_state)) {
+-                                                    common_speculative_set_state(spec.get(), slot.id, spec_state);
++                                                if (!spec18.empty()) {
++                                                    common_speculative_set_state(spec.get(), slot.id, spec18);
+                                                 } else {
+                                                     // no stored state: drop a stale deferred boundary
+                                                     common_speculative_clear_state(spec.get(), slot.id);
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 16d3508..92070a0 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -1,4 +1,5 @@
+ #include "ps5lm-v13.h"
++#include "ps5lm-v18.hpp"
+ #include "server-task.h"
+ #include "server-queue.h"
+ 
+@@ -127,11 +128,21 @@ void server_queue::pop_deferred_task(int id_slot) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     if (!queue_tasks_deferred.empty()) {
+         // try to find a task that uses the specified slot
++        // A deferred background job must not jump over a ready chat or recall.
++        auto promote18=[&](server_task &&t) {
++            if (!independent17(t) || !ps5lm17::background(t.role17)) {
++                queue_tasks.emplace_front(std::move(t));
++                return;
++            }
++            auto at=queue_tasks.begin();
++            while (at!=queue_tasks.end() && (!independent17(*at) || !ps5lm17::background(at->role17))) ++at;
++            queue_tasks.insert(at,std::move(t));
++        };
+         bool found = false;
+         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+             if (it->id_slot == id_slot || (it->id_slot == -1 && independent17(*it) && !ps5lm17::background(it->role17))) {
+                 QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+-                queue_tasks.emplace_front(std::move(*it));
++                promote18(std::move(*it));
+                 queue_tasks_deferred.erase(it);
+                 found = true;
+                 break;
+@@ -140,7 +151,7 @@ void server_queue::pop_deferred_task(int id_slot) {
+         // if not tasks found using the slot, just pop the first deferred task (default behavior)
+         if (!found) {
+             QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
++            promote18(std::move(queue_tasks_deferred.front()));
+             queue_tasks_deferred.pop_front();
+         }
+     }
+@@ -361,6 +372,18 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+ 
+     while (true) {
+         QUE_DBG("%s", "processing new tasks\n");
++        {
++            std::lock_guard<std::mutex> lock(mutex_tasks);
++            // Let process_single_task answer stale recalls while decode continues.
++            const auto now=ps5lm13::us();
++            for (auto it=queue_tasks_deferred.begin();it!=queue_tasks_deferred.end();) {
++                if (independent17(*it) && it->role17==ps5lm17::Role::recall &&
++                    ps5lm18::expired(it->queued13,now)) {
++                    ps5lm17::enqueue(queue_tasks,std::move(*it),independent17);
++                    it=queue_tasks_deferred.erase(it);
++                } else ++it;
++            }
++        }
+         if (process_new_tasks(false)) {
+             break; // terminate
+         }
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index b806f3d..095dfc7 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1215,6 +1215,36 @@ void server_prompt_cache::drain_deferred_removals() {
+     unlink_queue.drain();
+ }
+ 
++static bool verify18(const std::string &file,size_t bytes,uint64_t hash) {
++    disk_stream_reader reader(256u << 10);
++    return ps5lm18::verify(reader,file.c_str(),bytes,hash);
++}
++// A token match alone is insufficient to hand the live chat to an auxiliary job.
++static bool pair_files18(const server_prompt_cache_state & st) {
++    if (!st.disk_is_seq_file || !st.disk_size_tgt || !st.disk_size_dft) return false;
++    std::error_code ec;
++    return std::filesystem::file_size(st.disk_path,ec)==st.disk_size_tgt && !ec &&
++           std::filesystem::file_size(st.disk_path_dft,ec)==st.disk_size_dft && !ec;
++}
++bool server_prompt_cache::intact_pair18(const server_prompt & prompt) const {
++    for (const auto & st : states) {
++        if (st.prompt.tokens.size()==prompt.tokens.size() &&
++            st.prompt.tokens.get_common_prefix(prompt.tokens)==(int)prompt.tokens.size() &&
++            are_lora_equal(st.prompt.lora,prompt.lora) && pair_files18(st) &&
++            verify18(st.disk_path_dft,st.disk_size_dft,st.disk_hash_dft) &&
++            verify18(st.disk_path,st.disk_size_tgt,st.disk_hash_tgt)) return true;
++    }
++    return false;
++}
++static bool full_pair18(llama_context *t, llama_context *d, int id, int64_t n) {
++    if (!t || !d || !llama_get_memory(t) || !llama_get_memory(d)) return false;
++    auto md=llama_get_memory(d);
++    return ps5lm18::pair_shape(n,llama_memory_seq_pos_max(llama_get_memory(t),id),
++                llama_memory_seq_pos_min(md,id),llama_memory_seq_pos_max(md,id),
++                llama_model_n_swa(llama_get_model(d)));
++}
++
++
+ bool server_prompt_cache::has_exact_entry(const server_prompt & prompt) const {
+     if (prompt.tokens.empty()) {
+         return false;
+@@ -3965,6 +3995,7 @@ bool server_prompt_cache::save(
+         const std::function<bool()> & should_abort,
+         bool preserve_slot_lineage,
+         bool * out_aborted) {
++    park18 = ps5lm18::Park::ordinary;
+     if (out_aborted) {
+         *out_aborted = false;
+     }
+@@ -3977,19 +4008,27 @@ bool server_prompt_cache::save(
+ 
+     reap_shadow_spill(/*wait=*/false);
+ 
+-    if (has_exact_entry(prompt)) {
+-        SRV_TRC("%s", " - prompt is already in the cache, skipping (0 ms)\n");
+-        return false;
+-    }
+-
+     const bool compact_kpool = ctx_tgt && llama_state_seq_park_is_compact(ctx_tgt);
+-    if ((ram_disabled || preserve_slot_lineage || compact_kpool) &&
++    const auto *dm18=ctx_dft ? llama_get_model(ctx_dft) : nullptr;
++    const bool df18=dm18 && llama_model_dflash_variant(dm18)==LLAMA_DFLASH_VARIANT_DFLASH2;
++    // DFlash2 has no separate pending speculative blob. Refuse a future
++    // implementation with one until this full sequence format supports it.
++    park18=ps5lm18::route(compact_kpool,ctx_dft!=nullptr,df18,dm18 ? llama_model_n_swa(dm18) : -1,
++        !disk_disabled && !prompt.tokens.has_media() && !prompt.tokens.empty() &&
++        !lora_all_alora(prompt.lora) && (!tail_spec || tail_spec->empty()),
++        df18 && full_pair18(ctx_tgt,ctx_dft,id_slot,prompt.tokens.size()));
++    const bool full18=park18==ps5lm18::Park::full_pair;
++    if (!full18 && park18!=ps5lm18::Park::ordinary) return false;
++    if (full18 ? intact_pair18(prompt) : has_exact_entry(prompt)) return false;
++
++    if (!full18 && (ram_disabled || preserve_slot_lineage || compact_kpool) &&
+         can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
+         // Drain or cancel any in-flight channel 2 shadow spill before streaming a foreground disk save or pre-save.
+         cancel_shadow_spill(/*wait=*/true);
+         return save_incremental(prompt, ctx_tgt, ctx_dft, id_slot, tail_spec, should_abort, preserve_slot_lineage, out_aborted);
+     }
+-    if (compact_kpool) {
++    if (compact_kpool && !full18) {
++        park18=ps5lm18::Park::incompatible;
+         return false;
+     }
+ 
+@@ -4019,7 +4058,7 @@ bool server_prompt_cache::save(
+     // Drain or cancel any in-flight channel 2 shadow spill before streaming a foreground disk save or pre-save.
+     cancel_shadow_spill(/*wait=*/true);
+ 
+-    if (can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
++    if (!full18 && can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
+         return save_incremental(prompt, ctx_tgt, ctx_dft, id_slot, tail_spec, should_abort, preserve_slot_lineage, out_aborted);
+     }
+ 
+@@ -4029,11 +4068,13 @@ bool server_prompt_cache::save(
+     if (!indexed11 && !prompt.checkpoints.empty()) writer11.finish();
+     const size_t ckpts_est = indexed11 ? 0 : estimate_checkpoints_bytes(prompt.checkpoints);
+     const size_t total_est = cur_size + 4096 + ckpts_est;
+-    if (disk_disabled || compact_kpool || (limit_disk_size > 0 && total_est > limit_disk_size)) {
++    if (full18 && (!cur_size_tgt || !cur_size_dft)) return false;
++    if (disk_disabled || (compact_kpool && !full18) || (limit_disk_size > 0 && total_est > limit_disk_size)) {
++        if (full18 && total_est > limit_disk_size) park18=ps5lm18::Park::too_large;
+         return false;
+     }
+ 
+-    const bool defer_mutations = preserve_slot_lineage || static_cast<bool>(should_abort);
++    const bool defer_mutations = full18 || preserve_slot_lineage || static_cast<bool>(should_abort);
+     if (!defer_mutations) {
+         for (auto it = states.begin(); it != states.end();) {
+             const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+@@ -4279,6 +4320,8 @@ bool server_prompt_cache::save(
+     }
+ 
+     const bool aborted_now = any_aborted || (chk_aborted && !chk_cancel.load(std::memory_order_acquire)) || (should_abort && should_abort());
++    // A cancellation between the two writes can skip draft entirely.
++    if (full18 && (!wrote_tgt || !wrote_dft)) dft_ok=false;
+     if (aborted_now || !seq_ok || !dft_ok || !chk_ok) {
+         std::remove(path_tgt.c_str());
+         std::remove((path_tgt + ".part").c_str());
+@@ -4347,6 +4390,8 @@ bool server_prompt_cache::save(
+     }
+     const double save_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save_start).count();
+     const size_t total_saved = wrote_tgt + wrote_dft + wrote_chk;
++    if (full18) ps5lm13::log("full_save slot=%d preserve=%d n=%zu target=%zu draft=%zu ms=%llu",
++        id_slot,int(preserve_slot_lineage),prompt.tokens.size(),wrote_tgt,wrote_dft,(unsigned long long)(save_s*1000));
+     const double save_mbps = save_s > 0.0 ? (total_saved / 1e6) / save_s : 0.0;
+     SRV_INF("prompt-cache: saved %.1f MiB (+ %.1f MiB chk) to disk in %.2f s (%.0f MB/s, hash=%016" PRIx64 ")\n",
+             (wrote_tgt + wrote_dft) / (1024.0 * 1024.0), wrote_chk / (1024.0 * 1024.0),
+@@ -4545,7 +4590,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 };
+ 
+                 if (it_best->disk_is_seq_file) {
+-                    ok = load_seq_file(ctx_tgt, id_slot, it_best->disk_path,
++                    const bool paired18=ctx_dft && llama_state_seq_park_is_compact(ctx_tgt) &&
++                        llama_model_dflash_variant(llama_get_model(ctx_dft))==LLAMA_DFLASH_VARIANT_DFLASH2;
++                    // Check both files before allowing destructive deserialization.
++                    ok = !paired18 || (pair_files18(*it_best) &&
++                        verify18(it_best->disk_path_dft,it_best->disk_size_dft,it_best->disk_hash_dft) &&
++                        verify18(it_best->disk_path,it_best->disk_size_tgt,it_best->disk_hash_tgt));
++                    if (ok) ok = load_seq_file(ctx_tgt, id_slot, it_best->disk_path,
+                                        it_best->disk_size_tgt, it_best->disk_hash_tgt, "target");
+                     if (ok && bool(ctx_dft) != !it_best->disk_path_dft.empty()) ok=false;
+                     if (ok && !it_best->disk_path_dft.empty()) {
+@@ -4553,6 +4604,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                         ok = load_seq_file(ctx_dft, id_slot, it_best->disk_path_dft,
+                                            it_best->disk_size_dft, it_best->disk_hash_dft, "draft");
+                     }
++                    if (paired18) {
++                        ok=ok && full_pair18(ctx_tgt,ctx_dft,id_slot,it_best->prompt.tokens.size());
++                        ps5lm13::log("full_load slot=%d n=%zu ok=%d",id_slot,it_best->prompt.tokens.size(),int(ok));
++                    }
+                 } else {
+                     const std::string path = it_best->disk_path;
+                     const size_t size_tgt = it_best->disk_size_tgt;
+@@ -5669,7 +5724,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ namespace {
+ 
+ constexpr uint32_t kSysMagic   = 0x4B535953u; // "SYSK"
+-constexpr uint32_t kSysVersion = 2;           // 2 adds the speculative state
++const uint32_t kSysVersion = ps5lm18::sys_tag(disk_fast_hasher::active_mode_tag());
+ 
+ constexpr uint32_t kSysFlagDraft  = 1u; // the draft context state is present
+ constexpr uint32_t kSysFlagAnchor = 2u; // a learned shared prefix, evicted after the leaves
+@@ -5807,7 +5862,13 @@ void server_sys_cache::scan() {
+             discard(base);
+             continue;
+         }
+-        if (hdr.magic != kSysMagic || hdr.version != kSysVersion) {
++        if (hdr.magic == kSysMagic && hdr.version != kSysVersion) {
++            // Leave the previous profile intact for rollback. Its fingerprint
++            // is distinct, so neither its bytes nor its LRU are reused.
++            ++other15;
++            continue;
++        }
++        if (hdr.magic != kSysMagic) {
+             discard(base);
+             continue;
+         }
+@@ -6259,6 +6320,8 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+ 
+     const auto t_start = std::chrono::steady_clock::now();
+ 
++    if (!verify18(entry.path_seq,entry.size_seq,entry.hash_seq)) return reject13("target_checksum");
++    if (ctx_dft && !verify18(entry.path_dft,entry.size_dft,entry.hash_dft)) return reject13("draft_checksum");
+     {
+         disk_stream_reader reader(2u << 20);
+         if (!reader.open(entry.path_seq)) {
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index d9e9d83..851aee3 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "server-common.h"
++#include "ps5lm-v18.hpp"
+ #include "server-disk-io.h"
+ #include "ps5lm-ssd.hpp"
+ #include "server-task.h"
+@@ -491,6 +492,8 @@ struct server_prompt_cache {
+ 
+     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+ 
++    ps5lm18::Park park18 = ps5lm18::Park::ordinary;
++    bool intact_pair18(const server_prompt & prompt) const;
+     bool has_exact_entry(const server_prompt & prompt) const;
+     bool has_other_disk_entry(const server_prompt & prompt) const;
+     bool should_presave_slot_to_disk(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) const;

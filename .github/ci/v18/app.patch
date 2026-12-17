@@ -1,0 +1,206 @@
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+index 479eac0..edb2ebf 100644
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -887,7 +887,11 @@ int main(int, char **) {
+ 
+     profile11::Profile profile;
+     profile.open(data_root());
+-    if (profile.recovered) notify("PS5LM: recovered menu settings");
++    if (profile.recovered) notify(profile.reason18 ? profile.reason18 : "PS5LM: recovered menu settings");
++    if (!profile11::valid_menu(profile.active)) {
++        notify("PS5LM: invalid startup profile. Check menu settings.");
++        return 1;
++    }
+     const auto boot11=profile.page();
+     kPort=boot11.number("--port",8081);
+     bool commit11=true;
+@@ -899,7 +903,15 @@ int main(int, char **) {
+         setenv(key.c_str(),line.c_str()+eq+1,1);
+         ps5lm::log_line("env %s\n",key.c_str());
+     }
+-    ps5lm13::log("boot version=17 ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    // Read GGUF metadata before any Vulkan/ggml device discovery.
++    auto initial18=package10::discover(sandbox_path("/app0/models"));
++    const auto bytes18=initial18.error.empty()?package10::scratch18(initial18.model,boot11):0;
++    const int env18=setenv("GGML_VK_PREALLOC_X",std::to_string(bytes18).c_str(),1);
++    ps5lm13::log("boot version=18 ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    ps5lm13::log("scratch bytes=%llu env_ok=%d kv_heads=%u dk=%u dv=%u k=%s v=%s ub=%d",
++        (unsigned long long)bytes18,int(env18==0),initial18.model.n_head_kv,
++        initial18.model.key_length,initial18.model.value_length,
++        boot11.value("-ctk").c_str(),boot11.value("-ctv").c_str(),boot11.number("-ub",0));
+     ps5lm::log_line("start\n");
+     // What the system gave the title, before the screen and the GPU take any
+     // of it: the pool size follows sce_sys/param.json.
+@@ -1169,7 +1181,9 @@ int main(int, char **) {
+             }
+         }
+ 
+-        models.scan(stats);
++        models.pkg=std::move(initial18);
++        models.rows=models.plan_rows(models.settings,models.budget_gib,models.running);
++        models.publish(stats);
+ 
+         Live model_part;
+         const auto & pkg = models.pkg;
+@@ -1181,7 +1195,7 @@ int main(int, char **) {
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V17 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V18 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+@@ -1212,7 +1226,7 @@ int main(int, char **) {
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V17 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V18 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
+@@ -1562,6 +1576,9 @@ int main(int, char **) {
+                            (models.pkg.drafts.size()!=1 || models.pkg.model.arch!="qwen4exp" || models.pkg.model.n_embd!=2048)) {
+                     notify("PS5LM: put one Qwen4 35B DFlash2 GGUF in the package models folder.");
+                     dash.set_settings(was);
++                } else if (const auto *why=profile11::conflict18(dash.settings().config11)) {
++                    notify(why);
++                    dash.set_settings(was);
+                 } else if (!profile.stage(dash.settings().config11)) {
+                     notify("PS5LM: menu settings could not be saved.");
+                     dash.set_settings(was);
+diff --git a/ps5/app/package.hpp b/ps5/app/package.hpp
+index c499c62..b352dd2 100644
+--- a/ps5/app/package.hpp
++++ b/ps5/app/package.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "model_plan.hpp"
++#include "profile11.hpp"
+ #include <algorithm>
+ #include <cctype>
+ #include <cstdlib>
+@@ -12,6 +13,23 @@ namespace package10 {
+ using ps5lm::ModelInfo;
+ using Args = std::vector<std::string>;
+ 
++// Match the two use_dequant_kv paths in ggml-vulkan. Both tensors share X.
++// A quantized/f16 mixture never uses the combined transpose.
++inline uint64_t scratch18(const ModelInfo &model,const profile11::Page &p) {
++    if (!model.ok || p.value("-fa")=="off" || !p.number("-ngl",0)) return 0;
++    const auto k=p.value("-ctk"), v=p.value("-ctv");
++    if ((k=="f16")!=(v=="f16")) return 0;
++    const auto ctx=uint32_t(p.number("-c",0));
++    const auto ub=uint32_t(std::min(p.number("-ub",0),p.number("-b",2048)));
++    if (!ctx || !ub || !model.n_head_kv || !model.key_length || !model.value_length) return 0;
++    if (k=="f16" && model.n_head_kv==1) return 0;
++    const uint64_t window=(uint64_t(model.swa_window)+ub+255u)/256u*256u;
++    const uint32_t tokens=model.n_swa_layers && model.n_swa_layers==model.n_kv_layers()
++        ? uint32_t(std::min<uint64_t>(ctx,window)) : ctx;
++    if (model.n_head_kv>4096 || model.key_length>65536 || model.value_length>65536) return 0;
++    return ps5lm::fa_scratch_bytes(model,k,tokens,ub);
++}
++
+ 
+ struct Package {
+     ModelInfo model;
+diff --git a/ps5/app/profile11.hpp b/ps5/app/profile11.hpp
+index 7f46888..7146897 100644
+--- a/ps5/app/profile11.hpp
++++ b/ps5/app/profile11.hpp
+@@ -90,12 +90,19 @@ struct Page {
+ Map factory_menu();
+ bool keep_previous_log(const std::string &path);
+ bool valid_menu(const Map &m);
++const char *conflict18(const Map &m);
++inline const char *conflict18(const Page &p) {
++    Map m=p.effective;
++    for(const auto &e:p.edit) m[e.first]=e.second;
++    return conflict18(m);
++}
+ Lines server_args(const Map &m,const std::string &root);
+ Lines environment(const Map &m);
+ struct Profile {
+     std::string root;
+     Map confirmed, active, selected;
+     bool trial=false, recovered=false, has_confirmed=false;
++    const char *reason18=nullptr;
+     void open(const std::string &directory);
+     bool prepare_first_draft();
+     Page page() const {return Page{active,{}};}
+diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
+index 770ec0b..871e990 100644
+--- a/ps5/app/profile11.inc
++++ b/ps5/app/profile11.inc
+@@ -21,8 +21,16 @@ static const Json &factory() {
+ }
+ Map factory_menu() { return factory().at("menu").get<Map>(); }
+ 
++const char *conflict18(const Map &m) {
++    if (m.count("-fa") && m.count("-ctv") && m.at("-fa")=="off" &&
++        (m.at("-ctv")=="q4_0" || m.at("-ctv")=="q8_0"))
++        return "PS5LM: V q4_0/q8_0 requires Flash Attention. Select On or use V f16.";
++    if (m.count("-np") && m.count("--cache-disk") && m.at("-np")!="1" && m.at("--cache-disk")!="off")
++        return "PS5LM: SSD chat protection needs 1 slot. Select 1 or disable SSD cache.";
++    return nullptr;
++}
+ bool valid_menu(const Map &m) {
+-    if (m.size()!=count) return false;
++    if (m.size()!=count || conflict18(m)) return false;
+     for (const auto &e:entries) {
+         const auto it=m.find(e.key);
+         if (it==m.end()) return false;
+@@ -42,10 +50,12 @@ Lines environment(const Map &m) {
+ 
+ Lines server_args(const Map &m,const std::string &root) {
+     Lines out;
++    if (!valid_menu(m)) return {};
+     for (const auto &e:entries) {
+         if (e.kind==env) continue;
+         const std::string key=e.key;
+         auto v=m.at(key);
++        if (key=="-fa" && v=="auto" && m.at("-ctv")!="f16") v="on";
+         if (e.kind==flag) { if(v=="on") out.push_back(key); }
+         else if (e.kind==idle) out.push_back(v=="off"?"--no-cache-idle-slots":key);
+         else if (e.kind==vision) {
+@@ -112,6 +122,7 @@ void Profile::open(const std::string &directory) {
+     root=directory;
+     confirmed=factory_menu();
+     trial=recovered=has_confirmed=false;
++    reason18=nullptr;
+     const auto file=root+"/menu-state.json";
+     if (::access(file.c_str(),F_OK)==0) {
+         try {
+@@ -119,7 +130,7 @@ void Profile::open(const std::string &directory) {
+             if (j.at("version")==1) {
+                 auto good=j.at("confirmed").get<Map>();
+                 if(valid_menu(good)) { confirmed=good; has_confirmed=true; }
+-                else recovered=true;
++                else { recovered=true; reason18=conflict18(good); }
+                 if (has_confirmed && j.contains("pending")) {
+                     auto candidate=j.at("pending").get<Map>();
+                     // Consume before loading. If the process dies before Ready
+@@ -129,7 +140,7 @@ void Profile::open(const std::string &directory) {
+                         trial=true;
+                         return;
+                     }
+-                    recovered=true;
++                    recovered=true; reason18=conflict18(candidate);
+                 }
+             } else recovered=true;
+         } catch(...) { recovered=true; }
+diff --git a/ps5/app/prompt_cache_writer.cpp b/ps5/app/prompt_cache_writer.cpp
+index 49b4c5d..43c953b 100644
+--- a/ps5/app/prompt_cache_writer.cpp
++++ b/ps5/app/prompt_cache_writer.cpp
+@@ -184,7 +184,7 @@ extern "C" int ps5lm_prompt_cache_write_ex(int channel, int op, const char * pat
+         }
+ 
+         if (began_ok) {
+-            ps5lm::log_line("V17 disk_channel=%d path=ftp port=%d\n",channel,ch.ftp.port());
++            ps5lm::log_line("V18 disk_channel=%d path=ftp port=%d\n",channel,ch.ftp.port());
+         }
+         if (began_ok) {
+             std::lock_guard<std::mutex> lock(ch.mu);
