@@ -47,6 +47,10 @@ def analyze(text,shift=False):
     rows=defaultdict(list)
     for line in text.splitlines():
         key,*values=line.split('\t')
+        if key=='U2' or (key=='M' and values and values[0].isdecimal()):
+            if len(values)!=26 or not all(x.isdecimal() for x in values):raise ValueError('microbatch schema')
+            continue
+        if key=='M' and len(values)!=2:raise ValueError('menu schema')
         rows[key].append(values)
     if len(rows['PS5LM22'])!=1 or len(rows['P'])!=1:raise ValueError('need one complete boot')
     p=rows['P'][0]

@@ -1,0 +1,467 @@
+--- a/ps5/app/dashboard.hpp
++++ b/ps5/app/dashboard.hpp
+@@ -185,6 +185,8 @@
+     Settings settings_;
+     int   setting_category_ = 0;
+     int   setting_row_ = 0;
++    unsigned open_groups2_ = 0;
++    int remembered2_[3] = {};
+     bool  in_rows_ = false;         // the focus is on the rows, not the categories
+     bool  picker_ = false;          // a row's choices are open in a list under it
+     int   picker_cursor_ = 0;
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -89,52 +89,31 @@
+     Setting      id;
+     const char * label;
+     const char * help;
++    int group = -1;
++    bool header = false;
+ };
+ 
+ struct SettingCategory {
+     const char * name;
+-    SettingRow   rows[profile11::count];
++    SettingRow   rows[profile11::count+20];
+     int          count;
+ };
+ 
+ constexpr int cfgIndex11(Setting id) {return int(id)-int(Setting::config11);}
+-constexpr SettingCategory configRows11() {
+-    SettingCategory c{"Параметры модели",{},profile11::count};
+-    for (int i=0;i<profile11::count;++i) {
+-        const auto &e=profile11::entries[i];
+-        c.rows[i]={Setting(int(Setting::config11)+i),e.label,e.key};
+-    }
+-    return c;
+-}
+-constexpr SettingCategory kCategories[] = {
+-    configRows11(),
+-    { "Chat",
+-      { { Setting::tools, "File tools", "The browser chat may read and write files in /data/PS5LM/scratch" },
+-        { Setting::scratch_limit, "Warn above", "A notification when that folder grows past this" },
+-        { Setting::clear_scratch, "Clear the scratch folder", "Deletes everything the chat's tools wrote" } },
+-      3 },
+-    { "Sound and storage",
+-      { { Setting::sounds, "Sounds", "Interface sounds on the TV" },
+-        { Setting::storage, "Where PS5LM keeps its files", "Full storage, or its own while the HEN keeps /data closed" } },
+-      2 },
+-    { "Developer",
+-      { { Setting::introspect, "Logits and activations API",
+-          "Off: /v1/introspect is closed. On: the raw numbers. A change restarts the model" } },
+-      1 },
+-    { "Debug report",
+-      { { Setting::debug_report, "Create a debug report", "One file to attach to a GitHub issue, with no keys or tokens in it" },
+-        { Setting::report_kernel_log, "Include the kernel log", "Its last 1 MiB, read from klogsrv; off unless you switch it on" } },
+-      2 },
+-    { "Diagnostics", {}, 0 },
+-};
+-constexpr int kCategoryCount = 6;
+-constexpr int kDiagnostics = 5;
+-constexpr int page11=7;
+-int first11(int category,int row){
+-    return std::clamp(row-3,0,std::max(0,kCategories[category].count-page11));
+-}
++#include "groups.inc"
+ static std::string menu_text_final(const std::string &key,const std::string &value){
+-    if(key=="PS5LM_HEADLESS")return value=="on"?"Вкл":"Выкл";
++    if(value=="on")return "Вкл";
++    if(value=="off")return "Выкл";
++    if(value=="auto")return "Авто";
++    if(value=="base" || value=="default")return "Штатный";
++    if(value=="none")return "Нет";
++    if(value=="probe")return "Проверка";
++    if(value=="random")return "Случайный";
++    if(value=="draft-dflash2")return "DFlash2";
++    if(value=="stats")return "Статистика";
++    if(value=="adaptive")return "Адаптивный";
++    if(key=="--cache-disk" || key=="--sys-cache-dir")return "Вкл";
++    if(key=="--slot-save-path")return value.find("slot-test")!=std::string::npos?"Основной":"Слоты";
+     return value;
+ }
+ std::string value11(const Settings &s,int i){
+@@ -849,7 +828,7 @@
+             target = kListY + (float) row * kRailPitch;
+         }
+     } else if (page_ == kSettingsPage) {
+-        target = in_rows_ && setting_category_ != kDiagnostics ? kListY + (float) (setting_row_-first11(setting_category_,setting_row_)) * kRowPitch
++        target = in_rows_ && setting_category_ != kDiagnostics ? kListY + (float) (setting_row_-first11(setting_category_,setting_row_,open_groups2_)) * kRowPitch
+                                                               : kListY + (float) setting_category_ * kRailPitch;
+     }
+     if (age_ <= dt) {
+@@ -1140,8 +1119,9 @@
+         if (input.nav == Direction::up || input.nav == Direction::down) {
+             const int next = setting_category_ + (input.nav == Direction::down ? 1 : -1);
+             if (next >= 0 && next < kCategoryCount) {
++                remembered2_[setting_category_]=setting_row_;
+                 setting_category_ = next;
+-                setting_row_ = 0;
++                setting_row_ = remembered2_[next];
+                 log_scroll_ = 0;
+                 feedback.play(Cue::focus);
+             } else if (!input.nav_repeat) {
+@@ -1155,6 +1135,10 @@
+         return;
+     }
+     if (input.is_pressed(Action::back) || input.nav == Direction::left) {
++        if(setting_category_==0 && up2(view2(0,open_groups2_),setting_row_,open_groups2_)){
++            feedback.play(Cue::back);
++            return;
++        }
+         in_rows_ = false;
+         feedback.play(Cue::back);
+         return;
+@@ -1163,10 +1147,15 @@
+         update_logs(input, feedback);
+         return;
+     }
+-    const SettingCategory & c = kCategories[setting_category_];
++    const SettingCategory & c = view2(setting_category_,open_groups2_);
+     walk(input, setting_row_, c.count, feedback);
+     const Setting id = c.rows[setting_row_].id;
+     if (!input.is_pressed(Action::confirm)) {
++        return;
++    }
++    if(c.rows[setting_row_].header){
++        open_groups2_^=1u<<c.rows[setting_row_].group;
++        feedback.play(Cue::toggle);
+         return;
+     }
+     // Cross does what the row is: clears, flips a switch, or opens its choices.
+@@ -1208,7 +1197,7 @@
+ }
+ 
+ void Dashboard::update_picker(const hui::InputFrame & input, ui::Feedback & feedback) {
+-    const auto all = choices_of(settings_, kCategories[setting_category_].rows[setting_row_].id, live_.models, live_.drives);
++    const auto all = choices_of(settings_, view2(setting_category_,open_groups2_).rows[setting_row_].id, live_.models, live_.drives);
+     picker_cursor_ = std::clamp(picker_cursor_, 0, std::max(0, (int) all.size() - 1));
+     if (context_confirm_) {
+         if (input.is_pressed(Action::back)) {
+@@ -1223,7 +1212,7 @@
+     }
+     walk(input, picker_cursor_, (int) all.size(), feedback);
+     if (input.is_pressed(Action::confirm) && !all.empty()) {
+-        if (context_profile_ && kCategories[setting_category_].rows[setting_row_].id == Setting::ctx_cap) {
++        if (context_profile_ && view2(setting_category_,open_groups2_).rows[setting_row_].id == Setting::ctx_cap) {
+             if (all[(size_t) picker_cursor_].current) {
+                 picker_ = false;
+                 feedback.play(Cue::modal_close);
+@@ -1433,7 +1422,13 @@
+               { { ui::Button::square, log_llama_ ? "App log" : "Server log" }, Action::west },
+               { { ui::Button::triangle, log_errors_ ? "All lines" : "Errors only" }, Action::north } };
+     } else {
+-        const Setting id = kCategories[setting_category_].rows[setting_row_].id;
++        const auto picked=view2(setting_category_,open_groups2_).rows[setting_row_];
++        if(picked.header){
++            h = { { { ui::Button::circle, "Назад" }, Action::back },
++                  { { ui::Button::cross, expanded2(open_groups2_,picked.group)?"Свернуть":"Открыть" }, Action::confirm } };
++            return h;
++        }
++        const Setting id = view2(setting_category_,open_groups2_).rows[setting_row_].id;
+         if (id == Setting::clear_scratch) {
+             h = { { { ui::Button::circle, "Back" }, Action::back },
+                   { { ui::Button::cross, "Clear" }, Action::confirm } };
+@@ -2135,7 +2130,7 @@
+ 
+ void Dashboard::draw_settings(gfx::DrawList & l) const {
+     const ui::Fonts & f = fonts_;
+-    put(l, f.semibold, "Settings", kLeft, kTitleY, 44, kInk);
++    put(l, f.semibold, "Настройки", kLeft, kTitleY, 44, kInk);
+     const bool rows = in_rows_ && setting_category_ != kDiagnostics;
+     l.rounded_rect({ rows ? kListX : kLeft - 20, rows_y_.value, rows ? kRight - kListX : kRailW, rows ? kRowH : kRailH }, 14,
+                    in_rows_ && setting_category_ == kDiagnostics ? kSurface : kRaised);
+@@ -2151,34 +2146,70 @@
+         draw_logs(l, { kListX, kListY, kRight - kListX, kDockY - 40 - kListY });
+         return;
+     }
+-    const SettingCategory & c = kCategories[setting_category_];
+-    const int offset11=first11(setting_category_,setting_row_);
++    const SettingCategory & c = view2(setting_category_,open_groups2_);
++    const int offset11=first11(setting_category_,setting_row_,open_groups2_);
+     if (setting_category_==0) {
+         put(l,f.regular,std::to_string(setting_row_+1)+" / "+std::to_string(c.count),kRight-28,kListY-30,22,kInk2,gfx::Align::right);
+-        put(l,f.regular,"Изменения вступят в силу при следующем запуске",kListX+28,kListY-30,22,kInk2);
++        put(l,f.regular,settings_.config11.edit.empty()?"X   Открыть или выбрать     O   Назад":"Есть изменения для следующего запуска",kListX+28,kListY-30,22,kInk2);
+     }
+     for (int i=offset11;i<std::min(c.count,offset11+page11);++i) {
+         const SettingRow & r = c.rows[i];
+         const float y = kListY + kRowPitch * (float) (i-offset11);
+-        if (setting_category_==0) {
+-            const auto value=menu_text_final(r.help,value11(settings_,i));
+-            const auto col=in_rows_ && i==setting_row_?kInk:kInk2;
+-            put(l,f.regular,r.label,kListX+28,y+36,26,kInk);
++        if(setting_category_==0 && r.header){
++            const bool open=expanded2(open_groups2_,r.group);
++            const float x=kListX+(r.group<nRoot2?28:54);
++            const bool active=in_rows_ && i==setting_row_;
++            const auto color=active||open?kBlue:kInk2;
++            l.line(x,y+40,x+18,y+40,2.5f,color);
++            if(!open)l.line(x+9,y+31,x+9,y+49,2.5f,color);
++            put(l,f.semibold,r.label,x+40,y+35,27,active?kBlue:kInk);
++            put(l,f.regular,r.help,x+40,y+64,20,kInk2);
++            int total=0,changed=0;
++            for(const auto &field:modelRows2)if(!field.header &&
++                 (field.group==r.group || (r.group==experiments2 && field.group>=nRoot2))){
++                ++total;
++                int ix=cfgIndex11(field.id);
++                if(ix>=0 && settings_.config11.edit.count(profile11::entries[ix].key))++changed;
++            }
++            std::string summary;
++            auto v=[&](const char *key){return menu_text_final(key,value11(settings_,key2(key)));};
++            switch(r.group){
++            case 0:summary=v("PS5LM_FILE_CHECK");break;
++            case 1:summary=v("--spec-type");
++                if(settings_.config11.value("--spec-type","none")!="none")summary+="  "+v("--spec-draft-n-max");
++                break;
++            case 2:summary=v("-c")+"    "+v("-ctk")+" / "+v("-ctv");break;
++            case 3:summary=v("--ctx-checkpoints")+" точек";break;
++            case 4:summary=v("--moe-cache-mib")+" МиБ";break;
++            case 5:summary="Микропакет  "+v("-ub");break;
++            case 6:summary="Порт  "+v("--port");break;
++            default:break;
++            }
++            if(changed)summary+="    Изменено: "+std::to_string(changed);
++            if(summary.empty())summary=std::to_string(total);
++            put(l,f.regular,summary,kRight-30,y+49,23,changed?kBlue:kInk2,gfx::Align::right);
++            continue;
++        }
++        if(setting_category_==0 && cfgIndex11(r.id)>=0){
++            const int ix=cfgIndex11(r.id);
++            const std::string key=profile11::entries[ix].key;
++            const auto value=menu_text_final(key,value11(settings_,ix));
++            const bool changed=settings_.config11.edit.count(key)>0;
++            const float x=kListX+(r.group<nRoot2?68:94);
++            put(l,f.regular,key=="PS5LM_MEASURE_FINAL"?"Измерения производительности":r.label,x,y+36,26,changed?kBlue:kInk);
+             std::string note=r.help;
+-            if (settings_.config11.edit.count(r.help)) note+="  /  После перезапуска";
+-            if (i==1 && settings_.config11.memory_only())
+-                note+="  /  Без SSD до 2 точек";
+-            put(l,f.regular,note,kListX+28,y+66,20,kInk3);
+-            l.line(kRight-44,y+36,kRight-36,y+44,2.4f,col);
+-            l.line(kRight-36,y+44,kRight-28,y+36,2.4f,col);
+-            put(l,f.regular,f.regular.font->fit(value,23,kRight-kListX-700),kRight-70,y+50,23,col,gfx::Align::right);
++            if (key=="--ctx-checkpoints" && settings_.config11.memory_only())note="Без SSD доступно до двух точек.";
++            if (key=="--spec-draft-n-max" && settings_.config11.value("--spec-type","none")=="none")note="Не применяется при выключенном DFlash2.";
++            put(l,f.regular,f.regular.font->fit(note,20,kRight-x-375),x,y+66,20,kInk2);
++            put(l,f.regular,f.regular.font->fit(value,24,435),kRight-36,y+35,24,changed?kBlue:kInk,gfx::Align::right);
++            put(l,f.regular,changed?"Сохранено на перезапуск":"После перезапуска",kRight-36,y+65,19,changed?kBlue:kInk3,gfx::Align::right);
+             continue;
+         }
+-        put(l, f.regular, r.label, kListX + 28, y + 36, 26, kInk);
++        put(l, f.regular, r.label, kListX + (setting_category_==0?68:28), y + 36, 26, kInk);
+         // The debug report's row says where the last one went, in place of its help.
+         const bool status = r.id == Setting::debug_report && !report_status_.empty();
+         put(l, f.regular, f.regular.font->fit(status ? report_status_ : std::string(r.help), 20, kRight - kListX - 140),
+-             kListX + 28, y + 66, 20, status && report_status_.rfind("Failed", 0) == 0 ? kRed : status ? kInk2 : kInk3);
++             kListX + (setting_category_==0?68:28), y + 66, 20, status && report_status_.rfind("Failed", 0) == 0 ? kRed : status ? kInk2 : kInk3);
+         const float cy = y + kRowH * 0.5f;
+         if (is_toggle(r.id)) {
+             toggle_switch(l, kRight - 28, cy, toggle_value(settings_, r.id));
+@@ -2203,7 +2234,7 @@
+ // A row's choices in a list that drops from it, the one set now ticked.
+ void Dashboard::draw_picker(gfx::DrawList & l) const {
+     const ui::Fonts & f = fonts_;
+-    const auto all = choices_of(settings_, kCategories[setting_category_].rows[setting_row_].id, live_.models, live_.drives);
++    const auto all = choices_of(settings_, view2(setting_category_,open_groups2_).rows[setting_row_].id, live_.models, live_.drives);
+     if (context_confirm_ && picker_cursor_ >= 0 && picker_cursor_ < (int)all.size()) {
+         const Choice &choice = all[(size_t)picker_cursor_];
+         const Rect card{590, 382, 740, 316};
+@@ -2226,7 +2257,7 @@
+     }
+     const int   n = (int) all.size(), shown = std::min(n, 7);
+     const float pitch = 64, w = 700, h = (float) shown * pitch + 24;
+-    const float below = kListY + kRowPitch * (float) (setting_row_-first11(setting_category_,setting_row_)) + kRowH + 8;
++    const float below = kListY + kRowPitch * (float) (setting_row_-first11(setting_category_,setting_row_,open_groups2_)) + kRowH + 8;
+     const Rect  r{ kRight - w, std::min(below, kDockY - 24 - h), w, h };
+     l.shadow({ r.x, r.y + 12, r.w, r.h }, 20, 40, kBlack.with_alpha(0.55f));
+     l.rounded_rect({ r.x - 1.5f, r.y - 1.5f, r.w + 3, r.h + 3 }, 21.5f, kHair);
+@@ -2653,14 +2684,14 @@
+             return;
+         }
+         // Mirrors draw_picker() dropdown geometry and row pitch.
+-        const auto  all   = choices_of(settings_, kCategories[setting_category_].rows[setting_row_].id, live_.models,
++        const auto  all   = choices_of(settings_, view2(setting_category_,open_groups2_).rows[setting_row_].id, live_.models,
+                                        live_.drives);
+         const int   n     = (int) all.size();
+         const int   shown = std::min(n, 7);
+         const float pitch = 64.0f;
+         const float w     = 700.0f;
+         const float h     = (float) shown * pitch + 24.0f;
+-        const float below = kListY + kRowPitch * (float) (setting_row_-first11(setting_category_,setting_row_)) + kRowH + 8.0f;
++        const float below = kListY + kRowPitch * (float) (setting_row_-first11(setting_category_,setting_row_,open_groups2_)) + kRowH + 8.0f;
+         const Rect  r{ kRight - w, std::min(below, kDockY - 24.0f - h), w, h };
+ 
+         if (pointer.wheel != 0 && n > 0) {
+@@ -2944,8 +2975,9 @@
+         for (int i = 0; i < kCategoryCount; ++i) {
+             const Rect cat{ kLeft - 20.0f, kListY + kRailPitch * (float) i, kRailW, kRailH };
+             if (pointer.left_pressed && in_rect(px, py, cat)) {
++                remembered2_[setting_category_]=setting_row_;
+                 setting_category_ = i;
+-                setting_row_      = 0;
++                setting_row_ = remembered2_[i];
+                 log_scroll_       = 0;
+                 in_rows_          = true;
+                 feedback.play(Cue::select);
+@@ -2993,8 +3025,8 @@
+         }
+ 
+         // Mirrors draw_settings() row list.
+-        const SettingCategory & c = kCategories[setting_category_];
+-        const int offset11=first11(setting_category_,setting_row_);
++        const SettingCategory & c = view2(setting_category_,open_groups2_);
++        const int offset11=first11(setting_category_,setting_row_,open_groups2_);
+         for (int i=offset11;i<std::min(c.count,offset11+page11);++i) {
+             const Rect row{ kListX, kListY + kRowPitch * (float) (i-offset11), kRight - kListX, kRowH };
+             if (!in_rect(px, py, row)) {
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -176,13 +176,15 @@
+ }
+ 
+ // A system notification on the TV.
+-void notify(const char * text) {
++void notify(const char * text,const char * kind="app") {
+     struct {
+         uint8_t reserved[45];
+         char    message[3075];
+     } request = {};
+     std::snprintf(request.message, sizeof(request.message), "%s", text);
+-    sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
++    const auto started2=ps5lm13::us();
++    const int rc2=sceKernelSendNotificationRequest(0,&request,sizeof(request),0);
++    ps5lm13::log("notify2 kind=%s rc=%d elapsed_us=%llu",kind,rc2,ps5lm13::us()-started2);
+ }
+ 
+ // A title sees only its own /app0 and /download0; /data is the HEN's to open.
+@@ -787,7 +789,7 @@
+         pthread_attr_setstacksize(&attr, 16u << 20);  // the console's default stack is small
+         pthread_create(&server, &attr, run_server, nullptr);
+         server_started = true;
+-        notify("PS5LM: loading the model onto the GPU");
++        notify("PS5LM: loading the model onto the GPU","loading");
+     }
+ 
+     void stop() {
+@@ -910,7 +912,7 @@
+     auto initial18=package10::discover(sandbox_path("/app0/models"));
+     const auto bytes18=initial18.error.empty()?package10::scratch18(initial18.model,boot11):0;
+     const int env18=setenv("GGML_VK_PREALLOC_X",std::to_string(bytes18).c_str(),1);
+-    ps5lm13::log("boot version=23.final grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    ps5lm13::log("boot version=23.final-v2 grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
+     ps5lm13::log("scratch bytes=%llu env_ok=%d kv_heads=%u dk=%u dv=%u k=%s v=%s ub=%d",
+         (unsigned long long)bytes18,int(env18==0),initial18.model.n_head_kv,
+         initial18.model.key_length,initial18.model.value_length,
+@@ -964,26 +966,31 @@
+         const bool warn=alerts.observe(m,now);
+         if(!warn && !want_memory)return;
+         want_memory=false;
+-        if(!m.valid || !m.complete){notify("PS5LM · Свободная память недоступна");return;}
++        if(!m.valid || !m.complete){notify("PS5LM · Свободная память недоступна","unknown");return;}
+         const std::string prefix=warn?"PS5LM · Критически мало памяти. ":"PS5LM · ";
+-        notify((prefix+m.label()).c_str());
++        notify((prefix+m.label()).c_str(),warn?"low":"memory");
+     };
+     auto open_ui=[&](bool late){
+         if(ui_ok)return true;
+-        const auto before=measure_final();
+-        ps5lm13::log("screen_final before late=%d valid=%d free_B=%llu largest_B=%llu",
+-            int(late),int(before.complete),before.free,before.largest);
+-        // The base display used ~350 MiB. Leave a margin for the live model.
+-        if(late && (!before.complete || !before.valid || before.free<384*pool23::MiB ||
+-                    before.largest<16*pool23::MiB)){
+-            notify("PS5LM · Недостаточно подтверждённой памяти для экрана");
++        auto inspect2=[&](const char *stage,bool after){
++            auto m=measure_final();
++            size_t flex=0;
++            sceKernelAvailableFlexibleMemorySize(&flex);
++            const bool busy=ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0;
++            const bool ok=screen_final::can_open(m,flex,busy,after);
++            ps5lm13::log("screen_final %s late=%d valid=%d free_B=%llu largest_B=%llu flex_B=%zu busy=%d allowed=%d",
++                stage,int(late),int(m.complete && m.valid),m.free,m.largest,flex,int(busy),int(ok));
++            return ok;
++        };
++        if(!inspect2("before",false) && late){
++            notify("PS5LM · Недостаточно подтверждённой памяти для экрана","refused");
+             return false;
+         }
+         sample_ui13("before_display");
+         bool opened=false;
+         try {
+             opened=display.open(1920,1080);
+-            if(opened)sample_ui13("display");
++            if(opened){sample_ui13("display");inspect2("display",true);}
+             if(opened && renderer.init()){
+                 sample_ui13("renderer");
+                 ui_ok=load_font(renderer,"manrope-500.huifont",&regular,&fonts.regular) &&
+@@ -992,11 +999,13 @@
+                       load_font(renderer,"dejavu-sans-mono.huifont",&mono,&fonts.mono);
+             }
+         } catch(...) {ui_ok=false;}
++        if(ui_ok && !inspect2("fonts",true) && late)ui_ok=false;
+         if(!ui_ok){
+             if(opened)renderer.release();
+             fonts={};regular={};semibold={};headline={};mono={};
+             display.close();
+-            notify("PS5LM · Не удалось открыть экран. Удерживайте X при запуске");
++            inspect2("rollback",true);
++            notify("PS5LM · Не удалось открыть экран. Удерживайте X при запуске","screen_error");
+             return false;
+         }
+         fonts.pixel=fonts.mono;fonts.hand=fonts.regular;
+@@ -1069,7 +1078,7 @@
+     if (!headless) {
+         sceSystemServiceHideSplashScreen();
+     } else if (!worker) {
+-        notify("PS5LM · X — память, держите 5 секунд для меню");
++        notify("PS5LM · X — память, держите 5 секунд для меню","hint");
+     }
+ 
+     // Fleet is a mutually exclusive startup mode, not another local model.
+@@ -1266,7 +1275,7 @@
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V23.final package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V23.final-v2 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+@@ -1318,7 +1327,7 @@
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V23.final draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V23.final-v2 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
+@@ -1470,7 +1479,7 @@
+             export_menu("ready");
+         }
+         if (serving && !was_serving) {
+-            notify(live.decision.empty() ? "PS5LM: ready, chat in a browser on this network" : "PS5LM: ready for decisions at /v1/systemone");
++            notify(live.decision.empty() ? "PS5LM: ready, chat in a browser on this network" : "PS5LM: ready for decisions at /v1/systemone","ready");
+             log_memory("when ready");  // the weights, the cache and the compute buffers are all allocated by now
+             if (access("/data/PS5LM/boot-warmup", F_OK) == 0 && !g_warmup_fired.exchange(true)) std::thread(boot_warmup).detach();  // lever #5: boot warmup
+         }
+--- a/ps5/app/screen_final.hpp
++++ b/ps5/app/screen_final.hpp
+@@ -3,6 +3,17 @@
+ #include "pool23.hpp"
+ 
+ namespace screen_final {
++// Admission budget, not a measured upper bound. Include a separate allowance
++// for in-flight model work, and recheck the actual pool after opening.
++inline bool can_open(const pool23::View& v, pool23::Bytes flex, bool busy, bool after){
++    using namespace pool23;
++    const Bytes reserve=(busy?128:64)*MiB;
++    const Bytes screen=after?0:384*MiB;
++    const Bytes framebuffer=((1920ull*1080*4+unit-1)/unit)*unit;
++    return v.valid && v.complete && v.free<=v.total && v.largest<=v.free &&
++           v.free>=reserve+screen && v.largest>=(after?16*MiB:4*framebuffer) &&
++           flex>=(after?8:16)*MiB;
++}
+ enum class Event {none, memory, open};
+ struct Gesture {
+     int64_t since=-1, last=-1;

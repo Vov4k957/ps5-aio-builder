@@ -1,4 +1,4 @@
-"""Offline v23.1. Input is quant-v22.tsv plus optional app.log from the same run.
+"""Offline v23.1 through v23.final-v2. Input is quant-v22.tsv plus optional app.log from the same run.
 Only committed, single-slot requests have a Z row. The older moment file and
 uncommitted calibration rows cannot establish completeness and are not pooled.
 """
@@ -17,7 +17,7 @@ shape=['unresolved','1-8','9-31','32-64','65+']
 def parse(src):
     head=next(src).split()
     if len(head)!=2 or head[0]!='PS5LM22':raise ValueError('unexpected stream')
-    result=dict(run=int(head[1]),tasks={},discarded=[],groups={})
+    result=dict(run=int(head[1]),tasks={},discarded=[],groups={},cancelled=[],menu={})
     pending={};seen=set();profiles=set();epochs=set()
     for line in src:
         if not line.endswith('\n'):break
@@ -25,7 +25,13 @@ def parse(src):
         typ=row[0]
         if typ=='G':
             result['groups'][row[1]]=int(row[2]);continue
-        if typ not in ('B','R','L','E','Z','T'):continue
+        if typ=='M' and len(row)==3 and not row[1].isdecimal():
+            if row[1] in result['menu']:raise ValueError('duplicate option')
+            result['menu'][row[1]]=row[2]
+            continue
+        if typ in ('M','U2'):
+            if len(row)!=27 or not all(x.isdecimal() for x in row[1:]):raise ValueError('microbatch schema')
+        if typ not in ('M','U2','B','R','L','E','Z','T'):continue
         task=int(row[1])
         if task in seen:raise ValueError('reused task ID')
         pending.setdefault(task,[]).append(row)
@@ -35,7 +41,7 @@ def parse(src):
             epoch,sample,shadow=map(int,row[2:])
             if epoch in epochs or epoch<=0:raise ValueError('epoch')
             epochs.add(epoch)
-            trace={};hist={};chunks={};meta=None;request=None
+            trace={};hist={};chunks={};executed={};meta=None;request=None
             for r in pending.pop(task):
                 if r[0]=='T':
                     if meta or len(r)!=6 or not int(r[2]) or int(r[4])!=sample:raise ValueError('profile')
@@ -43,6 +49,14 @@ def parse(src):
                 if r[0]=='R':
                     if request or len(r)!=16:raise ValueError('request')
                     request=r
+                if r[0] in ('M','U2'):
+                    e,p,k=map(int,r[2:5])
+                    if e!=epoch or not 1<=p<=4 or not 0<=k<=4:raise ValueError('execution epoch')
+                    key=phase[p]+':'+shape[k]
+                    if key in executed:raise ValueError('duplicate execution')
+                    v=list(map(int,r[5:]))
+                    sizes={shape[j]:dict(zip(('calls','tokens','experts'),v[3*j:3*j+3])) for j in range(5)}
+                    executed[key]=dict(buckets=sizes,**dict(zip(('ready','pending','pairs','tails','rejected','measure_us','probe_us'),v[15:])))
                 if r[0]=='B':
                     e,p,k=map(int,r[2:5]);v=list(map(int,r[5:]))
                     if e!=epoch or not 1<=p<=4 or not 0<=k<=4 or len(v)!=len(fields):raise ValueError('batch')
@@ -67,9 +81,10 @@ def parse(src):
                 freq=[x for j in sorted(c) for x in c[j]]
                 if len(freq)!=256 or min(freq)<0 or sum(freq)!=h['routes']:raise ValueError('incomplete expert histogram')
                 layers.append(dict(phase=phase[p],layer=l,group=result['groups'].get(str(l)),freq=freq,**h))
+            if executed and executed.keys()!=trace.keys():raise ValueError('incomplete execution')
             profiles.add((meta[2],sample,shadow))
             result['tasks'][task]=dict(epoch=epoch,role=int(meta[3]),cached=int(request[4]),evaluated=int(request[5]),
-                generated=int(request[6]),thinking=int(request[7]),total_us=int(request[10]),batches=trace,layers=layers)
+                generated=int(request[6]),thinking=int(request[7]),total_us=int(request[10]),batches=trace,layers=layers,execution=executed)
         except (ValueError,IndexError):
             result['discarded'].append(task)
     result['discarded']+=sorted(pending)
@@ -79,12 +94,18 @@ def parse(src):
     return result
 
 def logs(data,path):
-    latest={}
+    latest={};versions=set()
     for line in path.open(errors='replace'):
-        if 'PS5V23.1 run=' not in line:continue
+        match=re.search(r'\bPS5V23\.([^\s]+) run=',line)
+        if not match:continue
         nums=dict(re.findall(r'(\w+)=(-?\d+)',line))
         if int(nums.get('run',0))!=data['run']:continue
         task=int(nums.get('task',-1));fields={k:int(v) for k,v in nums.items() if k not in ('task','run')}
+        version=match.group(1)
+        if version not in ('1','2','3','6','10','final','final-v2'):raise ValueError('unrecognized log version')
+        versions.add(version)
+        if ' end23 ' in line and fields.get('cancelled')==1:
+            data['cancelled'].append(dict(task=task,epoch=fields.get('epoch')))
         if ' pool23 ' in line and fields.get('complete') and 'sampled_peak_B' in fields:
             data['sampled_peak_B']=max(data.get('sampled_peak_B',0),fields['sampled_peak_B'])
         if task not in data['tasks']:continue
@@ -92,12 +113,19 @@ def logs(data,path):
         event=re.search(r'at_ms=\d+ (\w+) ',line)
         if not event:continue
         event=event[1]
-        if event=='end23' and fields.get('epoch')==item['epoch']:latest[task]=fields.get('complete')
+        if event=='end23' and fields.get('epoch')==item['epoch']:
+            if task in latest:raise ValueError('duplicate end')
+            latest[task]=0 if fields.get('cancelled') else fields.get('complete')
         if event in ('span','storage','sampling','tokens22','reason23','reasoning_end','begin23','end23','draft22','request_end','vk22','pool23','layout23'):
             tag=re.search(r'phase=(\w+)',line)
             if tag:fields['phase']=tag[1]
             item.setdefault('events',{}).setdefault(event,[]).append(fields)
+    if len(versions)!=1:raise ValueError('missing or mixed versions')
+    data['version']=versions.pop()
     for task in list(data['tasks']):
+        row=data['tasks'][task]
+        if data['version'].startswith('final') and row['execution'].keys()!=row['batches'].keys():
+            latest[task]=0
         if latest.get(task)!=1:
             del data['tasks'][task];data['discarded'].append(task)
     if not data['tasks']:raise ValueError('no matching complete request in app.log')
