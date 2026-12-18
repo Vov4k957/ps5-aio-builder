@@ -1,0 +1,910 @@
+diff --git a/ggml/include/ps5lm-final.h b/ggml/include/ps5lm-final.h
+new file mode 100644
+index 0000000..47aa3fc
+--- /dev/null
++++ b/ggml/include/ps5lm-final.h
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
++
++namespace final23 {
++using U=unsigned long long;
++inline bool mode(const char *key,const char *value){
++    auto p=std::getenv(key);return p && std::strcmp(p,value)==0;
++}
++template<class Off,class Size> void ple(const Off &off,const Size &size,size_t n,U rows){
++    auto range=[&](size_t i){
++        return "PLE head "+std::to_string(i)+" ["+std::to_string(off[i])+","+
++            (U(size[i])>UINT64_MAX-U(off[i])?std::string("overflow"):std::to_string(U(off[i])+size[i]))+")";
++    };
++    for(size_t i=0;i<n;i++){
++        const U a=off[i], len=size[i];
++        if(!len || a>=rows || len>rows-a)
++            throw std::runtime_error(range(i)+" invalid for "+std::to_string(rows)+" rows");
++        for(size_t j=0;j<i;j++)
++            if(a<U(off[j])+size[j] && U(off[j])<a+len)
++                throw std::runtime_error(range(i)+" overlaps "+range(j));
++    }
++}
++// Scores are comparable only inside one eligibility class, on one cost profile.
++inline double value(double lost_us,U hits,U elapsed_us,U bytes=0){
++    if(lost_us<=0)return -1;
++    const double reuse=1.0+std::min<U>(hits,16);
++    const double age=1.0+double(elapsed_us)/60000000.;
++    return lost_us*reuse/age/(bytes?double(bytes)/1048576.:1.);
++}
++// Bounded paired experiment. Never infer speed from unmatched layer/request mixes.
++// Provisional hysteresis is opt-in, not a calibrated console default.
++struct Apr {
++    struct Sample {U key=0,wait=0;};
++    static constexpr unsigned N=64;
++    Sample off[N]{};
++    U base[N]{},on[N]{};
++    unsigned count=0,written=0,bad=0,good=0,level=4,round=0;
++    U ready=0,pending=0,p95off=0,p95on=0,missed=0;
++    bool trial=false;
++    bool control()const{return round<2*N;}
++    unsigned depth()const{return control()?0:trial?1:level;}
++    static U p95(U *v){std::sort(v,v+N);return v[(95*N+99)/100-1];}
++    void assess(U ref,U test){
++        p95off=ref;p95on=test;
++        const bool slow=test>ref*1.15+5,fast=test+5<ref*0.92;
++        bad=slow?bad+1:0;good=fast?good+1:0;
++        if(bad>=2){if(level)--level;bad=good=0;}
++        if(good>=3){if(level<4)++level;bad=good=0;}
++    }
++    bool note(U key,U wait){
++        if(!key)return false;
++        if(control()){
++            off[written++%N]={key,wait};++round;
++            if(round==2*N)trial=level==0;
++            return false;
++        }
++        ++round;
++        for(auto &s:off)if(s.key==key){
++            base[count]=s.wait;on[count++]=wait;s.key=0;break;
++        }
++        if(count<N && round<10*N)return false;
++        if(count==N)assess(p95(base),p95(on));
++        else {++missed;bad=good=0;}
++        round=count=written=0;trial=false;return true;
++    }
++};
++// Map two rows of the SAME expert into a shared tile, retaining the scatter rank.
++// The device probe only checks feasibility. No alias is admitted without a fence.
++struct Tile {unsigned a,b;};
++template<class Emit> bool groups(const int32_t *ids,size_t n,int tokens,int k,int experts,Emit emit){
++    if(!ids || tokens<16 || k<=0 || k>32 || experts<=0 || experts>1024 ||
++       n!=size_t(tokens)*k || n>=UINT32_MAX)return false;
++    std::array<unsigned,1024> prev{};
++    for(size_t i=0;i<n;++i)if(ids[i]<0 || ids[i]>=experts)return false;
++    for(unsigned i=0;i<n;++i){
++        auto &a=prev[ids[i]];
++        if(!a)a=i+1;
++        else {emit(Tile{a-1,i});a=0;}
++    }
++    for(int e=0;e<experts;++e)if(prev[e])emit(Tile{prev[e]-1,UINT32_MAX});
++    return true;
++}
++inline bool pack_ok(size_t bytes,size_t available,int subgroup,bool idle,bool layout){
++    return idle && layout && subgroup==32 && bytes && bytes<=available/2;
++}
++template<class T> bool pack(const T *a,const T *b,size_t n,T *out,size_t cap,int subgroup,bool idle){
++    if(!a||!b||!out||!pack_ok(n,cap,subgroup,idle,true))return false;
++    for(size_t i=0;i<n;++i){out[i*2]=a[i];out[i*2+1]=b[i];}
++    return true;
++}
++}
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index f485ad5..df6c906 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V23.10 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V23.final run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/ggml/include/ps5lm-v22.h b/ggml/include/ps5lm-v22.h
+index fbdfc10..e9deb14 100644
+--- a/ggml/include/ps5lm-v22.h
++++ b/ggml/include/ps5lm-v22.h
+@@ -15,7 +15,7 @@ inline bool is(const char *key,const char *choice) {
+ }
+ inline bool shadow() { static const bool e=is("PS5LM_SHADOW","probe"); return e; }
+ inline bool collect() { static const bool e=is("PS5LM_QUANT","sample"); return e; }
+-inline bool detail() { static const bool e=shadow() || collect() || is("PS5LM_QUANT","stats"); return e; }
++inline bool detail() { static const bool e=shadow() || collect() || (!is("PS5LM_MEASURE_FINAL","off") && is("PS5LM_QUANT","stats")); return e; }
+ inline int hints() { static const int h=is("PS5LM_HINTS","off")?0:is("PS5LM_HINTS","on")?1:-1;return h; }
+ inline std::atomic<int> outside{-1},spare{-1};
+ inline Count fingerprint{0},vk_ok{0},vk_use{0},vk_lost{0},vk_waste{0},vk_us{0},vk_abort[5]{};
+diff --git a/ggml/include/ps5lm-v23.h b/ggml/include/ps5lm-v23.h
+index 48c7409..ff24961 100644
+--- a/ggml/include/ps5lm-v23.h
++++ b/ggml/include/ps5lm-v23.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include "ps5lm-v22.h"
++#include "ps5lm-final.h"
+ #include "ps5lm-v15.h"
+ 
+ // Only the scheduler owns the L/E data. yield_to_queue executes graph work
+@@ -15,6 +16,8 @@ struct Bin {
+     U sync=0, pf=0, drain=0, hits=0, misses=0, submitted=0, predicted=0;
+     U waits=0, unused=0, stale=0, ranges_sync=0, ranges_pf=0;
+     U dispatched=0, host_submit=0, ready=0, gap=0, samples=0, sample_time=0;
++    U ready_final=0, waited_final=0;
++    U micro[5]{},tokens[5]{},expert[5]{},pairs=0,tails=0,rejected=0,measure=0,probe=0;
+     U recorded=0, used=0, aborted=0, sparse=0, dense=0, head=0, head_rows=0;
+ };
+ inline int bucket(U n) {return !n?0:n<=8?1:n<=31?2:n<=64?3:4;}
+@@ -24,8 +27,28 @@ struct Request {
+     bool single=false, bad=false;
+     Bin bins[5][5]{};
+ };
++inline std::atomic<unsigned> invalid_final{0};
+ inline thread_local Request request;
+ inline thread_local Bin *current=nullptr;
++inline bool inspect_rows(){static bool v=final23::mode("PS5LM_ROWS_FINAL","probe");return v;}
++inline bool sync_final(){static bool v=final23::mode("PS5LM_MEASURE_FINAL","sync");return v;}
++inline void executed(U n){
++    if(!current)return;
++    ++current->micro[bucket(n)];current->tokens[bucket(n)]+=n;
++}
++inline void mapped(const int32_t* ids,size_t size,int tokens,int k,int experts){
++    if(!current)return;
++    auto begin=us();
++    if(experts>0 && experts<=1024 && tokens>0 && k>0 && size==size_t(tokens)*k){
++        unsigned counts[1024]={};
++        for(size_t i=0;i<size;++i)if(unsigned(ids[i])<unsigned(experts))++counts[ids[i]];
++        for(int j=0;j<experts;++j)if(counts[j])++current->expert[bucket(counts[j])];
++        if(inspect_rows() && !final23::groups(ids,size,tokens,k,experts,[](final23::Tile t){
++            if(t.b==UINT32_MAX)++current->tails;else ++current->pairs;
++        }))++current->rejected;
++    }
++    current->measure+=us()-begin;
++}
+ inline thread_local U last_ready=0;
+ inline U epoch(){return request.epoch;}
+ inline bool owns(U tag){return tag && tag==epoch() && request.single && request.task>=0;}
+@@ -99,6 +122,11 @@ inline void save(int id){
+     for(int p=1;p<=4;p++)for(int k=0;k<=4;k++){
+         const auto &b=request.bins[p][k];
+         if(!b.calls)continue;
++        // Preserve B and Z schemas. Each M has one outer bucket and five execution buckets.
++        ps5lm22::row("M\t%d\t%llu\t%d\t%d",id,epoch(),p,k);
++        for(int j=0;j<5;j++)ps5lm22::row("\t%llu\t%llu\t%llu",b.micro[j],b.tokens[j],b.expert[j]);
++        ps5lm22::row("\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\n",
++            b.ready_final,b.waited_final,b.pairs,b.tails,b.rejected,b.measure,b.probe);
+         ps5lm22::row("B\t%d\t%llu\t%d\t%d",id,epoch(),p,k);
+         for(U v:{b.calls,b.rows,b.wall,b.split_a,b.split_b,b.plain,b.zero,b.plans,b.hot,b.partial,b.cold,
+                 b.ranges,b.bytes,b.finish,b.copy,b.sync,b.pf,b.drain,b.hits,b.misses,b.submitted,b.predicted,
+@@ -116,20 +144,24 @@ inline void end(int id,bool cancelled){
+     const auto start=us();
+     const auto before=ps5lm22::overhead;
+     bool ok=eligible(id,cancelled);
++    U flush_final=0;
+     if(ok){
+         save(id);
+         ps5lm22::drain(id);
+         auto f=ps5lm22::datafile();
++        const auto flush_start=us();
+         ok=eligible(id,false) && f && !std::ferror(f) && std::fflush(f)==0;
+         if(ok){
+             ps5lm22::row("Z\t%d\t%llu\t%d\t%d\n",id,epoch(),int(ps5lm22::collect()),int(ps5lm22::shadow()));
+             ok=eligible(id,false) && std::fflush(f)==0 && !std::ferror(f);
+         }
++        flush_final=us()-flush_start;
+     }
++    if(!ok)++invalid_final;
+     if(closing236)closing236(ok);
+     reset();
+     request.task=-1;request.single=false;
+-    log("end23 task=%d epoch=%llu complete=%d cancelled=%d drain_us=%llu total_us=%llu dropped=%llu",
+-        id,epoch(),int(ok),int(cancelled),ps5lm22::overhead-before,us()-start,ps5lm22::dropped-request.lost);
++    log("end23 task=%d epoch=%llu complete=%d cancelled=%d drain_us=%llu total_us=%llu dropped=%llu flush_us=%llu",
++        id,epoch(),int(ok),int(cancelled),ps5lm22::overhead-before,us()-start,ps5lm22::dropped-request.lost,flush_final);
+ }
+ }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index e6ab240..ca60e10 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -354,6 +354,14 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context&
+     {
+         ggml_vk_debug_label dbg(subctx, pipeline->name, wg0, wg1, wg2);
+         subctx->s->buffer->buf.dispatch(wg0, wg1, wg2);
++        if(ps5lm23::current && ps5lm23::inspect_rows()){
++            static thread_local unsigned shown_final=0;
++            if(shown_final<256){
++                ++shown_final;
++                ps5lm13::log("vk_final record=%s grid=%u,%u,%u reuse=%d phase=%d",pipeline->name.c_str(),
++                    unsigned(wg0),unsigned(wg1),unsigned(wg2),int(same),ps5lm22::index());
++            }
++        }
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 7718cfa..d58e740 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,9 +1,11 @@
++#include "ps5lm-final.h"
+ #include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+ #include "ps5lm-v23.h"
+ #include "ps5lm-v13.h"
+ #include "ggml-vulkan-common.h"
+ #include "ggml-vulkan-uma.h"
++#include "ps5lm-probe.hpp"
+ #include <atomic>
+ #include <chrono>
+ 
+@@ -5988,6 +5990,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->fence = device->device.createFence({});
+ 
+         ggml_vk_init_iq_grids(device);
++        vk_final::run(device);
+ 
+         device->buffer_type = {
+             /* .iface    = */ ggml_backend_vk_buffer_type_interface,
+@@ -9368,6 +9371,12 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     ggml_tensor * src1 = dst->src[1];
+     ggml_tensor * src2 = dst->src[2];
+     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
++    if(ps5lm23::current && ps5lm23::inspect_rows()){
++        static thread_local unsigned reports_final=0;
++        if(reports_final++<96)ps5lm13::log("moe_final w=%s input=%s k=%lld rows=%lld width=%lld cols=%lld experts=%lld contiguous=%d",
++            ggml_type_name(src0->type),ggml_type_name(src1->type),(long long)src2->ne[0],(long long)src2->ne[1],
++            (long long)src0->ne[0],(long long)src0->ne[1],(long long)src0->ne[2],int(ggml_is_contiguous(src1)));
++    }
+     if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
+     } else {
+diff --git a/ggml/src/ggml-vulkan/ps5lm-probe.hpp b/ggml/src/ggml-vulkan/ps5lm-probe.hpp
+new file mode 100644
+index 0000000..f348afd
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/ps5lm-probe.hpp
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// Called only during device initialization, before model work can own a queue.
++// No shared graph storage, cached descriptors or user-provided buffers.
++namespace vk_final {
++inline bool compare(vk::Device d,vk::PhysicalDevice phys,uint32_t family,vk::Queue queue){
++    static const uint32_t code[]={
++#include "ps5lm-rows.inc"
++    };
++    constexpr uint32_t bytes=16384;
++    vk::UniqueDeviceMemory memory; // buffer must be destroyed first
++    auto buf=d.createBufferUnique({{},bytes,vk::BufferUsageFlagBits::eStorageBuffer});
++    const auto req=d.getBufferMemoryRequirements(*buf);
++    auto props=phys.getMemoryProperties();
++    auto need=vk::MemoryPropertyFlagBits::eHostVisible|vk::MemoryPropertyFlagBits::eHostCoherent;
++    uint32_t type=0;
++    for(;type<props.memoryTypeCount;type++)
++        if((req.memoryTypeBits&(1u<<type)) && (props.memoryTypes[type].propertyFlags&need)==need)break;
++    if(type>=props.memoryTypeCount || req.size>(1u<<20))return false;
++    memory=d.allocateMemoryUnique({req.size,type});
++    d.bindBufferMemory(*buf,*memory,0);
++    auto shader=d.createShaderModuleUnique({{},sizeof(code),code});
++    vk::DescriptorSetLayoutBinding binding(0,vk::DescriptorType::eStorageBuffer,1,vk::ShaderStageFlagBits::eCompute);
++    auto layout=d.createDescriptorSetLayoutUnique({{},1,&binding});
++    vk::PushConstantRange range(vk::ShaderStageFlagBits::eCompute,0,12);
++    auto pl=d.createPipelineLayoutUnique({{},1,&*layout,1,&range});
++    vk::PipelineShaderStageCreateInfo stage({},vk::ShaderStageFlagBits::eCompute,*shader,"main");
++    auto pipe=d.createComputePipelineUnique(nullptr,{{},stage,*pl}).value;
++    if(!pipe)return false;
++    vk::DescriptorPoolSize pool_size(vk::DescriptorType::eStorageBuffer,1);
++    auto pool=d.createDescriptorPoolUnique({{},1,1,&pool_size});
++    auto ds=d.allocateDescriptorSets({*pool,1,&*layout}).at(0);
++    vk::DescriptorBufferInfo info(*buf,0,bytes);
++    vk::WriteDescriptorSet set(ds,0,0,1,vk::DescriptorType::eStorageBuffer,nullptr,&info);
++    d.updateDescriptorSets({set},{});
++    auto cp=d.createCommandPoolUnique({vk::CommandPoolCreateFlagBits::eResetCommandBuffer,family});
++    auto cmd=d.allocateCommandBuffers({*cp,vk::CommandBufferLevel::ePrimary,1}).at(0);
++    auto fence=d.createFenceUnique({});
++    std::array<int32_t,bytes/4> data{};
++    const auto compute=vk::PipelineStageFlagBits::eComputeShader;
++    for(uint32_t n:{16u,17u,31u})for(uint32_t channel:{0u,1u}){
++        data.fill(-999999);
++        unsigned seed=42;
++        for(int j=0;j<1156;j++){seed=1664525*seed+1013904223;data[j]=int(seed>>28)-8;}
++        // Expert 0 has an even row count. Only the last tile may have a tail.
++        unsigned out=0;
++        for(unsigned expert=0;expert<2;expert++)for(unsigned row=0;row<n;row++){
++            data[1200+row]=int(row%2);
++            if(row%2==expert)data[1300+out++]=int(row);
++        }
++        if((n+1)/2%2){
++            // Move the odd expert to the end for a contiguous pair map.
++            std::rotate(data.begin()+1300,data.begin()+1300+(n+1)/2,data.begin()+1300+n);
++        }
++        auto *p=d.mapMemory(*memory,0,bytes);
++        std::memcpy(p,data.data(),bytes);d.unmapMemory(*memory);
++        cmd.reset();cmd.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
++        cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*pipe);
++        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,*pl,0,{ds},{});
++        for(unsigned pass=0;pass<3;pass++){
++            uint32_t pc[]={pass,n,channel};
++            cmd.pushConstants(*pl,vk::ShaderStageFlagBits::eCompute,0,sizeof(pc),pc);
++            cmd.dispatch(1,1,1);
++            vk::MemoryBarrier barrier(vk::AccessFlagBits::eShaderWrite,pass==2?
++                vk::AccessFlagBits::eHostRead:vk::AccessFlagBits::eShaderRead);
++            cmd.pipelineBarrier(compute,pass==2?vk::PipelineStageFlagBits::eHost:compute,{},1,&barrier,0,nullptr,0,nullptr);
++        }
++        cmd.end();
++        vk::SubmitInfo submit;submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;
++        d.resetFences(*fence);
++        queue.submit(submit,*fence);
++        if(d.waitForFences(*fence,true,UINT64_MAX)!=vk::Result::eSuccess){queue.waitIdle();return false;}
++        std::array<int32_t,bytes/4> gpu{};
++        p=d.mapMemory(*memory,0,bytes);std::memcpy(gpu.data(),p,bytes);d.unmapMemory(*memory);
++        for(unsigned i=0;i<n;i++){
++            int value=0,rank=0;
++            for(unsigned j=0;j<33;j++)value+=data[i*33+j]*data[1024+33*(channel*2+i%2)+j];
++            for(unsigned j=0;j<n;j++)if(j%5 && (data[j]>data[i] || (data[j]==data[i] && j<i)))++rank;
++            if(gpu[2600+i]!=value || gpu[2700+i]!=value || gpu[2800+i]!=(i%5?rank:-1))return false;
++        }
++        for(unsigned offset:{2600u,2700u,2800u})if(gpu[offset+n]!=-999999)return false;
++    }
++    return true;
++}
++inline void run(const vk_device& dev){
++    if(!ps5lm23::inspect_rows())return;
++    const auto start=ps5lm13::us();
++    bool ok=false;
++    try {
++        auto &q=*dev->compute_queue;
++        if(dev->subgroup_size==32)ok=compare(dev->device,dev->physical_device,q.queue_family_index,q.handle->queue);
++    }catch(...){ok=false;}
++    ps5lm13::log("probe_final seed=42 synthetic=1 subgroup=%u paired_fp32_mask_rank=%d us=%llu inference=base",
++        unsigned(dev->subgroup_size),int(ok),ps5lm13::us()-start);
++}
++}
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e58961f..af05557 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2479,6 +2479,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_status status;
+ 
+         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++        if(res && ps5lm23::current){
++            ps5lm23::executed(ubatch.n_tokens);
++            if(ps5lm23::sync_final()){
++                const auto start_final=ps5lm13::us();
++                ggml_backend_sched_synchronize(sched.get());
++                ps5lm23::current->probe+=ps5lm13::us()-start_final;
++            }
++        }
+ 
+         if (!res) {
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 70fa4ed..e01fedc 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-final.h"
+ #include "ps5lm-block236.h"
+ #include "ps5lm-policy232.h"
+ #include "ps5lm-v23.h"
+@@ -1827,6 +1828,14 @@ struct ps5_apr_engine {
+     int                         pending_w_rcs[2] = { -1, -1 };
+ 
+     bool     warned_err     = false;
++    const bool observe_final=final23::mode("PS5LM_PREFETCH_FINAL","observe");
++    const bool adapt_final=final23::mode("PS5LM_PREFETCH_FINAL","adaptive");
++    const bool stop_final=final23::mode("PS5LM_PREFETCH_FINAL","off");
++    final23::Apr paired_final[5]{};
++    uint64_t start_final=0,key_final=0,w_final=0,p_final=0;
++    unsigned invalid_final=0;
++    int phase_final=0;
++    bool clean_final=false;
+     uint64_t pf_hit_ranges  = 0;
+     uint64_t pf_miss_ranges = 0;
+     uint64_t pf_hit_bytes   = 0;
+@@ -2061,7 +2070,12 @@ struct ps5_apr_engine {
+         // Write into the oldest bank so in-flight prefetches from the current/prior layer stay intact.
+         const auto &cfg236=block236::opt();
+         auto &s236=block236::stats();
+-        if(cfg236.off)return;
++        if(cfg236.off || stop_final)return;
++        if(adapt_final || observe_final){
++            const auto d=paired_final[ps5lm22::index()].depth();
++            if(!d)return;
++            if(adapt_final)n=(n*d+3)/4;
++        }
+         const int next=cfg236.old?(pf_cur+1)%pf_banks_n:block236::choose(pf_banks,pf_cur,pf_banks_n);
+         if(next<0){++s236.busy;return;}
+         // Don't displace a bank containing the only existing copy of a request.
+@@ -2231,6 +2245,7 @@ struct ps5_apr_engine {
+         if (pf_matches_tmp.empty()) {
+             return;
+         }
++        bool waited_final[MAX_PF_BANKS]={};
+         bool bank_ok[MAX_PF_BANKS];
+         for (int b = 0; b < pf_banks_n; ++b) {
+             bank_ok[b] = true;
+@@ -2244,6 +2259,7 @@ struct ps5_apr_engine {
+                 continue;
+             }
+             const int64_t tw0 = ggml_time_us();
++            waited_final[b]=true;
+             const int rc = sceKernelAprWaitCommandBuffer(pf_banks[b].cmd_id);
+             auto &o236=pf_banks[b].owner236;
+             GGML_ASSERT(o236.state==block236::Owner::reading && o236.id==pf_banks[b].cmd_id);
+@@ -2257,7 +2273,7 @@ struct ps5_apr_engine {
+                 pf_banks[b].valid = false;
+                 pf_used13(b,0);
+                 ps5lm15::add(ps5lm15::counters().io_errors,1);
+-                bank_ok[b] = false;
++                clean_final=false;bank_ok[b] = false;
+             }
+         }
+ 
+@@ -2275,6 +2291,13 @@ struct ps5_apr_engine {
+                 copy_jobs_tmp.push_back({ r.dst, bk.mem_va + s.buf_off + (r.offs - s.a_off), r.size });
+                 pf_copy_bytes += r.size;
+                 pf_hit_ranges++;
++                auto &metric=paired_final[phase_final];
++                if(waited_final[m.bank])++metric.pending;else ++metric.ready;
++                if(ps5lm23::current){
++                    if(waited_final[m.bank])++ps5lm23::current->waited_final;
++                    else ++ps5lm23::current->ready_final;
++                }
++                if(metric.control())clean_final=false;
+                 ps5lm13::apr().hit.fetch_add(1,std::memory_order_relaxed);
+                 pf_hit_bytes += r.size;
+                 ps5lm13::apr().bytes.fetch_add(r.size,std::memory_order_relaxed);
+@@ -2345,6 +2368,23 @@ struct ps5_apr_engine {
+             return;
+         }
+ 
++        key_final=0;phase_final=ps5lm22::index();
++        clean_final=phase_final && (adapt_final || observe_final);
++        if(clean_final){
++            const auto invalid=ps5lm23::invalid_final.load();
++            if(invalid!=invalid_final){
++                for(auto &a:paired_final)a={};
++                invalid_final=invalid;
++            }
++            w_final=policy232::io.writes.load();p_final=policy232::io.profiles.load();
++            key_final=1469598103934665603ULL;
++            for(size_t j=0;j<n;++j){
++                const auto &r=reqs[j];
++                for(uint64_t x:{uint64_t(r.file),uint64_t(r.offs),uint64_t(r.size)})
++                    key_final=(key_final^x)*1099511628211ULL;
++            }
++            start_final=pf_wait_us+apr_sync_us;
++        }
+         // 1. Metadata-only hit scan BEFORE waiting on any in-flight prefetch.
+         bool bank_hit[MAX_PF_BANKS] = {};
+         int  b_order[MAX_PF_BANKS];
+@@ -2362,7 +2402,8 @@ struct ps5_apr_engine {
+             }
+ 
+             bool matched = false;
+-            for (int bi = 0; bi < pf_banks_n && !matched; ++bi) {
++            const bool control_final=clean_final && paired_final[phase_final].control();
++            for (int bi = 0; !control_final && bi < pf_banks_n && !matched; ++bi) {
+                 const int b = b_order[bi];
+                 const pf_bank & bk = pf_banks[b];
+                 if (!bk.valid) {
+@@ -2527,7 +2568,7 @@ struct ps5_apr_engine {
+                     const int64_t w_us = std::max<int64_t>(0, ggml_time_us() - tw0);
+                     apr_sync_us += (uint64_t) w_us;
+                     ps5lm13::apr().wait.fetch_add((uint64_t) w_us,std::memory_order_relaxed);
+-                    if(!rc)policy232::io.sample(w_us,w232,p232);
++                    if(!rc)policy232::io.sample(w_us,w232,p232);else clean_final=false;
+                     total_wait_us += w_us;
+                 }
+ 
+@@ -2569,6 +2610,14 @@ struct ps5_apr_engine {
+         if (!pf_submitted) {
+             submit_pfs();
+         }
++        if(clean_final && key_final && fallback_reqs_tmp.empty() && phase_final==ps5lm22::index() &&
++           !((w_final|p_final)&1) && w_final==policy232::io.writes.load() && p_final==policy232::io.profiles.load()){
++            auto &a=paired_final[phase_final];
++            if(a.note(key_final,pf_wait_us+apr_sync_us-start_final))
++                ps5lm13::log("apr_final phase=%d observe=%d ready=%llu pending=%llu p95_off=%llu p95_on=%llu unmatched=%llu step=%u",
++                    phase_final,int(observe_final),a.ready,a.pending,a.p95off,a.p95on,a.missed,a.level);
++        }
++        clean_final=false;
+         return cb_ran;
+     }
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 0a05006..e6a6a9d 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1851,6 +1851,7 @@ struct llama_moe_cache::impl {
+         block236::stats().id_us+=ggml_time_us()-t_ids0;
+         block236::stats().id_B+=ggml_nbytes(sel);
+         block236::depth=int(sel->src[0]->ne[1]);
++        ps5lm23::mapped(ids.data(),ids.size(),block236::depth,n_used,int(model.hparams.n_expert));
+         b2310::rows(ids.data(),ids.size(),block236::depth,n_used,int(model.hparams.n_expert));
+ 
+         if (trace != nullptr) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3a21940..e17bec5 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,6 +1,7 @@
+ #include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+ #include "ps5lm-v22.h"
++#include "ps5lm-final.h"
+ #include "models.h"
+ #include "../llama-moe-cache.h"
+ #include "llama-impl.h"
+@@ -117,7 +118,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+         qwen4exp_require_nonzero(ml, LLM_KV_PLE_CONV_KERNEL,             hparams.ple_conv_kernel);
+         qwen4exp_require_nonzero(ml, LLM_KV_EMBEDDING_LENGTH_PER_LAYER,  hparams.n_embd_per_layer);
+ 
+-        hparams.ple_n_heads  = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
++
+         hparams.ple_head_dim = hparams.n_embd_per_layer;
+         hparams.ple_embd_token = hparams.ple_image_token_id != 0
+             ? (llama_token) hparams.ple_image_token_id
+@@ -125,9 +126,9 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+         if (hparams.ple_ngram_size < 2 || hparams.ple_ngram_size > LLAMA_MAX_PLE_NGRAM) {
+             throw std::runtime_error(format("PLE n-gram size %u is out of range", hparams.ple_ngram_size));
+         }
+-        if (hparams.ple_n_heads == 0 || hparams.ple_n_heads > LLAMA_MAX_PLE_HEADS) {
+-            throw std::runtime_error(format("PLE head count %u is out of range", hparams.ple_n_heads));
+-        }
++        const uint64_t heads_final=uint64_t(hparams.ple_ngram_size-1)*hparams.ple_heads_per_ngram;
++        if(!heads_final || heads_final>LLAMA_MAX_PLE_HEADS)throw std::runtime_error("invalid PLE head count");
++        hparams.ple_n_heads=uint32_t(heads_final);
+ 
+         qwen4exp_require_arr_len(ml, LLM_KV_PLE_LAYER_MULTIPLIERS, hparams.ple_ngram_size);
+         qwen4exp_require_arr_len(ml, LLM_KV_PLE_HEAD_OFFSETS,      hparams.ple_n_heads);
+@@ -140,6 +141,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+         std::array<uint64_t, LLAMA_MAX_PLE_HEADS> head_vocab_sizes = {};
+         ml.get_arr(LLM_KV_PLE_HEAD_OFFSETS,     head_offsets);
+         ml.get_arr(LLM_KV_PLE_HEAD_VOCAB_SIZES, head_vocab_sizes);
++        final23::ple(head_offsets,head_vocab_sizes,hparams.ple_n_heads,INT32_MAX);
+         for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+             if (head_vocab_sizes[h] == 0 ||
+                 head_offsets[h]     > INT32_MAX ||
+@@ -279,6 +281,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         // the converter pads the table; a model synthesised from metadata has no tensor to ask
+         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+         if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
++            final23::ple(hparams.ple_head_offsets,hparams.ple_head_vocab_sizes,hparams.ple_n_heads,
++                uint64_t(std::max<int64_t>(0,ple_w->tensor->ne[1])));
+             if (ple_w->tensor->ne[1] < ple_rows) {
+                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
+                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
+diff --git a/tools/server/ps5lm-identity232.hpp b/tools/server/ps5lm-identity232.hpp
+index 9b18ca4..5a33690 100644
+--- a/tools/server/ps5lm-identity232.hpp
++++ b/tools/server/ps5lm-identity232.hpp
+@@ -10,6 +10,9 @@
+ #include <vector>
+ #include <sys/stat.h>
+ #include <chrono>
++#include <cerrno>
++#include <unistd.h>
++#include <fcntl.h>
+ #include <thread>
+ #include <condition_variable>
+ #include <mutex>
+@@ -17,7 +20,7 @@ namespace identity232 {
+ using U=uint64_t;
+ inline U clock_us(){return U(std::chrono::duration_cast<std::chrono::microseconds>(
+     std::chrono::steady_clock::now().time_since_epoch()).count());}
+-constexpr U schema=0x5053354841534801ull, composite=0x3233324747554601ull;
++constexpr U schema=0x5053354841534802ull, composite=0x3233324747554601ull;
+ constexpr size_t block=256*1024, limit=65536;
+ struct Part {std::string path; U role,index;}; // main=1, shared PLE=2, draft=3, projector=4
+ struct Row {U role,index,path,dev,inode,bytes,seconds,nanos,hash;};
+@@ -32,15 +35,47 @@ template<class S> auto ns(const S&s,int)->decltype(U(s.st_mtim.tv_nsec)){return
+ template<class S> auto ns(const S&s,long)->decltype(U(s.st_mtimespec.tv_nsec)){return s.st_mtimespec.tv_nsec;}
+ inline U ns(...){return 0;}
+ template<class H> U digest(const void*p,size_t n){H h;h.update(p,n);return h.checksum();}
+-template<class H> bool inspect(const Part&p,Row&r){
++inline bool same(const Row&a,const Row&b){return !std::memcmp(&a,&b,8*sizeof(U));}
++inline const char *issue(const Row&r){
++    if(!r.inode || r.inode==UINT64_MAX)return "inode";
++    if(!r.seconds || r.seconds>=UINT64_MAX/2)return "seconds";
++    if(r.nanos>=1000000000)return "nanos";
++    return nullptr;
++}
++inline bool reliable(const Row&r){return !issue(r);}
++using Report=void(*)(const Row&,const char*,const char*,int);
++template<class H> bool inspect(const Part&p,Row&r,Report report=nullptr,bool after=false){
++    const auto stage=after?"after":"before";
++    r={p.role,p.index,digest<H>(p.path.data(),p.path.size()),0,0,0,0,0,0};
++    auto fail=[&](const char*why,int err){if(report)report(r,stage,why,err);return false;};
++    auto extract=[&](const struct stat&st){
++        return Row{p.role,p.index,r.path,U(st.st_dev),U(st.st_ino),U(st.st_size),U(st.st_mtime),ns(st,0),0};
++    };
+     struct stat st{};
+-    if(::stat(p.path.c_str(),&st)||!S_ISREG(st.st_mode)||st.st_size<=0)return false;
+-    r={p.role,p.index,digest<H>(p.path.data(),p.path.size()),U(st.st_dev),U(st.st_ino),
+-        U(st.st_size),U(st.st_mtime),ns(st,0),0};
++    if(::stat(p.path.c_str(),&st))return fail("stat",errno);
++    if(!S_ISREG(st.st_mode)||st.st_size<=0)return fail("type_or_size",0);
++    r=extract(st);
++    // The descriptor can supply fields omitted in the path-based package view.
++    // Never combine conflicting values, synthesize timestamps or use size alone.
++    if(!reliable(r)){
++        if(report)report(r,stage,issue(r),0);
++        int fd=::open(p.path.c_str(),O_RDONLY);
++        if(fd<0){if(report)report(r,stage,"open",errno);return true;}
++        struct stat fst{};
++        int rc=::fstat(fd,&fst),err=errno;
++        ::close(fd);
++        if(rc){if(report)report(r,stage,"fstat",err);return true;}
++        const auto alt=extract(fst);
++        if(!S_ISREG(fst.st_mode)||alt.bytes!=r.bytes || (r.dev && r.dev!=alt.dev) ||
++           (r.inode && r.inode!=UINT64_MAX && alt.inode && r.inode!=alt.inode) ||
++           (r.seconds && r.seconds<UINT64_MAX/2 && alt.seconds && r.seconds!=alt.seconds) ||
++           (r.nanos && r.nanos<1000000000 && alt.nanos && r.nanos!=alt.nanos))
++            return fail("conflict",0);
++        if(reliable(alt))r=alt;
++        if(report)report(alt,stage,issue(alt)?issue(alt):"fd_ok",0);
++    }else if(report)report(r,stage,"ok",0);
+     return true;
+ }
+-inline bool same(const Row&a,const Row&b){return !std::memcmp(&a,&b,8*sizeof(U));}
+-inline bool reliable(const Row&r){return r.inode && r.seconds && r.seconds<UINT64_MAX/2 && r.nanos<1000000000;}
+ template<class H> U check(const Header&head,const std::vector<Row>&v){
+     H h;h.update(&head,4*sizeof(U));h.update(v.data(),v.size()*sizeof(Row));return h.checksum();
+ }
+@@ -118,13 +153,13 @@ template<class H> bool stream(const Part&p,Row&r,bool overlap){
+     return ok;
+ }
+ template<class H> Result identify(const std::vector<Part>&parts,const std::string&path,
+-                                 U mode,bool full,H&combined,bool overlap=false){
++                                 U mode,bool full,H&combined,bool overlap=false,Report report=nullptr){
+     Result s;
+     if(parts.empty()||parts.size()>limit)return s;
+     auto t=clock_us();
+     std::vector<Row> old,now(parts.size());
+     for(size_t i=0;i<now.size();i++){
+-        if(!inspect<H>(parts[i],now[i])){s.reason="stat";std::remove(path.c_str());return s;}
++        if(!inspect<H>(parts[i],now[i],report,false)){s.reason="stat";std::remove(path.c_str());return s;}
+         if(!reliable(now[i]))s.trusted=false;
+     }
+     if(!s.trusted)std::remove(path.c_str());
+@@ -136,14 +171,19 @@ template<class H> Result identify(const std::vector<Part>&parts,const std::strin
+         if(hit && i<old.size() && same(r,old[i])){
+             r.hash=old[i].hash;++s.reused;continue;
+         }
+-        if(hit)s.reason="changed";
++        if(hit){
++            if(report)report(r,"lookup","changed",0);
++            s.reason="changed";
++        }
+         if(!stream<H>(parts[i],r,overlap)){s.reason="read";std::remove(path.c_str());return s;}
+         ++s.hashed;s.bytes+=r.bytes;
+     }
+     s.hash_us=clock_us()-t;t=clock_us();
+     for(size_t i=0;i<now.size();i++){
+         Row again{};
+-        if(!inspect<H>(parts[i],again)||!same(again,now[i])){s.reason="changed_during_read";std::remove(path.c_str());return s;}
++        if(!inspect<H>(parts[i],again,report,true)||!same(again,now[i])){
++            if(report)report(again,"after","changed",0);
++            s.reason="changed_during_read";std::remove(path.c_str());return s;}
+     }
+     s.meta_us+=clock_us()-t;
+     const U pre[]={composite,mode,U(now.size())};
+@@ -155,7 +195,9 @@ template<class H> Result identify(const std::vector<Part>&parts,const std::strin
+     s.ok=true;
+     if(s.trusted){
+         if(!s.hashed && old.size()==now.size())s.stored=true;
+-        else if(!(s.stored=save<H>(path,mode,now)))std::remove(path.c_str());
++        else if(!(s.stored=save<H>(path,mode,now))){
++            s.reason="publish";std::remove(path.c_str());
++        }
+     }
+     return s;
+ }
+diff --git a/tools/server/ps5lm-ssd.hpp b/tools/server/ps5lm-ssd.hpp
+index 173a612..1c2a545 100644
+--- a/tools/server/ps5lm-ssd.hpp
++++ b/tools/server/ps5lm-ssd.hpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-final.h"
+ #include "ps5lm-policy232.h"
+ #include "ps5lm-v15.h"
+ #include <sys/stat.h>
+@@ -36,6 +37,8 @@ struct Ticket {
+     size_t sizes[3] = {};
+     uint64_t hash = 0;
+     // RAM-only policy hint, owned by the server thread. Never part of a file or a validity check.
++    uint64_t final_hits=0, final_touch=policy232::now();
++    void used_final(){++final_hits;final_touch=policy232::now();}
+     bool turn20=false;
+     bool optional232=false;
+     bool early22=false;
+@@ -379,6 +382,12 @@ template<class P> void trim(P &points,size_t limit,int64_t prompt_end,int64_t re
+         for(auto it=points.begin();it!=points.end();++it) if((*it)->n_tokens<=prompt_end) pre=it;
+         auto victim=points.end();
+         int64_t closest=INT64_MAX;
++        const bool apply=final23::mode("PS5LM_PAIR_FINAL","value");
++        bool evidence=(apply || final23::mode("PS5LM_PAIR_FINAL","probe")) && policy232::prices.profile;
++        const auto stamp=policy232::now();
++        auto scored=points.end();
++        double best=-1;
++        if(evidence)policy232::prices.sync();
+         // Reserve at most two prior user edges on larger lists. Never
+         // displace mandatory pins to keep one. No change for tiny caps.
+         int64_t edge_a=-1, edge_b=-1;
+@@ -405,6 +414,25 @@ template<class P> void trim(P &points,size_t limit,int64_t prompt_end,int64_t re
+             if ((*i)->n_tokens==early || (*i)->n_tokens==edge_a || (*i)->n_tokens==edge_b) continue;
+             const auto distance=(*next)->n_tokens-(*i)->n_tokens;
+             if(distance<closest){closest=distance; victim=i;}
++            if(!evidence)continue;
++            const auto &t=(*i)->ssd11;
++            if(!t || t->state.load()!=1 || !t->sizes[0] || !t->sizes[1]){evidence=false;continue;}
++            int64_t earlier=0;
++            for(auto j=points.begin();j!=i;++j){
++                const auto &q=(*j)->ssd11;
++                if(q && q->state.load()==1 && q->sizes[0] && q->sizes[1] && (*j)->n_tokens<(*i)->n_tokens)
++                    earlier=std::max<int64_t>(earlier,(*j)->n_tokens);
++            }
++            auto cost=policy232::prices.rates[policy232::prefill].cost((*i)->n_tokens-earlier);
++            const auto v=final23::value(cost,t->final_hits,stamp-t->final_touch);
++            if(v<0)evidence=false;
++            else if(best<0 || v<best){best=v;scored=i;}
++        }
++        if(evidence && scored!=points.end() && victim!=points.end()){
++            ps5lm13::log("pair_final count base=%lld candidate=%lld apply=%d choose_us=%llu",
++                (long long)(*victim)->n_tokens,(long long)(*scored)->n_tokens,int(apply),
++                (unsigned long long)(policy232::now()-stamp));
++            if(apply)victim=scored;
+         }
+         if(victim==points.end()) {
+             victim=std::find_if(points.begin(),points.end(),[&](const auto &p){
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e0bee5c..59674a8 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2473,7 +2473,12 @@ private:
+         const auto *choice232=std::getenv("PS5LM_FILE_CHECK");
+         const bool full232=choice232 && !std::strcmp(choice232,"Полный");
+         const auto result232=complete232?identity232::identify(files232,"/data/PS5LM/file-hashes-v232.bin",
+-            disk_fast_hasher::active_mode_tag(),full232,h):identity232::Result{};
++            disk_fast_hasher::active_mode_tag(),full232,h,false,
++            [](const identity232::Row&r,const char *stage,const char *why,int err){
++                ps5lm13::log("file_final role=%u part=%u stage=%s reason=%s errno=%d dev=%llu ino=%llu size=%llu sec=%llu ns=%llu",
++                    unsigned(r.role),unsigned(r.index),stage,why,err,(unsigned long long)r.dev,(unsigned long long)r.inode,
++                    (unsigned long long)r.bytes,(unsigned long long)r.seconds,(unsigned long long)r.nanos);
++            }):identity232::Result{};
+         const bool ok=complete232 && result232.ok;
+         ps5lm13::log("files232 full=%d ok=%d reason=%s stored=%d count=%zu reused=%llu hashed=%llu bytes=%llu stat_us=%llu hash_us=%llu",
+             int(full232),int(ok),complete232?result232.reason:"parts",int(result232.stored),files232.size(),
+@@ -6006,8 +6011,10 @@ private:
+                                     read11=open_point11(reuse.ckpt,slot.task->id,scratch,&slot.perf15);
+                                     if (read11 && (!paired12() ||
+                                           (read11->n_tokens==reuse.n_past && restore_pair12(*read11,slot,false)))) {
+-                                        if(paired12() && reuse.ckpt->ssd11)
++                                        if(paired12() && reuse.ckpt->ssd11){
++                                            reuse.ckpt->ssd11->used_final();
+                                             policy232::prices.note(policy232::rollback,reuse.ckpt->ssd11->bytes(),policy232::now()-read233);
++                                        }
+                                         break;
+                                     }
+                                     if (read11 && read11->n_tokens!=reuse.n_past)
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index ac4cf0c..a63e19f 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -6172,6 +6172,7 @@ void server_sys_cache::touch(const server_tokens & tokens) {
+         }
+ 
+         e.use_seq = next_use_seq_++;
++        ++e.touches_final;e.recent_final=policy232::now();
+         e.last_write = now;
+ 
+         // keep the on-disk order in sync: a restart starts from the header mtime.
+@@ -6366,6 +6367,7 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+     e.hash_spec = hash_spec;
+     e.anchor    = anchor;
+     e.use_seq   = next_use_seq_++;
++    e.recent_final=policy232::now();
+ 
+     // the header goes last: a half-written state never looks complete
+     if (!sys_write_hdr(path_hdr, fp, e)) {
+@@ -6534,7 +6536,14 @@ void server_sys_cache::enforce_limits(const std::string * keep_path) {
+     // an anchor is shared by every prompt that diverges after it, a leaf belongs to one
+     // prompt: evict a leaf first and keep the anchors while any leaf is left; the entry
+     // just saved (keep_path) is evicted only when nothing else is left
++    bool by_size_final=false;
+     const auto evict = [&](bool want_anchor, bool allow_keep) -> bool {
++        const bool change=final23::mode("PS5LM_PAIR_FINAL","value");
++        bool evidence=(change || final23::mode("PS5LM_PAIR_FINAL","probe")) && policy232::prices.profile;
++        if(evidence)policy232::prices.sync();
++        const auto stamp=policy232::now();
++        double low=-1;
++        auto candidate=entries.end();
+         auto it = entries.end();
+         for (auto i = entries.begin(); i != entries.end(); ++i) {
+             if (i->anchor != want_anchor) {
+@@ -6547,6 +6556,19 @@ void server_sys_cache::enforce_limits(const std::string * keep_path) {
+                 // the slot is still using this state: never evict it under our feet
+                 continue;
+             }
++            if(evidence){
++                size_t prefix=0;
++                for(const auto &alt:entries){
++                    if(!alt.size_dft || !alt.size_seq || alt.tokens.size()>=i->tokens.size() ||
++                       alt.tokens.size()<=prefix)continue;
++                    if(std::equal(alt.tokens.begin(),alt.tokens.end(),i->tokens.begin()))prefix=alt.tokens.size();
++                }
++                const double cost=policy232::prices.rates[policy232::prefill].cost(i->tokens.size()-prefix);
++                const size_t size=i->size_seq+i->size_dft+i->size_spec;
++                const double score=final23::value(cost,i->touches_final,stamp-i->recent_final,by_size_final?size:0);
++                if(!i->recent_final || !i->size_seq || !i->size_dft || score<0)evidence=false;
++                else if(low<0 || score<low){low=score;candidate=i;}
++            }
+             if (it == entries.end() || i->use_seq < it->use_seq ||
+                     (i->use_seq == it->use_seq && i->last_write < it->last_write)) {
+                 it = i;
+@@ -6557,6 +6579,12 @@ void server_sys_cache::enforce_limits(const std::string * keep_path) {
+         }
+ 
+         std::error_code ec;
++        if(evidence && candidate!=entries.end()){
++            ps5lm13::log("pair_final by_size=%d old=%zu candidate=%zu apply=%d choose_us=%llu",
++                int(by_size_final),it->tokens.size(),candidate->tokens.size(),int(change),
++                (unsigned long long)(policy232::now()-stamp));
++            if(change)it=candidate;
++        }
+         std::filesystem::remove(it->path_seq, ec);
+         std::filesystem::remove(std::string(it->path_seq).replace(it->path_seq.size() - 4, 4, ".hdr"), ec);
+         if (!it->path_dft.empty()) {
+@@ -6584,6 +6612,7 @@ void server_sys_cache::enforce_limits(const std::string * keep_path) {
+     }
+ 
+     // anchors may use at most half of the byte budget, so the leaves always have room
++    by_size_final=true;
+     if (limit_anchor_bytes > 0) {
+         while (true) {
+             size_t anchor_bytes = 0;
+@@ -6602,12 +6631,14 @@ void server_sys_cache::enforce_limits(const std::string * keep_path) {
+         }
+     }
+ 
++    by_size_final=false;
+     while (limit_count > 0 && entries.size() > limit_count) {
+         if (!evict_any()) {
+             break;
+         }
+     }
+ 
++    by_size_final=true;
+     if (limit_bytes == 0) {
+         return;
+     }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 284ce05..af423fd 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -705,6 +705,7 @@ struct server_sys_cache_entry {
+     uint64_t hash_spec = 0;
+ 
+     std::filesystem::file_time_type last_write {};
++    uint64_t recent_final=0, touches_final=0;
+     uint64_t use_seq = 0; // last use, eviction order (0 = never used since scan)
+     bool     anchor  = false; // learned divergence prefix, shared by prompts that differ later
+ };

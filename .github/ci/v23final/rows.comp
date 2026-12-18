@@ -1,0 +1,38 @@
+#version 450
+// Isolated diagnostic pipeline. Small integer-valued FP32 inputs make all
+// intermediate products and sums exactly representable. No model is bound.
+layout(local_size_x=32) in;
+layout(set=0,binding=0,std430) buffer Scratch {int a[];};
+layout(push_constant) uniform Work {uint step,n,channel;} pc;
+// 0..1023 input, 1024..1155 weights, 1200 routes, 1300 pairs,
+// 1400..2519 packed pairs, 2600 reference, 2700 paired, 2800 masked ranks.
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=pc.n)return;
+    uint row=uint(a[1300+i]);
+    uint pairBase=1400+(i/2)*66+i%2;
+    uint weightBase=1024+33*(pc.channel*2+uint(a[1200+row]));
+    if(pc.step==0){
+        float acc=0;
+        for(uint k=0;k<33;k++){
+            float x=float(a[row*33+k]);
+            a[pairBase+2*k]=int(x);
+            acc+=x*float(a[weightBase+k]);
+        }
+        a[2600+row]=int(acc);
+    }else if(pc.step==1 && (i%2)==0){
+        bool two=i+1<pc.n && a[1200+row]==a[1200+uint(a[1300+i+1])];
+        vec2 dot2=vec2(0);
+        for(uint k=0;k<33;k++){
+            uint pos=pairBase+2*k;
+            dot2+=vec2(a[pos],two?a[pos+1]:0)*float(a[weightBase+k]);
+        }
+        a[2700+row]=int(dot2.x);
+        if(two)a[2700+uint(a[1300+i+1])]=int(dot2.y);
+    }else if(pc.step==2){
+        int r=0;
+        for(uint j=0;j<pc.n;j++)
+            if(j%5!=0 && (a[j]>a[i] || (a[j]==a[i] && j<i)))r++;
+        a[2800+i]=(i%5==0)?-1:r;
+    }
+}
