@@ -1,0 +1,894 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 35c53f0..bc8d2a8 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-v13.h"
+ #include "speculative.h"
+ 
+@@ -1566,6 +1567,37 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
++        auto & meter2=b2310::work.draft;
++        meter2.pending=0;
++        const auto & config2=b2310::options();
++        // Only the noise block can be skipped. process() still injects target
++        // features, and ordinary server trim, restore and sampling stay active.
++        if ((config2.probe || config2.suffix) && b2310::active() && n_seq==1 &&
++            dparams.size()==1 && params.n_max>=1 && params.n_max<=3 &&
++            dparams[0].drafting && meter2.allow()) {
++            auto & dp=dparams[0];
++            if (dp.prompt && dp.result && dp.result->empty() && dp.n_max>=params.n_max &&
++                size_t(dp.pos0)==dp.prompt->size() && (!dp.result_q || dp.result_q->empty())) {
++                const auto t2=b2310::us();
++                const auto & history=*dp.prompt;
++                const auto off=b2310::match(history,dp.id_last,params.n_max);
++                meter2.scan+=b2310::us()-t2;
++                if (off!=history.size()) {
++                    ++meter2.found;
++                    if (config2.suffix && meter2.eligible) {
++                        // No draft distribution: the normal target sampler checks
++                        // each proposed ID against the live grammar and penalties.
++                        dp.result->assign(history.begin()+off,history.begin()+off+params.n_max);
++                        meter2.started=t2;
++                        meter2.via=true;
++                        return;
++                    }
++                    meter2.pending=params.n_max;
++                    for(int j=0;j<params.n_max;++j)meter2.next[j]=history[off+j];
++                }
++            }
++        }
++
+         batch.clear();
+ 
+         // build one batch holding every drafting sequence's noise block into a single decode
+@@ -1681,6 +1713,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 }
+                 result.push_back((llama_token) row[predecessor]);
+             }
++            if (meter2.pending && result.size()==meter2.pending) {
++                ++meter2.compared;
++                if(std::equal(result.begin(),result.end(),meter2.next))++meter2.hits;
++            }
+ 
+             if (result.size() < (size_t) params.n_min) {
+                 result.clear();
+diff --git a/ggml/include/ps5lm-block2.h b/ggml/include/ps5lm-block2.h
+new file mode 100644
+index 0000000..4383c83
+--- /dev/null
++++ b/ggml/include/ps5lm-block2.h
+@@ -0,0 +1,154 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ps5lm-block236.h"
++
++// Experiments are fixed before model load. Never change an active graph in place.
++namespace b2310 {
++using ps5lm13::U;
++using ps5lm13::us;
++using ps5lm22::is;
++struct Options {
++    bool reject=is("PS5LM_RECORD2","filter");
++    bool tiles=is("PS5LM_INDEX2","tiles64");
++    bool device=is("PS5LM_SAMPLE2","topk") || is("PS5LM_SAMPLE2","verify");
++    bool dense=is("PS5LM_QSA2","dense");
++    bool wide=is("PS5LM_PREFILL2","group");
++    int ratio=is("PS5LM_QSA2","8") ? 8 : is("PS5LM_QSA2","12") ? 12 :
++              is("PS5LM_QSA2","16") ? 16 : is("PS5LM_QSA2","24") ? 24 : 0;
++    bool together=is("PS5LM_PACK2","qkv") || is("PS5LM_PACK2","both");
++    bool linear=is("PS5LM_PACK2","linear") || is("PS5LM_PACK2","both");
++    bool single=is("PS5LM_STATE2","single") || is("PS5LM_STATE2","both");
++    bool narrow=is("PS5LM_STATE2","narrow") || is("PS5LM_STATE2","both");
++    bool mask=is("PS5LM_HEAD2","mask");
++    bool suffix=is("PS5LM_REPEAT2","try");
++    bool probe=is("PS5LM_REPEAT2","probe");
++    bool plain=is("PS5LM_ROUTER2","separate");
++    bool detailed=is("PS5LM_DETAIL2","layers");
++};
++inline const Options & options(){static const Options o;return o;}
++
++// Never cache successful commands by shape. A negative hit only selects ordinary recording.
++struct Fail {
++    U key=0; unsigned hits=0, backoff=0;
++    bool skip(U k) {
++        if(!k || key!=k || !backoff)return false;
++        --backoff;
++        return true;
++    }
++    void record(U k,bool flops) {
++        if(!k || !flops){if(key==k)*this={};return;}
++        if(key!=k){*this={};key=k;}
++        if(++hits>=2)backoff=16;
++    }
++};
++inline int gate(int kv,int limit,int ratio,bool eligible){
++    if(!eligible || limit<=0 || ratio<=0)return 0;
++    return kv>=4096 && U(kv)>=U(limit)*unsigned(ratio);
++}
++inline bool project(bool on,int seq,int n,int maxn,int out,bool plain) {
++    return on && seq==1 && n>=2 && n<=4 && n<=maxn && !out && plain;
++}
++// Match the committed suffix plus the pending anchor. There is no persistent
++// token index: rewinding or switching sessions discards all candidates.
++template<class Seq,class Tok>
++inline size_t match(const Seq &v,Tok anchor,size_t want) {
++    constexpr size_t key=24;
++    const size_t n=v.size();
++    if(want==0 || want>3 || n<key*2+want-1 || anchor<0)return n;
++    size_t first=n>2048?n-2048:0;
++    const size_t end=n-key+1;
++    for(size_t r=end-want;r>=first+key;--r){
++        if(v[r-1]!=anchor || v[r-key]!=v[end])continue;
++        bool ok=true;
++        for(size_t j=0;j<key-1;j++)if(v[r-key+j]<0||v[r-key+j]!=v[end+j]){ok=false;break;}
++        for(size_t j=0;j<want && ok;++j)ok=v[r+j]>=0;
++        if(ok)return r;
++    }
++    return n;
++}
++struct Draft {
++    U calls=0, found=0, compared=0, hits=0, scan=0, used=0, good=0, bad=0;
++    U pairs=0, partial=0, pair_us=0, pair_out=0, started=0, sent=0, pending=0;
++    U target=0, proposal=0, projected=0, predicted=0, reject=0, replay=0;
++    U sizes[5]{}, samples=0, sample_us=0, rs=0, over=0, max_rs=0, rewind=0;
++    unsigned delay=0;
++    bool via=false, follow=false, eligible=false;
++    int next[3]{};
++    bool allow() {
++        if(delay){--delay;return false;}
++        return !via && !follow;
++    }
++    void commit(size_t n,size_t accepted,U now){
++        if(via){
++            ++used;
++            if(accepted==n && n)++good;
++            else if(!accepted){++bad;delay=32;}else ++partial;
++            sent=accepted+1;
++            via=false; follow=true;
++        }else if(follow){
++            ++pairs;pair_out+=sent+accepted+1;pair_us+=now-started;
++            follow=false;delay=std::max(4u,delay);started=0;
++        }
++    }
++};
++struct Attention {
++    U dense=0,sparse=0,wide=0,blocked=0,threshold=0,scratch=0;
++    U cells=0,cap=0,n=0,gqa=0,kt=0,vt=0,orig_k=0,orig_v=0,reason=0;
++};
++struct Work {
++    U id=0, skips=0, fused=0, conflict=0, separate=0, head=0;
++    U pool_calls=0, pool_rows=0, pool_bad=0, pool_us=0, pool_skipped=0;
++    U read_rows=0, read_bytes=0, copy_us=0, demand=0;
++    U packs=0,reused=0,dispatch=0, indexer=0, indexB=0;
++    U snapshots=0, cm=0, scan=0, stateB=0, single=0;
++    U repeated[4]{},routes[4]{},out_of_range=0, schedule=0;
++    U phase_moe[40]{},phase_reject[40]{};
++    Attention attn[3]{};
++    Draft draft;
++    Fail fails[16]{};
++};
++inline thread_local Work work;
++inline void begin(){work={};work.id=ps5lm23::epoch();}
++inline bool active(){return ps5lm23::owns(work.id);}
++inline void rows(const int32_t *ids,size_t size,int n,int k,int experts){
++    if(!active() || k!=8 || n<1 || n>4 || size!=size_t(k*n) || experts!=256)return;
++    unsigned long long used[4]{};
++    for(int i=0;i<n;i++){
++        unsigned long long row[4]{};
++        for(int j=0;j<k;j++){
++            const unsigned id=unsigned(ids[i*k+j]);
++            if(id>=256){++work.out_of_range;continue;}
++            U bit=U(1)<<(id&63);
++            if(row[id>>6]&bit){++work.out_of_range;continue;}
++            row[id>>6]|=bit;
++            ++work.routes[n-1];
++            if(used[id>>6]&bit)++work.repeated[n-1];
++            used[id>>6]|=bit;
++        }
++    }
++}
++inline void finish(int task,bool valid){
++    if(!valid || !active() || ps5lm23::request.task!=task)return;
++    using ps5lm13::log;
++    const auto &w=work; const auto &d=w.draft;
++    log("vk2310 task=%d pruned=%llu fused=%llu overlap_veto=%llu separate=%llu packs=%llu repack_avoided=%llu launches=%llu indexer=%llu score_B=%llu",
++        task,w.skips,w.fused,w.conflict,w.separate,w.packs,w.reused,w.dispatch,w.indexer,w.indexB);
++    log("route2310 task=%d repeat1=%llu/%llu repeat2=%llu/%llu repeat3=%llu/%llu repeat4=%llu/%llu invalid=%llu",
++        task,w.repeated[0],w.routes[0],w.repeated[1],w.routes[1],w.repeated[2],w.routes[2],w.repeated[3],w.routes[3],w.out_of_range);
++    if(options().detailed)for(int i=0;i<40;++i)if(w.phase_moe[i]||w.phase_reject[i])
++        log("router2310 task=%d layer=%d fused=%llu overlap_veto=%llu",task,i,w.phase_moe[i],w.phase_reject[i]);
++    for(int i=0;i<3;++i){
++        const auto &a=w.attn[i];if(!a.dense && !a.sparse)continue;
++        log("qsa2310 task=%d path=%d dense=%llu sparse=%llu group=%llu veto=%llu below=%llu unpack=%llu last_kv=%llu limit=%llu rows=%llu gqa=%llu K=%llu V=%llu effK=%llu effV=%llu reason=%llu",
++            task,i,a.dense,a.sparse,a.wide,a.blocked,a.threshold,a.scratch,a.cells,a.cap,a.n,a.gqa,a.orig_k,a.orig_v,a.kt,a.vt,a.reason);
++    }
++    log("pool2310 task=%d windows=%llu checked_rows=%llu mismatch=%llu skipped=%llu cpu_us=%llu scope=pre_topk",
++        task,w.pool_calls,w.pool_rows,w.pool_bad,w.pool_skipped,w.pool_us);
++    log("state2310 task=%d scan=%llu cm=%llu snapshots=%llu state_B=%llu one=%llu rs_max=%llu within=%llu over=%llu replay=%llu rejected=%llu rm_us=%llu",
++        task,w.scan,w.cm,w.snapshots,w.stateB,w.single,d.max_rs,d.rs,d.over,d.replay,d.reject,d.rewind);
++    log("head2310 task=%d rounds=%llu rows=%llu mask=%llu proposed=%llu verify=%llu widths=%llu,%llu,%llu,%llu,%llu sample_n=%llu sample_us=%llu raw_rows=%llu raw_B=%llu enqueue_us=%llu demand=%llu",
++        task,d.calls,d.projected,d.predicted,d.proposal,d.target,d.sizes[0],d.sizes[1],d.sizes[2],d.sizes[3],d.sizes[4],d.samples,d.sample_us,w.read_rows,w.read_bytes,w.copy_us,w.demand);
++    log("suffix2310 task=%d search_us=%llu matches=%llu checked=%llu agreement=%llu used=%llu full=%llu partial=%llu rejected=%llu pairs=%llu pair_us=%llu pair_out=%llu incomplete=%d",
++        task,d.scan,d.found,d.compared,d.hits,d.used,d.good,d.partial,d.bad,d.pairs,d.pair_us,d.pair_out,int(d.via||d.follow));
++}
++} // namespace b2310
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index 6f1b1aa..f485ad5 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -42,7 +42,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V23.6 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V23.10 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 0f9cae8..e6ab240 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-v22.h"
+ #pragma once
+ #include "ggml-vulkan-push-constants.h"
+@@ -297,6 +298,7 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context&
+     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
+     const uint32_t wg1 = CEIL_DIV(elements[1], pipeline->wg_denoms[1]);
+     const uint32_t wg2 = CEIL_DIV(elements[2], pipeline->wg_denoms[2]);
++    if (ps5lm23::current) ++b2310::work.dispatch;
+     if(ps5lm22::probing)ps5lm22::pipeline(pipeline->name.c_str());
+     VK_LOG_DEBUG("ggml_vk_dispatch_pipeline(" << pipeline->name << ", {";
+     for (auto& buffer : descriptor_buffer_infos) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 5fe481b..7718cfa 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+ #include "ps5lm-v23.h"
+ #include "ps5lm-v13.h"
+@@ -7879,7 +7880,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
+             ctx->prealloc_y_last_tensor_used = src1;
+             ctx->prealloc_y_last_k_padded = false;
+-        }
++            if(ps5lm23::current)++b2310::work.packs;
++        } else if(ps5lm23::current)++b2310::work.reused;
+     }
+ 
+     // The partial tiles of a quantized A rely on the bound range to read zeros past the last row,
+@@ -8180,7 +8182,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
+             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
+             ctx->prealloc_y_last_tensor_used = src1;
+             ctx->prealloc_y_last_k_padded = false;
+-        }
++            if(ps5lm23::current)++b2310::work.packs;
++        } else if(ps5lm23::current)++b2310::work.reused;
+     }
+ 
+     // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
+@@ -9050,7 +9053,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
+             ctx->prealloc_y_last_tensor_used = src1;
+             ctx->prealloc_y_last_k_padded = false;
+-        }
++            if(ps5lm23::current)++b2310::work.packs;
++        } else if(ps5lm23::current)++b2310::work.reused;
+     }
+     ggml_vk_sync_buffers(ctx, subctx);
+ 
+@@ -9256,7 +9260,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
+             ctx->prealloc_y_last_tensor_used = src1;
+             ctx->prealloc_y_last_k_padded = false;
+-        }
++            if(ps5lm23::current)++b2310::work.packs;
++        } else if(ps5lm23::current)++b2310::work.reused;
+     }
+ 
+     uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+@@ -9572,7 +9577,29 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
+     // Query reuse must cover the conversion and synchronization cost.
+     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
+-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
++    // The PS5 experiment is restricted to the already supported native
++    // Q8_0/Q4_0 scalar path. Other layouts keep the original conversion.
++    const auto & cfg2=b2310::options();
++    const int32_t limit2=mask ? ggml_get_op_params_i32(dst,4):0;
++    const int ratio2=cfg2.ratio?cfg2.ratio:16;
++    static const bool disable2=getenv("GGML_VK_FA_SPARSE_DISABLE")!=nullptr;
++    bool group2=false;
++    if (cfg2.wide && !cfg2.dense && !disable2 && N>8 && N<=512 &&
++        k->type==GGML_TYPE_Q8_0 && v->type==GGML_TYPE_Q4_0 &&
++        HSK==256 && HSV==256 && ctx->device->vendor_id==VK_VENDOR_ID_AMD &&
++        !ctx->device->coopmat2 && qk_ratio>1 && qk_ratio<=32 &&
++        neq2==qk_ratio*nek2 && nek2==nev2 && neq3==1 && nem2==1 &&
++        nem3==1 && nem1==neq1 && nem0==KV && mask && mask->type==GGML_TYPE_F16 &&
++        ggml_is_contiguous(mask) && !sinks &&
++        ggml_get_op_params_i32(dst,1)==0 && ggml_get_op_params_i32(dst,2)==0 &&
++        b2310::gate(KV,limit2,ratio2,true) &&
++        uint64_t(limit2)*neq1*4<=ctx->device->properties.limits.maxStorageBufferRange) {
++        auto t2=get_fa_tuning_params(ctx->device,HSK,HSV,32,KV,k->type,v->type,f32acc,qk_ratio);
++        auto q2=get_fa_tuning_params(ctx->device,HSK,HSV,qk_ratio,KV,k->type,v->type,f32acc,qk_ratio);
++        group2=t2.path==FA_SCALAR && q2.path==FA_SCALAR &&
++            t2.block_rows>=qk_ratio && q2.block_rows>=qk_ratio;
++    }
++    const bool use_dequant_kv = !group2 && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
+                                 (uint64_t)ggml_nelements(k) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
+                                 (uint64_t)ggml_nelements(v) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
+@@ -9592,7 +9619,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
+     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
+ 
+-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
++    if ((N <= 8 || group2) && qk_ratio > 1 && qk_ratio <= max_gqa &&
+         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
+         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
+@@ -9628,15 +9655,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
+                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
+     };
+-    const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask &&
++    const bool threshold2=b2310::gate(KV,n_kv_max,cfg2.ratio ? cfg2.ratio : int(min_ratio),true);
++    const bool use_sparse = !cfg2.dense && !disable_sparse && n_kv_max > 0 && mask &&
+                             max_bias == 0.0f && logit_softcap == 0.0f &&
+                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
+                             nem0 == KV &&
+-                            (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
++                            threshold2 &&
+                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
+     // Pipeline selection, including prerecording. This is not a GPU timer.
+     if(auto *b23=ps5lm23::current; b23 && n_kv_max>0){
+         if(use_sparse)++b23->sparse;else ++b23->dense;
++        auto & a=b2310::work.attn[ps5lm22::phase==3 ? 2 : (neq1==1 ? 1:0)];
++        a.cells=KV;a.cap=n_kv_max;a.n=neq1;a.gqa=gqa_ratio;
++        a.orig_k=k->type;a.orig_v=v->type;a.kt=k_type_eff;a.vt=v_type_eff;
++        a.scratch+=use_dequant_kv;
++        if(use_sparse){++a.sparse;a.wide+=group2;a.reason=0;}
++        else {
++            ++a.dense;
++            a.reason=(disable_sparse || cfg2.dense)?1: (max_bias!=0 || logit_softcap!=0)?2:
++                nem0!=KV?3: (gqa_ratio<=1 && !(tuning_params.path==FA_SCALAR && N==1))?4:
++                !threshold2?5:6;
++            if(a.reason==5)++a.threshold;else ++a.blocked;
++        }
+     }
+ 
+     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
+@@ -11816,6 +11856,10 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
+     const uint32_t n_streams = q->ne[3];
+     const uint32_t n_masks   = m->ne[3];
+ 
++    if (ps5lm23::current) {
++        ++b2310::work.indexer;
++        b2310::work.indexB+=ggml_nbytes(dst);
++    }
+     // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
+     const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+@@ -11875,6 +11919,14 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+         src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens;
+ 
+     const bool use_cm2 = use_cm && ctx->device->coopmat2;
++    if(ps5lm23::current) {
++        auto & w=b2310::work;
++        const uint32_t writes=std::min(K,n_tokens);
++        w.snapshots+=writes;
++        w.stateB+=uint64_t(S_v)*S_v*H*n_seqs*writes*sizeof(float);
++        if(use_cm)++w.cm;else ++w.scan;
++        w.single+=n_tokens==1;
++    }
+     const bool have_v64 = ctx->device->pipeline_gated_delta_net_cm != nullptr;
+     bool use_v32  = use_cm && !use_cm2 && !have_v64 && ctx->device->pipeline_gated_delta_net_cm_v32 != nullptr;
+     bool use_v128 = use_cm && !use_cm2 && !have_v64 && !use_v32;
+@@ -16541,6 +16593,25 @@ static bool ggml_vk_record_graph_nodes(ggml_backend_vk_context * ctx, ggml_cgrap
+                     }
+                 }
+             }
++            if(ctx->fused_topk_moe_mode!=TOPK_MOE_COUNT) {
++                auto & w=b2310::work;
++                if (b2310::options().plain && !need_disable) {
++                    need_disable=true;
++                    if(ps5lm23::current)++w.separate;
++                } else if (ps5lm23::current) {
++                    if(need_disable)++w.conflict;else ++w.fused;
++                    if(b2310::options().detailed){
++                        for(int j=0;j<=ctx->num_additional_fused_ops;++j){
++                            int layer=-1;
++                            if(std::sscanf(cgraph->nodes[i+j]->name,"ffn_moe_topk-%d",&layer)==1 &&
++                               unsigned(layer)<40){
++                                ++(need_disable?w.phase_reject:w.phase_moe)[layer];
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
+             if (need_disable) {
+                 ctx->num_additional_fused_ops = 0;
+                 ctx->fused_ops_write_mask = 1;
+@@ -16672,6 +16743,16 @@ static void ggml_backend_vk_graph_prerecord(ggml_backend_t backend, ggml_cgraph
+         ggml_vk_discard_prerec(ctx);
+     }
+ 
++    const bool filter2=b2310::options().reject && !ctx->skip_next_miss_prefix &&
++        ctx->last_total_flops>0 && b2310::active();
++    const uint64_t reject2=filter2 ? block236::signature(cgraph) ^
++        uint64_t(ctx->last_total_flops) ^ (uint64_t(block236::depth)<<56) : 0;
++    auto & failure2=b2310::work.fails[(reject2^(reject2>>24))&15];
++    if(filter2 && failure2.skip(reject2)) {
++        ++b2310::work.skips;
++        return;
++    }
++
+     const bool saved_do_add_rms = ctx->do_add_rms_partials;
+     const bool saved_do_add_rms_off = ctx->do_add_rms_partials_offset_calculation;
+     const size_t saved_arp_off = ctx->prealloc_size_add_rms_partials_offset;
+@@ -16698,6 +16779,7 @@ static void ggml_backend_vk_graph_prerecord(ggml_backend_t backend, ggml_cgraph
+ 
+     ctx->prerec_recording = false;
+     ctx->cost22=ps5lm13::us()-start22;
++    if(filter2)failure2.record(reject2,ctx->prerec_aborted && ctx->cause22==2);
+     ps5lm22::vk_us+=ctx->cost22;
+ 
+     if (!ok || ctx->prerec_aborted) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c68bc8f..e58961f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-v13.h"
+ #include "llama-context.h"
+ 
+@@ -1210,6 +1211,7 @@ float * llama_context::get_logits_on_demand_ith(int32_t i) {
+             return nullptr;
+         }
+ 
++        if(b2310::active()) ++b2310::work.demand;
+         ggml_backend_tensor_get(sampling.on_demand_tensor, row, (size_t) src*n_vocab*sizeof(float), n_vocab*sizeof(float));
+ 
+         sampling.on_demand_rows[j] = sampling_info::ROW_HOST;
+@@ -2449,6 +2451,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             for (size_t j = 0; j < sampling.on_demand_rows.size(); ++j) {
+                 const int32_t src = sampling.on_demand_rows[j];
+                 if (src >= 0) {
++                    if(b2310::active()) ++b2310::work.demand;
+                     ggml_backend_tensor_get(sampling.on_demand_tensor, logits.data + j*n_vocab, (size_t) src*row_size, row_size);
+                     sampling.on_demand_rows[j] = sampling_info::ROW_HOST;
+                     sampling.n_on_demand_fetch++;
+@@ -2514,6 +2517,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         //}
+ 
+         auto * t_logits  = res->get_logits();
++        if (b2310::active() && t_logits && model.arch == LLM_ARCH_DFLASH && ubatch.token) {
++            auto & d = b2310::work.draft;
++            ++d.calls;
++            d.projected += t_logits->ne[1];
++            d.predicted += ubatch.n_tokens-1;
++        }
+         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+ 
+@@ -2532,7 +2541,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             if (n_outputs) {
+                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
++                const auto t2 = b2310::active() ? b2310::us() : 0;
+                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
++                if (t2) {
++                    auto & w = b2310::work;
++                    w.copy_us += b2310::us()-t2;
++                    w.read_rows += n_outputs;
++                    w.read_bytes += size_t(n_outputs)*n_vocab*sizeof(float);
++                }
+             }
+ 
+             // PS5LM fork: logits on demand - these rows are on the host already
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index dfe4973..098093d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+ #include "llama-graph.h"
+ 
+@@ -4486,7 +4487,9 @@ void llm_graph_context::build_conv_state_store(
+     const size_t row_size  = s->nb[1];
+     const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+ 
+-    if (cparams.n_rs_seq == 0) {
++    // For n=1 the recurrence exposes rs_max=0. Only slot zero
++    // can be read. Reuse the single-cell copy without building a slot index.
++    if (cparams.n_rs_seq == 0 || (n==1 && n_seqs==1 && b2310::options().single)) {
+         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                 n_cols, channels, n_seqs,
+                 conv_x->nb[1], conv_x->nb[2],
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index e95bc70..2303f04 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-v22.h"
+ #include "llama-memory-hybrid-idx.h"
+ 
+@@ -1621,6 +1622,58 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+             }
+         }
+     }
++
++    // Independent pre-selection check for verification windows. Reconstruct
++    // visibility from live sequence cells, not rank[], pool starts, pidx or
++    // a previously patched mask. This is NOT post-top-k device parity.
++    if (b2310::active() && n_tokens>=2 && n_tokens<=4 &&
++        ps5lm13::stats().verifying.load() && compact && has_pcell &&
++        by_order && sel_mask==nullptr && kpool==4) {
++        auto & w=b2310::work;
++        ++w.pool_calls;
++        if (!b2310::options().detailed && (w.pool_calls-1)%128!=0) {
++            w.pool_skipped+=n_tokens;
++            return;
++        }
++        const auto start=b2310::us();
++        for(uint32_t i=0;i<n_tokens;i++){
++            const auto seq=ubatch->seq_id[i][0];
++            const auto &sq=lay.seqs[seq];
++            if(ubatch->n_seq_id[i]!=1 || st.n_pool_real!=sq.pools.size()){
++                ++w.pool_skipped;continue;
++            }
++            auto it=std::lower_bound(sq.cells.begin(),sq.cells.end(),std::make_pair(ubatch->pos[i],0u));
++            if(it==sq.cells.end() || it->first!=ubatch->pos[i] ||
++               (it+1!=sq.cells.end() && (it+1)->first==it->first)){
++                ++w.pool_skipped;continue;
++            }
++            const size_t visible=size_t(it-sq.cells.begin())+1;
++            const size_t pools=visible/kpool;
++            bool ok=pools<=n_pool;
++            auto check=[&](const auto *mask){
++                using T=std::remove_cv_t<std::remove_pointer_t<decltype(mask)>>;
++                for(size_t j=0;ok && j<n_pool;++j){
++                    const auto expected=llama_cast<T>(j<pools?0.f:-INFINITY);
++                    ok=!std::memcmp(mask+size_t(i)*n_pool+j,&expected,sizeof(T));
++                    if(j>=pools)continue;
++                    for(uint32_t k=0;ok && k<kpool;k++){
++                        const auto id=sq.cells[j*kpool+k].second;
++                        ok=id<n_kv && pidx[j*kpool+k]==int32_t(id);
++                    }
++                }
++            };
++            if(pool_mask->type==GGML_TYPE_F16)check((const ggml_fp16_t*)pool_mask->data);
++            else check((const float*)pool_mask->data);
++            for(uint32_t k=0;ok && k<kpool-1;++k){
++                const bool live=k<visible%kpool;
++                const int32_t id=live?int32_t(sq.cells[visible-1-k].second):sentinel;
++                ok=(!live || (id>=0 && id<sentinel)) && tidx[size_t(i)*(kpool-1)+k]==id;
++            }
++            ++w.pool_rows;
++            w.pool_bad+=!ok;
++        }
++        w.pool_us+=b2310::us()-start;
++    }
+ }
+ 
+ namespace {
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 0b2a7eb..0a05006 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+ #include "ps5lm-v23.h"
+ #include "ps5lm-v15.h"
+@@ -1850,6 +1851,7 @@ struct llama_moe_cache::impl {
+         block236::stats().id_us+=ggml_time_us()-t_ids0;
+         block236::stats().id_B+=ggml_nbytes(sel);
+         block236::depth=int(sel->src[0]->ne[1]);
++        b2310::rows(ids.data(),ids.size(),block236::depth,n_used,int(model.hparams.n_expert));
+ 
+         if (trace != nullptr) {
+             write_trace(il, n_used);
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 45b2de4..293b38e 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "models.h"
+ 
+ #include "llama-impl.h"
+@@ -113,7 +114,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+     }
+ 
+     const int64_t D = S_v * S_v * H_v;
+-    const int64_t K = cparams.n_rs_seq + 1;
++    const int64_t reserved2 = cparams.n_rs_seq + 1;
++    const int64_t K = b2310::options().narrow && n_seqs==1 && n_seq_tokens>=1 &&
++        n_seq_tokens<=4 ? std::min<int64_t>(reserved2,n_seq_tokens) : reserved2;
+ 
+     // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
+     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index b384d95..a5208c2 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "models.h"
+ 
+ #include "llama-impl.h"
+@@ -117,7 +118,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+ 
+ // DFlash2 selector: top-k candidates per block position plus the pairwise
+ // transition scores, packed into the nextn output slot for the CPU-side walk.
+-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
++static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden2, int64_t shift2) {
+     ggml_context * ctx0 = g.ctx0;
+     auto         & res  = g.res;
+ 
+@@ -129,7 +130,9 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     const int64_t rank     = hparams.dflash_selector_rank;
+     const int64_t n_blocks = g.ubatch.n_seqs_unq;
+     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
+-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
++    const auto projected2 = n_tokens - shift2;
++    GGML_ASSERT(res->t_logits->ne[1] == projected2);
++    GGML_ASSERT(!shift2 || (n_blocks == 1 && projected2 > 0));
+     if (!tokens) {
+         return;
+     }
+@@ -139,20 +142,21 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     const int64_t row_used   = top_k + top_k * top_k;
+ 
+     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
++    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], projected2);
+     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
+-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
++            ggml_get_rows(ctx0, logits_rows, candidates), top_k, projected2);
++    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, hidden2);
+ 
+     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+     // position varies fastest, sequences are the outer dimension.
+-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
+-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
+-    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
++    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block - shift2, n_blocks);
++    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block - shift2, n_blocks);
++    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block - shift2, n_blocks);
+ 
+     // a position's score reads only the candidate sets at pos-1 and pos, so a run
+     // of positions has no internal dependency and scores in one batched matmul
+     auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
++        beg_pos -= shift2;
+         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
+                     cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
+         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
+@@ -197,7 +201,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     if (block_size > 2) {
+         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
+                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
++                        cand_blk->nb[1], cand_blk->nb[2], (1 - shift2) * cand_blk->nb[1])),
+                 top_k * (block_size - 2) * n_blocks);
+         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+     }
+@@ -218,7 +222,14 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+     ggml_tensor * inp_tokens = build_inp_tokens();
+     ggml_tensor * cur        = build_layers(inp_tokens);
+ 
+-    build_logits(cur);
+-
+-    build_dflash2_selector(*this, model, inp_tokens);
++    // Only the selector consumes the head. Keep the full hidden-state result,
++    // input and convolutions. The CPU still reads the lattice at row 1.
++    const int64_t shift2 = b2310::project(b2310::options().mask, ubatch.n_seqs_unq,
++            n_tokens, hparams.dflash_block_size, n_outputs, samplers.empty() &&
++            !model.d2t && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
++            ggml_is_contiguous(cur)) ? 1 : 0;
++    auto * hidden2 = shift2 ? ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens-1, cur->nb[1], cur->nb[1]) : cur;
++    build_logits(hidden2);
++    if (shift2) ggml_set_name(res->t_logits, "mask_head2310");
++    build_dflash2_selector(*this, model, inp_tokens, hidden2, shift2);
+ }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index d5248b5..3a21940 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+ #include "ps5lm-v22.h"
+ #include "models.h"
+@@ -1029,6 +1030,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++    // Bound the live score matrix, not the pool history. Keep the exact
++    // indexer, tie order and physical tail for every row. No score pruning.
++    if (b2310::options().tiles && n_tokens>64 && n_tokens<=256 && n_pool>=2048 &&
++        uint64_t(inp_kpool->n_kv)*n_tokens*2<=32*1024*1024 &&
++        cparams.flash_attn && cparams.fused_top_k_mask && ubatch.n_seqs_unq==1 &&
++        q->ne[3]==1 && inp_kpool->pool_mask->ne[3]==1 && inp_kpool->tail_idxs &&
++        inp_kpool->tail_idxs->ne[1]==n_tokens && inp_kpool->n_kv%64==0) {
++        const int64_t top2=std::min<int64_t>(n_pool,hparams.indexer_top_k/kpool);
++        auto * keep2=ggml_fill(ctx0,ggml_new_tensor_1d(ctx0,GGML_TYPE_F16,inp_kpool->n_kv),0.0f);
++        ggml_tensor * tiles2[4]={};
++        int count2=0;
++        for(int64_t start=0;start<n_tokens;start+=64){
++            const auto rows=std::min<int64_t>(64,n_tokens-start);
++            auto part=[&](ggml_tensor * x){
++                return ggml_view_2d(ctx0,x,x->ne[0],rows,x->nb[1],start*x->nb[1]);
++            };
++            auto * qt=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],rows,q->nb[1],q->nb[2],start*q->nb[2]);
++            auto * st=ggml_lightning_indexer(ctx0,qt,pooled,part(weights),part(inp_kpool->pool_mask));
++            auto * kt=ggml_top_k(ctx0,st,top2);
++            auto * tile=ggml_top_k_mask(ctx0,keep2,kt,st,inp_kpool->pool_idxs,part(inp_kpool->tail_idxs));
++            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK,tile,il});
++            tiles2[count2++]=tile;
++            ggml_build_forward_expand(gf,tile);
++        }
++        // Vulkan SET cannot store half elements. Concat preserves mask bits.
++        auto * all2=ggml_concat(ctx0,tiles2[0],tiles2[1],1);
++        if(count2>2){
++            auto * right=count2==4 ? ggml_concat(ctx0,tiles2[2],tiles2[3],1) : tiles2[2];
++            all2=ggml_concat(ctx0,all2,right,1);
++        }
++        cb(all2,"indexer_sel",il);
++        return all2;
++    }
+     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+     cb(score, "indexer_score", il);
+ 
+@@ -1198,6 +1232,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
+     cb(Vcur, "Vcur", il);
+ 
++    // Group adjacent projections to share Vulkan's prepared input. Keep the
++    // individual weight strides, norms, and all arithmetic unchanged.
++    if (qsa && b2310::options().together) {
++        ggml_build_forward_expand(gf,Qcur_full);
++        ggml_build_forward_expand(gf,Kcur);
++        ggml_build_forward_expand(gf,Vcur);
++    }
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+     cb(Kcur, "Kcur_normed", il);
+@@ -1271,6 +1312,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
+         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+         cb(ba, "beta_alpha", il);
++        if (b2310::options().linear && model.layers[il].wqkv_z) {
++            ggml_build_forward_expand(gf,qkv_mixed);
++            ggml_build_forward_expand(gf,ba);
++        }
+ 
+         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
+                 ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index cb7bfce..e0bee5c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
++#include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+ #include "ps5lm-policy232.h"
+ #include "ps5lm-v23.h"
+@@ -1121,6 +1122,7 @@ struct server_slot {
+                         policy232::prices.note(policy232::prefill,stats.n_prompt_processed,uint64_t(stats.t_prompt_ms()*1000));
+                     auto &io232=policy232::io;
+                     policy232::Writing profile232(io232.profiles,ps5lm22::detail());
++                    b2310::finish(task->id,ps5lm23::eligible(task->id,aborted13 || perf15.cancelled || ps5lm13::restart_needed()));
+                     ps5lm23::end(task->id,aborted13 || perf15.cancelled || ps5lm13::restart_needed());
+                     profile232.finish();
+                     if(ps5lm22::detail()){
+@@ -2479,6 +2481,15 @@ private:
+             (unsigned long long)result232.meta_us,(unsigned long long)result232.hash_us);
+         const int draft232=ctx_dft ? int(llama_model_dflash_variant(llama_get_model(ctx_dft))) : -1;
+         h.update(&draft232,sizeof draft232);
++        // Preserve the old identity only for the unmodified control graph.
++        // Separate the pair, system prefix, APR history and restore cost keys.
++        for (const char * k:{"PS5LM_QSA2","PS5LM_PREFILL2","PS5LM_INDEX2","PS5LM_PACK2",
++                              "PS5LM_HEAD2","PS5LM_STATE2","PS5LM_SAMPLE2","PS5LM_REPEAT2","PS5LM_ROUTER2"}) {
++            const char * v=std::getenv(k);
++            if (!v || !*v || !std::strcmp(v,"base") || !std::strcmp(v,"off") ||
++                !std::strcmp(v,"probe"))continue;
++            h.update(k,std::strlen(k)+1);h.update(v,std::strlen(v)+1);
++        }
+         for(const char *k:{"LLAMA_GATE_INP_QUANT","LLAMA_STREAM_TOK_EMBD","LLAMA_STREAM_ROWS",
+                             "PS5LM_KPOOL","PS5LM_SHADOW","PS5LM_QUANT","GGML_VK_RDNA2_MATVEC"}){
+             h.update(k,std::strlen(k));
+@@ -3063,6 +3074,13 @@ private:
+ 
+         // initialize samplers
+         if (task.need_sampling()) {
++            // The checked top-k path in this revision is single-row only.
++            // Never combine it with speculative rejection or probability export.
++            const bool compact2=b2310::options().device && !spec && slots.size()==1 &&
++                task.type==SERVER_TASK_TYPE_COMPLETION && task.params.sampling.n_probs==0 &&
++                task.params.sampling.temp>0 && task.params.sampling.top_k>0 &&
++                !task.params.introspect.enabled;
++            if(compact2)task.params.sampling.backend_sampling=true;
+             // PS5LM fork: backend sampling with host checks samples one row at a time
+             if (spec) {
+                 task.params.sampling.backend_checks = false;
+@@ -3115,6 +3133,7 @@ private:
+             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && (!task.params.post_sampling_probs || task.params.sampling.temp <= 0.0f);
+ 
+             bool use_backend_sampling = task.params.sampling.backend_sampling;
++            if(compact2)use_backend_sampling &= common_sampler_backend_checks(slot.smpl.get());
+ 
+             // TODO: getting pre sampling logits is not yet supported with backend sampling
+             use_backend_sampling &= !need_pre_sample_logits;
+@@ -3226,7 +3245,7 @@ private:
+         if (slot.task->type==SERVER_TASK_TYPE_COMPLETION) {
+             slot.diag13.begin(0);
+             slot.perf15.begin(slots.size()==1);
+-            ps5lm23::begin(slot.task->id,slots.size()==1);block236::begin();ps5lm23::closing236=block236::finish;view233::store.clear();
++            ps5lm23::begin(slot.task->id,slots.size()==1);block236::begin();b2310::begin();ps5lm23::closing236=block236::finish;view233::store.clear();
+             ps5lm22::role=slots.size()==1 ? int(slot.task->role17)+1 : 0;
+             ps5lm22::phase=slots.size()==1 ? 1:0;
+             ps5lm13::stats().task=slot.task->id;
+@@ -5589,6 +5608,13 @@ private:
+         if (!drafting.empty()) {
+             ps5lm22::phase=slots.size()==1 ? 4:0;
+             const auto start13=ps5lm13::us();
++            // Require bounded, in-memory rollback on both sides. No fallback
++            // checkpoint replay should consume an n-gram proposal as draft q.
++            b2310::work.draft.eligible=b2310::active() && drafting.size()==1 &&
++                ctx_tgt_seq_rm_type==COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
++                ctx_dft_seq_rm_type==COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
++                llama_n_rs_seq(ctx_tgt)>=uint32_t(common_speculative_n_max(spec.get())) &&
++                common_speculative_get_synth_probs(spec.get()).empty();
+             queue_tasks.yield_to_queue([&]() {
+                 ps5lm23::Phase draft23(4,0); // actual graph rows recorded separately
+                 common_speculative_draft(spec.get());
+@@ -7269,6 +7295,22 @@ private:
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
++                if(b2310::active()) {
++                    auto & m=b2310::work.draft;
++                    const auto rs=llama_n_rs_seq(ctx_tgt);
++                    m.max_rs=std::max<b2310::U>(m.max_rs,rs);
++                    m.target+=spec_i_batch.size();
++                    ++m.sizes[std::min<size_t>(4,spec_i_batch.size()-1)];
++                    if(slot.spec_is_replay)++m.replay;
++                    else {
++                        m.proposal+=n_draft;
++                        m.reject+=n_rollback;
++                        if(ctx_tgt_seq_rm_type==COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft<=rs) ++m.rs;
++                        else ++m.over;
++                    }
++                    ++m.samples;
++                    m.sample_us+=b2310::us()-sampling13;
++                }
+                 slot.diag13.sample+=ps5lm13::us()-sampling13;
+                 if (!slot.spec_is_replay) slot.diag13.verify(n_draft,accepted.size()-1);
+                 const auto restore13=ps5lm13::us();
+@@ -7357,6 +7399,11 @@ private:
+             const auto rm13=ps5lm13::us();
+             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+             const auto dt13=ps5lm13::us()-rm13;
++            if (b2310::active()){
++                auto & m=b2310::work.draft;
++                if (fast13) m.rewind+=dt13;
++                m.commit(n_draft,n_accepted,b2310::us());
++            }
+             if(fast13) {
+                 slot.diag13.fast_us+=dt13;
+                 slot.diag13.rollback+=dt13;
