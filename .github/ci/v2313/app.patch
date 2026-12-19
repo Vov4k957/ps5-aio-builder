@@ -1,10 +1,11 @@
 diff --git a/ps5/app/screen_final.hpp b/ps5/app/screen_final.hpp
 --- a/ps5/app/screen_final.hpp
 +++ b/ps5/app/screen_final.hpp
-@@ -1,6 +1,11 @@
+@@ -1,6 +1,12 @@
  // SPDX-License-Identifier: GPL-3.0-or-later
  #pragma once
  #include "pool23.hpp"
++#include "stats.hpp"
 +#include <fcntl.h>
 +#include <unistd.h>
 +#include <cstdio>
@@ -13,7 +14,7 @@ diff --git a/ps5/app/screen_final.hpp b/ps5/app/screen_final.hpp
 
  namespace screen_final {
  // Admission budget, not a measured upper bound. Include a separate allowance
-@@ -14,27 +19,54 @@
+@@ -14,27 +20,73 @@
             v.free>=reserve+screen && v.largest>=(after?16*MiB:4*framebuffer) &&
             flex>=(after?8:16)*MiB;
  }
@@ -76,6 +77,25 @@ diff --git a/ps5/app/screen_final.hpp b/ps5/app/screen_final.hpp
 +    if(!::close(fd) && ok && !std::rename(tmp,path))return true;
 +    ::unlink(tmp);
 +    return false;
++}
++// The once-per-second metrics snapshot can lag both ends of a short request.
++// A task is immediate evidence. Do not retain a stale busy indication after
++// both the task and its response have gone away.
++inline const char *model_status(ps5lm::ServerState state,bool task,bool in_flight,bool fault){
++    using ps5lm::ServerState;
++    if(fault || state==ServerState::failed)return "Ошибка";
++    if(state==ServerState::no_model)return "Модель выгружена";
++    if(task || (state==ServerState::generating && in_flight))return "Генерация ответа";
++    if(state==ServerState::loading)return "Загрузка модели";
++    return "Готова к работе";
++}
++inline void memory_message(char (&text)[192],const pool23::View &m,const char *status,bool warn){
++    if(!m.valid || !m.complete){
++        std::snprintf(text,sizeof text,"PS5LM · Память недоступна\nСтатус — %s",status);
++        return;
++    }
++    std::snprintf(text,sizeof text,"PS5LM · Свободно %llu МБ%s\nСтатус — %s",
++        m.free/pool23::MiB,warn?" (критически мало)":"",status);
 +}
  struct Alerts {
      bool latched=false;
@@ -270,16 +290,34 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
      Display display;
      hui::gfx::Renderer renderer;
      hui::gfx::Font regular,semibold,headline,mono;
-@@ -971,7 +1019,7 @@
-         const std::string prefix=warn?"PS5LM · Критически мало памяти. ":"PS5LM · ";
-         notify((prefix+m.label()).c_str(),warn?"low":"memory");
+@@ -963,15 +1011,20 @@
+                 return sceKernelAvailableDirectMemorySize(a,b,PS5_KERNEL_DIRECT_ALIGNMENT,at,len);
+             });
+     };
+-    auto announce=[&](const pool23::View &m,int64_t now){
++    auto announce=[&](const pool23::View &m,int64_t now,ServerState state){
+         const bool warn=alerts.observe(m,now);
+-        if(!warn && !want_memory)return;
++        if(!want_memory){
++            if(warn)notify(("PS5LM · Критически мало памяти. "+m.label()).c_str(),"low");
++            return;
++        }
+         want_memory=false;
+-        if(!m.valid || !m.complete){notify("PS5LM · Свободная память недоступна","unknown");return;}
+-        const std::string prefix=warn?"PS5LM · Критически мало памяти. ":"PS5LM · ";
+-        notify((prefix+m.label()).c_str(),warn?"low":"memory");
++        const auto *status=screen_final::model_status(state,ps5lm13::stats().task.load()>=0,
++            ps5lm::heap_requests_in_flight()>0,g_server_rc.load()>=0 || ps5lm13::stats().failed.load());
++        char text[192];
++        screen_final::memory_message(text,m,status,warn);
++        notify(text,warn?"low":m.valid && m.complete?"memory":"unknown");
      };
 -    auto open_ui=[&](bool late){
 +    auto open_ui=[&](){
          if(ui_ok)return true;
          auto inspect2=[&](const char *stage,bool after){
              auto m=measure_final();
-@@ -980,13 +1028,10 @@
+@@ -980,13 +1033,10 @@
              const bool busy=ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0;
              const bool ok=screen_final::can_open(m,flex,busy,after);
              ps5lm13::log("screen_final %s late=%d valid=%d free_B=%llu largest_B=%llu flex_B=%zu busy=%d allowed=%d",
@@ -295,7 +333,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
          sample_ui13("before_display");
          bool opened=false;
          try {
-@@ -1000,13 +1045,13 @@
+@@ -1000,13 +1050,13 @@
                        load_font(renderer,"dejavu-sans-mono.huifont",&mono,&fonts.mono);
              }
          } catch(...) {ui_ok=false;}
@@ -311,7 +349,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
              return false;
          }
          fonts.pixel=fonts.mono;fonts.hand=fonts.regular;
-@@ -1014,36 +1059,7 @@
+@@ -1014,36 +1064,7 @@
          sample_ui13("fonts");
          return true;
      };
@@ -349,7 +387,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
      headless=!ui_ok;
      ps5lm::log_line("dashboard %s\n",ui_ok?"ready":"off");
      // What the screen and the dashboard took, apart from the GPU's own start-up.
-@@ -1069,7 +1085,7 @@
+@@ -1069,7 +1090,7 @@
      };
      // The splash at once, so a restart for a model is never a black screen.
      if (ui_ok) {
@@ -358,7 +396,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
          render();
          display.swap();
          sample_ui13("splash");
-@@ -1078,8 +1094,9 @@
+@@ -1078,8 +1099,9 @@
      // something on the TV, drawn by the system, from none of the app's memory.
      if (!headless) {
          sceSystemServiceHideSplashScreen();
@@ -366,11 +404,11 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
 -        notify("PS5LM · X — память, держите 5 секунд для меню","hint");
 +        if(menu2313)notify("PS5LM · Модель остановлена. X 5 с — запустить без меню","hint");
 +    } else if (!worker && !menu2313) {
-+        notify("PS5LM · X — память. X 5 с — остановить модель и открыть меню","hint");
++        notify("PS5LM · X — память и статус. X 5 с — остановить модель и открыть меню","hint");
      }
 
      // Fleet is a mutually exclusive startup mode, not another local model.
-@@ -1231,6 +1248,8 @@
+@@ -1231,6 +1253,8 @@
      Models models;
      models.settings = load_settings(g_files.settings.c_str());
      models.settings.config11=boot11;
@@ -379,7 +417,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
      models.settings.ctx_cap=boot11.number("-c",65536);
      models.settings.disk_cache=boot11.memory_only()?"off":"on";
      models.settings.disk_cache_mib=boot11.number("--cache-disk-mib",8192);
-@@ -1241,7 +1260,7 @@
+@@ -1241,7 +1265,7 @@
          if (!profile.publish(phase,s.sounds,s.tools,s.introspect,s.scratch_limit_gib,s.report_kernel_log))
              ps5lm::log_line("Could not export menu snapshot\n");
      };
@@ -388,7 +426,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
      stats.set_state(ServerState::loading);
      stats.set_phase("Opening the GPU and reading the packaged GGUF");
 
-@@ -1249,6 +1268,13 @@
+@@ -1249,6 +1273,13 @@
      // header, the model's start) while the screen keeps moving: the splash
      // for a moment, then Home, where the load shows.
      std::function<void()> boot = [&] {
@@ -402,7 +440,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
          for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
              ggml_backend_dev_t dev = ggml_backend_dev_get(i);
              size_t free = 0, total = 0;
-@@ -1271,14 +1297,10 @@
+@@ -1271,14 +1302,10 @@
          const auto & info = pkg.model;
          const auto & path = info.path;
          std::vector<std::string> args;
@@ -419,7 +457,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
              if (boot11.value("--spec-type")=="draft-dflash2" &&
                  (pkg.drafts.size()!=1 || info.arch!="qwen4exp" || info.n_embd!=2048)) {
                  notify("PS5LM: missing or ambiguous DFlash2 draft. Loading Qwen4 alone.");
-@@ -1328,7 +1350,7 @@
+@@ -1328,7 +1355,7 @@
                  commit11=false;
                  notify("PS5LM: could not configure the draft from the package.");
              }
@@ -428,7 +466,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                  int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
              model_part.model_label=base_name(path);
              model_part.model_arch=info.arch;
-@@ -1338,7 +1360,7 @@
+@@ -1338,7 +1365,7 @@
              model_part.kv_type=models.settings.kv_type;
              model_part.args=args;
              ps5lm::log_line("Menu package: %s (%zu part(s))\n",path.c_str(),pkg.parts.size());
@@ -437,7 +475,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
              notify("PS5LM: cannot prepare packaged GGUF parts");
          }
          // A projector this llama.cpp cannot read stops the server (#15); the
-@@ -1358,7 +1380,6 @@
+@@ -1358,7 +1385,6 @@
          if (!args.empty()) {
              setenv("LLAMA_INTROSPECT", models.settings.introspect ? "1" : "0", 1);
              models.settings.config11=profile.page();
@@ -445,7 +483,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
              models.start(path, args, stats, model_part);
          } else {
              stats.set_state(ServerState::no_model);
-@@ -1378,8 +1399,7 @@
+@@ -1378,15 +1404,14 @@
          int64_t next_boot_sample=0;
          while (!booted) {
              const int64_t now = hui::sys::monotonic_us();
@@ -455,7 +493,15 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
              if(want_memory || now>=next_boot_sample){
                  const auto v=measure_final();
                  next_boot_sample=now+1000000;
-@@ -1448,13 +1468,13 @@
+                 const auto &m=ps5lm13::memory();
+                 peak23.observe(v,{pool23::Bytes(bytes18),m.sync_reserved.load(),m.pf_reserved.load(),
+                     m.ckpt_read.load(),m.ckpt_write.load(),m.lattice.load(),m.draft_output.load(),m.draft_features.load()});
+-                pool23::publish(v);announce(v,now);
++                pool23::publish(v);announce(v,now,ServerState::loading);
+                 ps5lm13::log("pool_final boot complete=%d rc=%d free_B=%llu largest_B=%llu sampled_peak_B=%llu",
+                     int(v.complete),v.error,v.free,v.largest,peak23.used);
+             }
+@@ -1448,13 +1473,13 @@
          last = now;
 
          const size_t count = pad.read(samples);
@@ -476,7 +522,25 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
          const bool pad_active = pad_in.pressed != 0 || pad_in.nav != hui::Direction::none ||
                                  pad_in.stick_x != 0.0f || pad_in.stick_y != 0.0f;
          const UsbFrame usb = ui_ok ? usb_input.poll((uint64_t) now, dash.wants_text_input(), pad_active) : UsbFrame{};
-@@ -1697,7 +1717,7 @@
+@@ -1541,7 +1566,7 @@
+                     m23.ckpt_read.load(),m23.ckpt_write.load(),m23.lattice.load(),m23.draft_output.load(),m23.draft_features.load()};
+                 const bool high23=peak23.observe(poolView23,live23);
+                 pool23::publish(poolView23);
+-                announce(poolView23,now);
++                announce(poolView23,now,warned13?ServerState::failed:live.state);
+                 if(high23 || busy13!=active13 || (busy13 && now>=next_report13) ||
+                    (!poolView23.complete && (peak23.incomplete & (peak23.incomplete-1))==0)){
+                     ps5lm13::log("pool23 task=%d phase=%d complete=%d valid=%d rc=%d pool_B=%llu free_B=%llu largest_B=%llu ranges=%u probes=%u walk_us=%llu sampled_peak_B=%llu complete_count=%u partial_count=%u new_peak=%d",
+@@ -1552,7 +1577,7 @@
+                         task13,int(high23),live23.scratch,live23.sync,live23.prefetch,live23.read,live23.write,
+                         live23.lattice,live23.output,live23.features,m23.sync_too_big.load(),m23.pf_cap_skips.load());
+                 }
+-            }else {pool23::publish({});announce({},now);}
++            }else {pool23::publish({});announce({},now,ServerState::failed);}
+             if (serving || busy13 || active13 || fault13) {
+                 int64_t at13=0;
+                 size_t block13=0,flex13=0;
+@@ -1697,7 +1722,7 @@
          if (restart_at != 0 && n >= restart_at) {
              if(guarded2312 && (ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0 ||
                                live.state==ServerState::generating || live.state==ServerState::loading)){
@@ -485,7 +549,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                  guarded2312=false;
                  restart_at=0;
                  dash.set_busy("");
-@@ -1708,7 +1728,7 @@
+@@ -1708,7 +1733,7 @@
                  log_sink_flush(1000);
                  sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
                  // A successful LoadExec never returns.
@@ -494,7 +558,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                  guarded2312=false;
                  restart_at=0;
                  dash.set_busy("");
-@@ -1739,31 +1759,14 @@
+@@ -1739,31 +1764,14 @@
                      notify("PS5LM: menu settings could not be saved.");
                      dash.set_settings(was);
                  } else {
@@ -528,7 +592,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                      else notify("PS5LM · Нет отложенных изменений");
                  }
              } else {
-@@ -1773,8 +1776,8 @@
+@@ -1773,8 +1781,8 @@
                      dash.set_settings(was);
                      notify("PS5LM: menu settings could not be saved.");
                  }
@@ -539,7 +603,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                      clear_prompt_cache_dir();
                  }
                  if (was.ctx_cap != models.settings.ctx_cap || was.kv_type != models.settings.kv_type ||
-@@ -1878,21 +1881,17 @@
+@@ -1878,21 +1886,17 @@
                  std::thread(probe_memory, !models.running.empty()).detach();
              }
          }

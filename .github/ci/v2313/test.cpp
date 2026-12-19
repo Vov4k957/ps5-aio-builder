@@ -11,6 +11,39 @@
 #include <string>
 #include <vector>
 
+static void memory_status(){
+    using namespace screen_final;
+    using S=ps5lm::ServerState;
+    pool23::View m;
+    m.valid=m.complete=true;
+    m.total=2048*pool23::MiB;
+    m.free=1248*pool23::MiB;
+    auto message=[&](S state,bool task=false,bool in_flight=false,bool fault=false,bool warn=false){
+        char text[192];
+        memory_message(text,m,model_status(state,task,in_flight,fault),warn);
+        return std::string(text);
+    };
+    const std::string first="PS5LM · Свободно 1248 МБ\nСтатус — ";
+    assert(message(S::loading)==first+"Загрузка модели");
+    assert(message(S::ready)==first+"Готова к работе");
+    assert(message(S::generating,true,true)==first+"Генерация ответа");
+    assert(message(S::failed)==first+"Ошибка");
+    assert(message(S::no_model)==first+"Модель выгружена");
+    assert(message(S::ready,true)==first+"Генерация ответа");
+    assert(message(S::ready,false,true)==first+"Готова к работе");
+    assert(message(S::generating,false,true)==first+"Генерация ответа");
+    assert(message(S::generating)==first+"Готова к работе");
+    assert(message(S::generating,true,true,true)==first+"Ошибка");
+    m.free=9*pool23::MiB;
+    Alerts alerts;
+    assert(message(S::ready,true,true,false,alerts.observe(m,0))==
+        "PS5LM · Свободно 9 МБ (критически мало)\nСтатус — Генерация ответа");
+    assert(!alerts.observe(m,1000));
+    m.complete=false;
+    assert(message(S::failed)=="PS5LM · Память недоступна\nСтатус — Ошибка");
+    m.complete=true;m.valid=false;
+    assert(message(S::loading)=="PS5LM · Память недоступна\nСтатус — Загрузка модели");
+}
 static void controls(){
     using namespace screen_final;
     for(bool visible:{false,true}){
@@ -133,4 +166,4 @@ static void identity(){
     assert(!identify(parts,"record",mode,false,h,false,nullptr,&empty,"app0").ok);
     assert(!std::filesystem::exists("record"));
 }
-int main(){controls();menu();reasons();identity();}
+int main(){controls();memory_status();menu();reasons();identity();}
