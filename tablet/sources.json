@@ -1,0 +1,31 @@
+{
+  "base": "22089e2be17c78565b3a63f3d3a2285ff008f83e",
+  "fast": "15b26f883714420688b5da6268c64b6dee5de5de",
+  "tandem": "6fed0a4555e72f23c9bfa982aa5cbec24b5ed5df",
+  "server": "7907794b151962fe30ec3dbbf5ff8c2f04862f34",
+  "queue": "39d5660787680db22779d252f0504f93ea5c8249",
+  "cmake": "6fd4dfdda0b5caeeca18c6da92917af08e60d4cd",
+  "overlay": {
+    "CMakeLists.txt": "42596bb9425d1e342cbab0af90bb41d158eeb004",
+    "ggml-hexagon-fastrpc.cpp": "6468b122f7d0cb6c95df35786ea892b3545d13f9",
+    "htp-common.h": "1e39857a39556b7648be182aaff70f7d36044635",
+    "htp-kparams.cpp": "d0ea0dc3104d8fbc291aee77b9d84d879316dba7",
+    "htp-lower.cpp": "acedd41433ba22ed09e976bc288311af31bc2052",
+    "htp/CMakeLists.txt": "9903c430bd1f0f1698dc0dfff0c7056177f63031",
+    "htp/dsp-ctx.h": "3f897ad6074f86cf50276d6e7c43fada4945e90e",
+    "htp/entry.c": "b416fc36291e98358a698a4006b09bc420303435",
+    "htp/flash-attn-ops.c": "3b931e367fdb8048fc9cd7f1bc16a316c87a92c9",
+    "htp/ggml_htp.idl": "26ce6f6b754e343cd66583d32216c32c80771bac",
+    "htp/hmx-mm-w8a8-kernels.h": "d2e941c76e7804e120543ca9bf2c81b388372786",
+    "htp/htp-ctx.h": "b514f633e59a40265ec1306dd1af46d66f5d2f9c",
+    "htp/hvx-fa-kernels.h": "5b18f163c57e46eae44f4730fae8a59734f059fe",
+    "htp/hvx-mm-kernels-tiled.h": "d9da2768e12a2cd431764b37632a309ff1a60859",
+    "htp/matmul-hmx-w8a8.c": "767dbcae0c26637521523bdd91a78850de5ed466",
+    "htp/matmul-hvx.c": "b29117fbabed637f39069083187d404299759da6",
+    "htp/matmul-ops.c": "7eaac291ba9b9f7d93a765dd3df9158fa92027b2",
+    "htp/matmul-ops.h": "668e9c7ef446b9b706ea66007494031c9dc328b2",
+    "htp/unary-ops.c": "19680684d84e2760f29167ce75ac5958fa65f98f",
+    "htp/unary-ops.h": "207b6dce6b39085f1e1710b8d5858009dd5b3a67"
+  },
+  "driver": "224e3e432b914cd1265cebcc2cd58d99f72db4e5"
+}

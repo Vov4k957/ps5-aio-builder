@@ -1,0 +1,67 @@
+name: Tablet Hexagon v79
+on:
+  push:
+    branches: [tablet/hexagon-v1]
+    paths:
+      - 'tablet/**'
+      - '.github/workflows/tablet-hexagon.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: tablet
+      - run: bash tablet/test.sh
+
+  android:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [queue, fastrpc]
+    name: Android v79 / ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    container: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout tablet changes
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: tablet
+      - name: Checkout b13494
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 22089e2be17c78565b3a63f3d3a2285ff008f83e
+          path: upstream
+          persist-credentials: false
+      - name: Checkout the matching FastRPC sources
+        if: matrix.mode == 'fastrpc'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: kantv-linux/ggml-hexagon
+          ref: 15b26f883714420688b5da6268c64b6dee5de5de
+          path: donor
+          sparse-checkout: ggml/src/ggml-hexagon
+          persist-credentials: false
+      - name: Build ARM64 and v79, verify ELF dependencies, package
+        run: bash tablet/build.sh "${{ matrix.mode }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hex-v79-b13494-${{ matrix.mode }}
+          path: out/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
