@@ -1,0 +1,295 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -47,7 +47,7 @@
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V23.13 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V23.14 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/src/ps5lm-upload2314.hpp b/src/ps5lm-upload2314.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/ps5lm-upload2314.hpp
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "ggml-backend.h"
++#include "ps5lm-v13.h"
++#include <algorithm>
++#include <cstddef>
++#include <new>
++
++// Per load_all_data call. No shared cursor between target and draft.
++// Only the unaligned, non-mapped async path can opt in to 2 x 2 MiB.
++namespace upload2314 {
++using ps5lm13::U;
++constexpr size_t mib = 1024 * 1024;
++struct Ring {
++    struct Slot {
++        ggml_backend_buffer_t buffer = nullptr;
++        ggml_backend_event_t event = nullptr;
++        void * ptr = nullptr;
++    };
++    Slot slots[4]{};
++    ggml_backend_t backend = nullptr;
++    size_t count = 0, capacity = 0;
++    bool unrecorded = false, retried = false, pinned = true;
++    const char * reason = "none";
++    const U started = ps5lm13::us();
++    U chunks = 0, bytes = 0, wait_us = 0, read_us = 0, submit_us = 0, synth_us = 0;
++    U sampled = 0, min_block = 0;
++
++    Ring() = default;
++    Ring(const Ring &) = delete;
++    Ring & operator=(const Ring &) = delete;
++    ~Ring() { release(); }
++
++    void sample() {
++        // Reuse the app's asynchronous memory samples. No extra heap queries.
++        const auto & s = ps5lm13::stats();
++        const U at = s.sampled.load(std::memory_order_relaxed);
++        if (at >= started && at > sampled) {
++            const U block = s.largest.load(std::memory_order_relaxed);
++            min_block = sampled ? std::min(min_block, block) : block;
++            sampled = at;
++        }
++    }
++
++    void release() {
++        // An exception between submission and event recording leaves no
++        // fence for that slot. Drain the backend before touching any buffer.
++        if (backend && unrecorded) ggml_backend_synchronize(backend);
++        for (auto & slot : slots) {
++            if (slot.event) {
++                if (backend) ggml_backend_event_synchronize(slot.event);
++                ggml_backend_event_free(slot.event);
++                slot.event = nullptr;
++            }
++        }
++        for (auto & slot : slots) {
++            if (slot.buffer) ggml_backend_buffer_free(slot.buffer);
++            slot = {};
++        }
++        if (backend) ggml_backend_free(backend);
++        backend = nullptr;
++        unrecorded = false;
++        count = capacity = 0;
++    }
++
++    bool allocate(ggml_backend_dev_t dev, ggml_backend_buffer_type_t host,
++                  size_t n, size_t size, bool require_pinned) {
++        count = n;
++        capacity = size;
++        pinned = true;
++        for (size_t i = 0; i < count; ++i) {
++            Slot & s = slots[i];
++            s.buffer = ggml_backend_buft_alloc_buffer(host, size);
++            if (!s.buffer || ggml_backend_buffer_get_size(s.buffer) < size) {
++                reason = "buffer";
++                return false;
++            }
++            // Vulkan can transparently return an ordinary CPU allocation.
++            if (ggml_backend_buffer_get_type(s.buffer) != host) {
++                pinned = false;
++                if (require_pinned) { reason = "unpinned"; return false; }
++            }
++            s.ptr = ggml_backend_buffer_get_base(s.buffer);
++            if (!s.ptr) { reason = "address"; return false; }
++            s.event = ggml_backend_event_new(dev);
++            if (!s.event) { reason = "event"; return false; }
++        }
++        backend = ggml_backend_dev_init(dev, nullptr);
++        if (!backend) { reason = "backend"; return false; }
++        return true;
++    }
++
++    ggml_backend_t open(ggml_backend_dev_t dev, ggml_backend_buffer_type_t host,
++                        bool wide, size_t alignment, size_t legacy_size) {
++        if (wide && alignment == 1) {
++            try {
++                if (allocate(dev, host, 2, 2*mib, true)) return backend;
++            } catch (const std::bad_alloc &) {
++                reason = "bad_alloc";
++            }
++            // No transfer has been issued. Discard the partial set first.
++            release();
++            retried = true;
++            ps5lm13::log("upload2314 retry=4x1 reason=%s", reason);
++        }
++        if (!allocate(dev, host, 4, legacy_size, false)) {
++            release();
++            ps5lm13::log("upload2314 fallback=sync reason=%s", reason);
++        }
++        return backend;
++    }
++
++    void send(size_t index, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++        const U start = ps5lm13::us();
++        unrecorded = true;
++        ggml_backend_tensor_set_async(backend, tensor, data, offset, size);
++        ggml_backend_event_record(slots[index].event, backend);
++        unrecorded = false;
++        submit_us += ps5lm13::us() - start;
++        ++chunks;
++        bytes += size;
++        sample();
++    }
++
++    void finish(bool wide, bool mapped, bool check, size_t alignment, size_t tensors) {
++        const auto n = count, size = capacity;
++        const char * mode = mapped ? "mmap" : check ? "check" : !backend ? "sync" :
++                           alignment != 1 ? "direct" : n == 2 ? "2x2" : "4x1";
++        const U drain = ps5lm13::us();
++        release();
++        const U done = ps5lm13::us();
++        sample();
++        ps5lm13::log("upload2314 requested=%s actual=%s buffers=%zu chunk_B=%zu pinned=%d retry=%d reason=%s tensors=%zu chunks=%llu bytes=%llu wait_us=%llu read_us=%llu submit_us=%llu synth_us=%llu drain_us=%llu wall_us=%llu sampled_min_block_MiB=%lld",
++            wide ? "2x2" : "4x1", mode, n, size, n ? int(pinned) : -1, int(retried), reason,
++            tensors, chunks, bytes, wait_us, read_us, submit_us, synth_us, done-drain, done-started,
++            sampled ? static_cast<long long>(min_block) : -1LL);
++    }
++};
++} // namespace upload2314
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1,4 +1,5 @@
+ #include "ps5lm-v22.h"
++#include "ps5lm-upload2314.hpp"
+ #include "llama-model-loader.h"
+ 
+ #include "ggml-alloc.h"
+@@ -1923,21 +1924,15 @@
+ 
+     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+ 
+-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
+-    // NVMe raid configurations might require more / larger buffers.
+-    constexpr size_t n_buffers = 4;
+-
++    const bool wide2314 = ps5lm22::is("PS5LM_LOAD_BUFFERS", "2x2");
++    upload2314::Ring ring;
+     size_t alignment = 1;
+     for (const auto & file : files) {
+         alignment = std::max(file->read_alignment(), alignment);
+     }
+ 
+-    // Buffer size: balance between memory usage and I/O efficiency
+-    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
+-
+-    std::vector<ggml_backend_buffer_t> host_buffers;
+-    std::vector<ggml_backend_event_t> events;
+-    std::vector<void *> host_ptrs;
++    const size_t max_alignment = alignment;
++    const size_t legacy_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
+     size_t buffer_idx = 0; // buffer to use for async loads
+     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
+         if (use_mmap || check_tensors) {
+@@ -1980,37 +1975,7 @@
+             return nullptr;
+         }
+ 
+-        // If the backend is supported, create pinned memory buffers and events for synchronisation.
+-        for (size_t idx = 0; idx < n_buffers; ++idx) {
+-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+-
+-            if (!buf) {
+-                LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
+-                    ggml_backend_dev_name(dev));
+-                return nullptr;
+-            }
+-
+-            host_buffers.emplace_back(buf);
+-            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
+-
+-            auto * event = ggml_backend_event_new(dev);
+-            if (!event) {
+-                LLAMA_LOG_DEBUG("%s: failed to create event for async uploads for device %s\n", func,
+-                    ggml_backend_dev_name(dev));
+-                return nullptr;
+-            }
+-
+-            events.emplace_back(event);
+-        }
+-
+-        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+-        if (!backend) {
+-            LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
+-                ggml_backend_dev_name(dev));
+-            return nullptr;
+-        }
+-
+-        return backend;
++        return ring.open(dev, host_buft, wide2314, max_alignment, legacy_size);
+     }(__func__);
+ 
+     if (upload_backend) {
+@@ -2137,16 +2102,20 @@
+                     size_t data_read = 0;  // Actual tensor data copied (excluding padding)
+ 
+                     while (bytes_read < read_end - read_start) {
+-                        size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
++                        size_t read_size = std::min<size_t>(ring.capacity, read_end - read_start - bytes_read);
+ 
+                         // Align the destination pointer within the pinned buffer
+-                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
++                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(ring.slots[buffer_idx].ptr) + alignment - 1) & ~(alignment - 1);
+ 
+                         // Wait for previous upload to complete before reusing buffer
+-                        ggml_backend_event_synchronize(events[buffer_idx]);
++                        const auto wait_begin = ps5lm13::us();
++                        ggml_backend_event_synchronize(ring.slots[buffer_idx].event);
++                        const auto read_begin = ps5lm13::us();
++                        ring.wait_us += read_begin - wait_begin;
+ 
+                         // Read aligned chunk from file
+                         file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
++                        ring.read_us += ps5lm13::us() - read_begin;
+ 
+                         // Calculate actual data portion (excluding alignment padding)
+                         uintptr_t ptr_data = ptr_dest_aligned;
+@@ -2164,15 +2133,13 @@
+                         }
+ 
+                         // Async upload actual data to GPU
+-                        ggml_backend_tensor_set_async(upload_backend, cur,
+-                                                      reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
++                        ring.send(buffer_idx, cur, reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+ 
+                         data_read += data_to_copy;
+                         bytes_read += read_size;
+ 
+                         ++buffer_idx;
+-                        buffer_idx %= n_buffers;
++                        buffer_idx %= ring.count;
+                     }
+                 } else {
+                     // with direct IO read the aligned range around the tensor and use the data inside it, so no bounce buffer is needed
+@@ -2345,20 +2312,13 @@
+         }
+         aligned_tmp.clear();
+         aligned_tmp.shrink_to_fit();
++        ring.synth_us = static_cast<ps5lm13::U>(ggml_time_us() - t_synth0);
+         LLAMA_LOG_INFO("%s: built %zu synthetic tensors (%.1f MiB) in %.0f ms (%zu threads)\n",
+             __func__, ctx_synth_indices.size(), total_synth_bytes / 1048576.0,
+             (ggml_time_us() - t_synth0) / 1000.0, n_workers);
+     }
+ 
+-    // free temporary resources used for async uploads
+-    for (auto * event : events) {
+-        ggml_backend_event_synchronize(event);
+-        ggml_backend_event_free(event);
+-    }
+-    for (auto * buf : host_buffers) {
+-        ggml_backend_buffer_free(buf);
+-    }
+-    ggml_backend_free(upload_backend);
++    ring.finish(wide2314, use_mmap, check_tensors, max_alignment, tensors.size());
+ #ifdef __PROSPERO__
+     if (ps5_heap_trim) {
+         ps5_heap_trim();

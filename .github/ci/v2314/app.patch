@@ -1,0 +1,65 @@
+diff --git a/ps5/app/profile11.hpp b/ps5/app/profile11.hpp
+--- a/ps5/app/profile11.hpp
++++ b/ps5/app/profile11.hpp
+@@ -80,6 +80,7 @@
+     ,{ "Вытеснение пар","PS5LM_PAIR_FINAL","base probe value",env }
+     ,{ "Измерения v23","PS5LM_MEASURE_FINAL","base off sync",env }
+     ,{ "Проверка строк Vulkan","PS5LM_ROWS_FINAL","base probe",env }
++    ,{ "Буферы загрузки","PS5LM_LOAD_BUFFERS","2x2 4x1",env }
+ };
+ inline constexpr int count=sizeof(entries)/sizeof(*entries);
+ struct Page {
+diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
+--- a/ps5/app/profile11.inc
++++ b/ps5/app/profile11.inc
+@@ -20,9 +20,9 @@
+     return j;
+ }
+ static Map upgrade22(Map m) {
+-    // Only complete V21 and V22/V23.1 menus are eligible.
++    // Only migrate complete, known schemas. Appended keys never shift existing rows.
+     const int old=int(m.size());
+-    if (old==30 || old==39 || old==40 || old==48 || old==59) {
++    if (old==30 || old==39 || old==40 || old==48 || old==59 || old==64) {
+         for(int i=0;i<old;i++) if(!m.count(entries[i].key)) return m;
+         for(int i=old;i<count;i++){
+             const std::string opts=entries[i].choices;
+@@ -143,6 +143,13 @@
+                 auto good=upgrade22(j.at("confirmed").get<Map>());
+                 if(valid_menu(good)) { confirmed=good; has_confirmed=true; }
+                 else { recovered=true; reason18=conflict18(good); }
++                // Pre-23.14 profiles used 4x1. Feed the first 2x2 launch through
++                // the same one-shot trial as an explicit menu change. A preview
++                // must not write or consume state, or overwrite an existing edit.
++                if (has_confirmed && j.at("confirmed").size()<size_t(count)) {
++                    confirmed.at("PS5LM_LOAD_BUFFERS")="4x1";
++                    if (!j.contains("pending")) j["pending"]=good;
++                }
+                 if (has_confirmed && j.contains("pending")) {
+                     auto candidate=upgrade22(j.at("pending").get<Map>());
+                     // A dashboard cannot confirm or consume a model trial.
+@@ -166,9 +173,11 @@
+ bool Profile::prepare_first_draft() {
+     // A new install has no previous working menu. Keep the same settings
+     // without a draft as the recovery profile until the first Ready.
+-    if (has_confirmed || active.at("--spec-type")!="draft-dflash2") return true;
++    if (has_confirmed) return true;
+     auto fallback=active;
+-    fallback["--spec-type"]="none";
++    if (active.at("--spec-type")=="draft-dflash2") fallback["--spec-type"]="none";
++    fallback.at("PS5LM_LOAD_BUFFERS")="4x1";
++    if (fallback==active) return true;
+     if (!state(root,fallback,fallback)) return false;
+     confirmed=fallback;
+     trial=true;
+diff --git a/ps5/app/groups.inc b/ps5/app/groups.inc
+--- a/ps5/app/groups.inc
++++ b/ps5/app/groups.inc
+@@ -16,6 +16,7 @@
+     {Setting::auto_load,"Запуск и интерфейс","Экран, проверка файлов и загрузка модели",0,true},
+     option2(0,"PS5LM_HEADLESS","Выкл. — старт в меню без модели. X 5 с переключает режим."),
+     option2(0,"PS5LM_FILE_CHECK","Быстрый — по метке PKG. Полный — читать все веса при запуске."),
++    option2(0,"PS5LM_LOAD_BUFFERS","Передача весов при запуске. Всего 4 МиБ. Штатный вариант — 4 по 1 МиБ."),
+     {Setting::sounds,"Звуки","Звуки навигации и подтверждений на телевизоре.",0,false},
+     option2(0,"--mmproj","Подключать модуль изображений, если он есть в пакете."),
+     option2(0,"-fit","Автоподбор загрузки под доступную память."),
