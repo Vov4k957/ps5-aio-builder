@@ -1,0 +1,561 @@
+diff --git a/tools/server/ps5lm-identity232.hpp b/tools/server/ps5lm-identity232.hpp
+--- a/tools/server/ps5lm-identity232.hpp
++++ b/tools/server/ps5lm-identity232.hpp
+@@ -29,7 +29,7 @@
+ static_assert(sizeof(Row)==11*sizeof(U) && sizeof(Header)==5*sizeof(U),"unexpected layout");
+ struct Result {
+     bool ok=false, stored=false, trusted=true;
+-    bool parallel2311=false;
++    bool parallel2311=false, marked=false, sealed=false;
+     U reused=0, hashed=0, bytes=0, meta_us=0, hash_us=0;
+     const char* reason="cold";
+ };
+@@ -87,22 +87,51 @@
+     }else if(report)report(r,stage,"ok",0);
+     return true;
+ }
+-template<class H> U check(const Header&head,const std::vector<Row>&v){
+-    H h;h.update(&head,4*sizeof(U));h.update(v.data(),v.size()*sizeof(Row));return h.checksum();
+-}
+-template<class H> bool load(const std::string&path,U mode,std::vector<Row>&v){
++// A marker is generated only in the final, read-only package. The legacy
++// metadata cache is never accepted as evidence for a marked installation.
++constexpr U sealed_schema=0x5053354841534813ull;
++inline std::string marker(const std::string&root){
++    if(root.empty())return {};
++    auto f=std::fopen((root+"/ps5lm-pack.id").c_str(),"rb");
++    if(!f)return {};
++    char id[41];
++    const bool ok=std::fread(id,1,sizeof id,f)==sizeof id && std::fgetc(f)==EOF &&
++        !std::ferror(f) && !std::memcmp(id,"PS5LM13\n",8) && id[40]=='\n';
++    if(std::fclose(f) || !ok)return {};
++    for(int i=8;i<40;++i)
++        if(!(id[i]>='0' && id[i]<='9') && !(id[i]>='a' && id[i]<='f'))return {};
++    return std::string(id+8,32);
++}
++inline bool member(const Part&p,const std::string&root){
++    const std::string dir=root+"/models/";
++    if(p.path.compare(0,dir.size(),dir) || p.path.size()<=dir.size() ||
++       p.path.find('/',dir.size())!=std::string::npos)return false;
++    const auto name=p.path.substr(dir.size());
++    return name!="." && name!=".." && name.find('\\')==std::string::npos;
++}
++template<class H> U check(const Header&head,const std::vector<Row>&v,const std::string&id={}){
++    H h;h.update(&head,4*sizeof(U));
++    if(!id.empty())h.update(id.data(),id.size());
++    h.update(v.data(),v.size()*sizeof(Row));return h.checksum();
++}
++template<class H> bool load(const std::string&path,U mode,std::vector<Row>&v,const std::string&id={}){
+     auto f=std::fopen(path.c_str(),"rb");if(!f)return false;
+     Header h{};
+-    bool ok=std::fread(&h,sizeof h,1,f)==1 && h.version==schema && h.mode==mode &&
++    bool ok=std::fread(&h,sizeof h,1,f)==1 && h.version==(id.empty()?schema:sealed_schema) && h.mode==mode &&
+         h.key_version==composite && h.count && h.count<=limit;
++    if(ok && !id.empty()){
++        char stored[32];
++        ok=id.size()==sizeof stored && std::fread(stored,1,sizeof stored,f)==sizeof stored &&
++           !std::memcmp(stored,id.data(),sizeof stored);
++    }
+     if(ok){
+         v.resize(size_t(h.count));
+         ok=std::fread(v.data(),sizeof(Row),v.size(),f)==v.size() &&
+-            std::fgetc(f)==EOF && !std::ferror(f) && check<H>(h,v)==h.check;
++            std::fgetc(f)==EOF && !std::ferror(f) && check<H>(h,v,id)==h.check;
+         U last=0;
+         for(size_t i=0;i<v.size();++i){
+             const auto&r=v[i];
+-            if(!reliable(r)||!clock_ok(r)||!r.bytes||r.role<1||r.role>4||r.role<=last||
++            if((id.empty() && (!reliable(r)||!clock_ok(r)))||!r.bytes||r.role<1||r.role>4||r.role<=last||
+                (!i && r.role!=1)||((r.role==1||r.role==2)?r.index!=i:r.index!=0))ok=false;
+             // Additional shards are numbered in on-disk order.
+             last=r.role==2?1:r.role;
+@@ -112,18 +141,34 @@
+     if(!ok)v.clear();
+     return ok;
+ }
+-template<class H> bool save(const std::string&path,U mode,const std::vector<Row>&v){
+-    Header h{schema,mode,composite,U(v.size()),0};h.check=check<H>(h,v);
++template<class H> bool save(const std::string&path,U mode,const std::vector<Row>&v,const std::string&id={}){
++    Header h{id.empty()?schema:sealed_schema,mode,composite,U(v.size()),0};h.check=check<H>(h,v,id);
+     const auto temp=path+".tmp";
+     auto f=std::fopen(temp.c_str(),"wb");if(!f)return false;
+     bool ok=std::fwrite(&h,sizeof h,1,f)==1 &&
++        (id.empty() || std::fwrite(id.data(),1,id.size(),f)==id.size()) &&
+         std::fwrite(v.data(),sizeof(Row),v.size(),f)==v.size() && std::fflush(f)==0;
+     if(std::fclose(f)!=0)ok=false;
+     std::vector<Row> verify;
+-    if(ok && load<H>(temp,mode,verify) && v.size()==verify.size() &&
++    if(ok && load<H>(temp,mode,verify,id) && v.size()==verify.size() &&
+        !std::memcmp(v.data(),verify.data(),sizeof(Row)*v.size()) &&
+        !std::rename(temp.c_str(),path.c_str()))return true;
+     std::remove(temp.c_str());return false;
++}
++// Check before spawning the two large readers. identify() independently
++// reopens the record and validates every selected member before any reuse.
++template<class H> bool cached(const std::string&root,const std::string&path,U mode){
++    const auto id=marker(root);
++    std::vector<Row> rows;
++    return !id.empty() && load<H>(path,mode,rows,id);
++}
++inline bool matches(const std::vector<Row>&a,const std::vector<Row>&b){
++    if(a.size()!=b.size())return false;
++    for(size_t i=0;i<a.size();++i){
++        const auto &x=a[i],&y=b[i];
++        if(x.role!=y.role || x.index!=y.index || x.path!=y.path || x.bytes!=y.bytes)return false;
++    }
++    return true;
+ }
+ // Sequential is the conservative console default. The bounded two-block
+ // path is for paired timing with identical hash order, including the tail.
+@@ -227,28 +272,37 @@
+     }
+ };
+ template<class H> Result identify(const std::vector<Part>&parts,const std::string&path,
+-                                 U mode,bool full,H&combined,bool overlap=false,Report report=nullptr,Early<H>*early=nullptr){
++                                 U mode,bool full,H&combined,bool overlap=false,Report report=nullptr,Early<H>*early=nullptr,
++                                 const std::string&root={}){
+     Result s;
+     if(parts.empty()||parts.size()>limit)return s;
+     auto t=clock_us();
++    const bool packaged=!root.empty();
++    const auto id=marker(root);
++    s.marked=!id.empty() && std::all_of(parts.begin(),parts.end(),[&](const Part&p){return member(p,root);});
+     std::vector<Row> old,now(parts.size());
+     for(size_t i=0;i<now.size();i++){
+         if(!inspect<H>(parts[i],now[i],report,false)){s.reason="stat";std::remove(path.c_str());return s;}
+         if(!reliable(now[i]) || !clock_ok(now[i]))s.trusted=false;
+     }
+-    if(!s.trusted)std::remove(path.c_str());
+-    const bool hit=s.trusted && !full && load<H>(path,mode,old);
+-    s.reason=!s.trusted?"metadata":full?"full":hit?"reuse":"cold";
++    const bool hit=!packaged && s.trusted && !full && load<H>(path,mode,old);
++    s.sealed=s.marked && !full && load<H>(path,mode,old,id) && matches(now,old);
++    if(packaged && !s.sealed){
++        // A failed Full verification must not leave a reusable old record.
++        if(std::remove(path.c_str()) && errno!=ENOENT){s.reason="invalidate";return s;}
++    }else if(!packaged && !s.trusted)std::remove(path.c_str());
++    s.reason=full?"full":s.sealed?"package_hit":packaged?(s.marked?"package_miss":"unmarked"):
++        !s.trusted?"metadata":hit?"reuse":"cold";
+     s.meta_us=clock_us()-t;t=clock_us();
+-    const bool warmed=early && !full && !s.trusted && early->take(parts,now);
++    const bool warmed=early && !s.sealed && !full && !s.trusted && early->take(parts,now);
+     if(early && !warmed)early->join();
+-    if(!full && !s.trusted && (warmed || pair2311<H>(parts,now))){
++    if(!s.sealed && !full && !s.trusted && (warmed || pair2311<H>(parts,now))){
+         s.parallel2311=true;s.hashed=2;s.bytes=now[0].bytes+now[1].bytes;
+     }
+     for(size_t i=0;i<now.size();++i){
+         if(i<2 && s.parallel2311)continue;
+         auto&r=now[i];
+-        if(hit && i<old.size() && same(r,old[i])){
++        if(s.sealed || (hit && i<old.size() && same(r,old[i]))){
+             r.hash=old[i].hash;++s.reused;continue;
+         }
+         if(hit){
+@@ -270,6 +324,9 @@
+             if(report)report(again,"after","changed",0);
+             s.reason="changed_during_read";std::remove(path.c_str());return s;}
+     }
++    if(packaged && id!=marker(root)){
++        s.reason="package_changed";std::remove(path.c_str());return s;
++    }
+     s.meta_us+=clock_us()-t;
+     const U pre[]={composite,mode,U(now.size())};
+     combined.update(pre,sizeof pre);
+@@ -278,7 +335,11 @@
+         combined.update(token,sizeof token);
+     }
+     s.ok=true;
+-    if(s.trusted){
++    if(packaged){
++        if(s.marked && !(s.stored=s.sealed || save<H>(path,mode,now,id))){
++            s.reason="publish";std::remove(path.c_str());
++        }
++    }else if(s.trusted){
+         if(!s.hashed && old.size()==now.size())s.stored=true;
+         else if(!(s.stored=save<H>(path,mode,now))){
+             s.reason="publish";std::remove(path.c_str());
+diff --git a/ggml/include/ps5lm-live2312.h b/ggml/include/ps5lm-live2312.h
+--- a/ggml/include/ps5lm-live2312.h
++++ b/ggml/include/ps5lm-live2312.h
+@@ -1,66 +1,16 @@
+-// SPDX-License-Identifier: MIT
+ #pragma once
+ #include <atomic>
+ #include <cstdint>
+-#include <string>
+-
+-// A single menu writer, multiple HTTP readers. One acquire at request
+-// admission, no environment mutation, locking or polling while decoding.
+-namespace live2312 {
+-using Word=uint64_t;
+-inline std::atomic<Word> current{0};
+-inline std::atomic<int> capacity{0},minimum{0};
+-inline uint32_t rev(Word w){return uint32_t(w>>32);}
+-inline unsigned seed(Word w){return unsigned(w&0x3ffffu);}
+-inline unsigned minp(Word w){return unsigned(w>>18)&3u;}
+-inline unsigned depth(Word w){return unsigned(w>>20)&7u;}
+-inline unsigned limit(Word w){return w&(1u<<23)?depth(w):0;}
+-// Consumer evidence belongs to one revision. Finishing an old request
+-// cannot confirm a newly selected value (including A -> B -> A).
+-struct Evidence {
+-    std::atomic<Word> data{0};
+-    void set(Word w,int result){
+-        Word old=data.load();
+-        while(rev(old)<=rev(w) && !data.compare_exchange_weak(old,(Word(rev(w))<<32)|unsigned(result+2))){}
++namespace restart2313 {
++// The parser may retain NONE alongside the one configured mechanism.
++template<class Types,class T> bool single(const Types&types,T none,T expected){
++    bool found=false;
++    for(const auto type:types){
++        if(type==none)continue;
++        if(type!=expected || found)return false;
++        found=true;
+     }
+-    int get(Word w)const{
+-        const auto actual=data.load();
+-        return !w || rev(actual)!=rev(w)?-2:int(actual&3)-2;
+-    }
+-};
+-inline Evidence rng,filter,draft;
+-inline bool sampleKey(const std::string&k){return k=="PS5LM_SEED" || k=="PS5LM_MINP";}
+-template<class Map> Word encode(const Map&m,uint32_t r,bool dynamic){
+-    const auto &s=m.at("PS5LM_SEED"),&p=m.at("PS5LM_MINP"),&n=m.at("--spec-draft-n-max");
+-    const unsigned a=s=="random"?0:s=="42"?42:s=="109"?109:s=="170121"?170121:s=="170122"?170122:1;
+-    const unsigned b=p=="default"?0:p=="0"?1:p=="0.05"?2:3;
+-    if(!r || a==1 || b==3 || n.size()!=1 || n[0]<'1'||n[0]>'7')return 0;
+-    return (Word(r)<<32)|a|(b<<18)|(unsigned(n[0]-'0')<<20)|(unsigned(dynamic)<<23);
+-}
+-template<class Map> Word prepare(const Map&active,const Map&next){
+-    Word w=current.load();
+-    if(!w || rev(w)==UINT32_MAX || active.size()!=next.size() ||
+-       encode(active,rev(w),limit(w)!=0)!=w)return 0;
+-    bool dynamic=limit(w)!=0,changed=false;
+-    for(const auto &kv:next){
+-        auto i=active.find(kv.first);
+-        if(i==active.end())return 0;
+-        if(i->second==kv.second)continue;
+-        changed=true;
+-        if(sampleKey(kv.first))continue;
+-        if(kv.first!="--spec-draft-n-max" || next.at("--spec-type")!="draft-dflash2" ||
+-           next.at("-np")!="1" || next.at("PS5LM_REPEAT2")!="off")return 0;
+-        dynamic=true;
+-    }
+-    if(!changed)return 0;
+-    const Word out=encode(next,rev(w)+1,dynamic);
+-    if(dynamic && (int(depth(out))>capacity.load() || int(depth(out))<minimum.load()))return 0;
+-    return out;
+-}
+-template<class Sampling> void apply(Word w,Sampling &s){
+-    // random/default preserve the client's own request, just like cold boot.
+-    if(seed(w))s.seed=seed(w);
+-    if(minp(w))s.min_p=minp(w)==1?0.0f:0.05f;
++    return found;
+ }
+ // Hold a ticket until the response has been destroyed, including streaming.
+ // Atomic exclusion closes the gap between the idle check and LoadExec.
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -47,7 +47,7 @@
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V23.12 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V23.13 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/common/speculative.h b/common/speculative.h
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -79,7 +79,6 @@
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
+-    int limit2312=0;
+     int *read2312=nullptr;
+ };
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1615,8 +1615,7 @@
+
+             const int32_t n = (int32_t) dp.pos0;
+
+-            const int32_t n_draft = dp.limit2312>0 && dp.limit2312>=params.n_min ?
+-                std::min(dp.limit2312,params.n_max) : params.n_max;
++            const int32_t n_draft = params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -184,7 +184,7 @@
+     bool bench_trace2=false;
+     uint64_t session15 = 0; // optional run-local hash, never logged
+     int retry13 = -1;
+-    uint64_t entered2311=0,routed2311=0,menu2312=0;
++    uint64_t entered2311=0,routed2311=0;
+     uint64_t queued13 = 0; // monotonic, preserved across deferral
+
+     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
+@@ -347,7 +347,6 @@
+         copy.id        = id_child;
+         copy.id_parent = id_parent;
+         copy.role17 = role17;
+-        copy.menu2312=menu2312;
+         copy.session15 = session15;
+         copy.params    = params;
+         copy.type      = type;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -591,7 +591,7 @@
+ struct server_slot {
+     int id;
+     ps5lm13::Window diag13;
+-    int observed2312=0;
++    int observed2312=0, wanted2313=0;
+     ps5lm15::Request perf15;
+     ps5lm13::HintTrial trial14;
+     ps5lm22::Output output22;
+@@ -1150,17 +1150,22 @@
+                     if(task->entered2311 && task->entered2311<=task->queued13 &&
+                        task->queued13<=task->routed2311 && task->routed2311<=perf15.started){
+                         using U2311=ps5lm13::U;
++                        if(perf15.first && task->role17==ps5lm17::Role::chat){
++                            static std::atomic<bool> first2313{true};
++                            if(first2313.exchange(false))
++                                ps5lm13::log("first2313 task=%d first_us=%llu prefill_us=%llu",
++                                    task->id,U2311(perf15.first-task->entered2311),U2311(perf15.first-perf15.started));
++                        }
+                         ps5lm13::log("timing2311 task=%d prepare_us=%llu queue_us=%llu route_us=%llu prefill_us=%llu first_us=%llu total_us=%llu own_wait_us=%llu previous_wait_us=%llu other_wait_us=%llu",
+                             task->id,U2311(task->queued13-task->entered2311),U2311(task->routed2311-task->queued13),
+                             U2311(perf15.started-task->routed2311),perf15.first?perf15.first-perf15.started:0ULL,
+                             perf15.first?perf15.first-task->entered2311:0ULL,U2311(ps5lm13::us()-task->entered2311),
+                             perf15.own2311,perf15.previous2311,perf15.wait_us-perf15.own2311-perf15.previous2311);
+                     }
+-                    if(task->menu2312 && task->role17==ps5lm17::Role::chat && live2312::capacity.load()>0){
+-                        const int wanted=int(live2312::depth(task->menu2312));
+-                        live2312::draft.set(task->menu2312,observed2312?int(observed2312==wanted):-1);
++                    if(task->role17==ps5lm17::Role::chat && wanted2313>0){
++                        const int wanted=wanted2313;
+                         ps5lm13::log("depth2312 task=%d rev=%u wanted=%d observed=%d depth_ok=%d",
+-                            task->id,live2312::rev(task->menu2312),wanted,observed2312,
++                            task->id,1u,wanted,observed2312,
+                             observed2312?int(observed2312==wanted):-1);
+                     }
+                     perf15.finish(task->id,task->queued13,aborted13);
+@@ -1829,8 +1834,6 @@
+
+         params_base = params;
+         package22=0;
+-        live2312::capacity=0;
+-        live2312::rng.data=0;live2312::filter.data=0;live2312::draft.data=0;
+         if (params_base.n_ctx_checkpoints > 16) {
+             params_base.n_ctx_checkpoints = 16;
+         }
+@@ -1854,7 +1857,8 @@
+            params_base.model.path.substr(0,params_base.model.path.rfind('/')+1)==
+            std::string(part2312).substr(0,std::string(part2312).rfind('/')+1)){
+             earlyPackage2312=package_info2311();
+-            early2312.start({{params_base.model.path,1,0},{part2312,2,1}});
++            if(!identity232::cached<disk_fast_hasher>(root2313(),hashes2313,disk_fast_hasher::active_mode_tag()))
++                early2312.start({{params_base.model.path,1,0},{part2312,2,1}});
+         }
+
+         if (callback_state) {
+@@ -2203,14 +2207,13 @@
+             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+         }
+
+-        if(spec && ctx_dft && params_base.n_parallel==1 && params_base.speculative.types.size()==1 &&
+-           params_base.speculative.types.front()==COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+-           llama_model_dflash_variant(llama_get_model(ctx_dft))==LLAMA_DFLASH_VARIANT_DFLASH2 &&
+-           !b2310::options().probe && !b2310::options().suffix){
+-            live2312::minimum=params_base.speculative.draft.n_min;
+-            live2312::capacity=common_speculative_n_max(spec.get());
+-        }
+-        ps5lm13::log("capacity2312 min=%d max=%d",live2312::minimum.load(),live2312::capacity.load());
++        const bool dflash2313=spec && ctx_dft && params_base.n_parallel==1 &&
++            restart2313::single(params_base.speculative.types,COMMON_SPECULATIVE_TYPE_NONE,
++                                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) &&
++            llama_model_dflash_variant(llama_get_model(ctx_dft))==LLAMA_DFLASH_VARIANT_DFLASH2 &&
++            !b2310::options().probe && !b2310::options().suffix;
++        const int max2313=dflash2313?common_speculative_n_max(spec.get()):0;
++        ps5lm13::log("capacity2312 min=%d max=%d",dflash2313?params_base.speculative.draft.n_min:0,max2313);
+         if (spec) {
+             SRV_TRC("%s", "speculative decoding context initialized\n");
+         } else {
+@@ -2234,6 +2237,7 @@
+             slot.id      = i;
+             slot.ctx_tgt = ctx_tgt;
+             slot.ctx_dft = ctx_dft;
++            slot.wanted2313=dflash2313?params_base.speculative.draft.n_max:0;
+             slot.on_prompt_clear = [this, id_slot = slot.id]() {
+                 if (prompt_cache) {
+                     prompt_cache->release_slot_lineage(id_slot, true);
+@@ -2517,6 +2521,9 @@
+     };
+     static Package2311 package_info2311(){
+         try{
++            const auto marker=identity232::marker(root2313());
++            if(!marker.empty())return {identity232::digest<disk_fast_hasher>(marker.data(),marker.size()),
++                                       false,"pack_id",0};
+             const std::string base="/user/app/PPSA99575/";
+             struct stat a{},b{};
+             if(::stat((base+"app.pkg").c_str(),&a))return {0,false,"pkg_stat",errno};
+@@ -2559,6 +2566,16 @@
+         }
+     }
+     Package2311 earlyPackage2312;
++    static constexpr const char *hashes2313="/data/PS5LM/package-hashes-v2313.bin";
++    static std::string root2313(){
++        const char *value=std::getenv("PS5LM_APP_ROOT_2313");
++        const std::string root=value?value:"";
++        const std::string base="/mnt/sandbox/PPSA99575_";
++        if(root.compare(0,base.size(),base)==0 && root.size()==base.size()+8 &&
++           root.find_first_not_of("0123456789",base.size())==base.size()+3 &&
++           root.substr(base.size()+3)=="/app0")return root;
++        return "/app0";
++    }
+     mutable uint64_t package22=0;
+     uint64_t identity22(identity232::Early<disk_fast_hasher>*early=nullptr) const {
+         if (package22) return package22;
+@@ -2578,13 +2595,15 @@
+         const auto *choice232=std::getenv("PS5LM_FILE_CHECK");
+         const bool full232=choice232 && !std::strcmp(choice232,"Полный");
+         const auto pkg2311=early && early->start_us?earlyPackage2312:package_info2311();
+-        const auto result232=complete232?identity232::identify(files232,"/data/PS5LM/file-hashes-v232.bin",
++        const auto result232=complete232?identity232::identify(files232,hashes2313,
+             disk_fast_hasher::active_mode_tag(),full232,h,false,
+             [](const identity232::Row&r,const char *stage,const char *why,int err){
+                 ps5lm13::log("file_final role=%u part=%u stage=%s reason=%s errno=%d dev=%llu ino=%llu size=%llu sec=%llu ns=%llu csec=%llu cns=%llu",
+                     unsigned(r.role),unsigned(r.index),stage,why,err,(unsigned long long)r.dev,(unsigned long long)r.inode,
+                     (unsigned long long)r.bytes,(unsigned long long)r.seconds,(unsigned long long)r.nanos,(unsigned long long)r.changed,(unsigned long long)r.change_ns);
+-            },early):identity232::Result{};
++            },early,root2313()):identity232::Result{};
++        ps5lm13::log("seal2313 marked=%d hit=%d stored=%d",int(result232.marked),
++            int(result232.ok && result232.sealed),int(result232.stored));
+         if(early){
+             early->join();
+             ps5lm13::log("overlap2312 started=%d used=%d pair_us=%llu wait_us=%llu verify_us=%llu",
+@@ -2596,6 +2615,7 @@
+             pkg2311.stage,pkg2311.error,post2311.stage,post2311.error);
+         const bool stable2311=pkg2311.id==post2311.id &&
+             !std::strcmp(pkg2311.stage,post2311.stage) && pkg2311.error==post2311.error;
++        if(!stable2311)std::remove(hashes2313);
+         const bool ok=complete232 && result232.ok && stable2311;
+         ps5lm13::log("files2311 package=%d fake=%d stable=%d parallel=%d trusted=%d full_mode=%d",
+             int(pkg2311.id!=0),int(pkg2311.fake),int(stable2311),int(result232.parallel2311),
+@@ -3240,19 +3260,15 @@
+                     }
+                 }
+                 if(task.type==SERVER_TASK_TYPE_COMPLETION && task.role17==ps5lm17::Role::chat){
+-                    if(task.menu2312)live2312::apply(task.menu2312,cfg22);
+-                    else {
+-                        if(ps5lm22::is("PS5LM_MINP","0"))cfg22.min_p=0;
+-                        if(ps5lm22::is("PS5LM_MINP","0.05"))cfg22.min_p=0.05f;
+-                        const char *seed22=std::getenv("PS5LM_SEED");
+-                        if(seed22 && *seed22>='0' && *seed22<='9')cfg22.seed=uint32_t(std::strtoul(seed22,nullptr,10));
+-                    }
++                    if(ps5lm22::is("PS5LM_MINP","0"))cfg22.min_p=0;
++                    if(ps5lm22::is("PS5LM_MINP","0.05"))cfg22.min_p=0.05f;
++                    const char *seed22=std::getenv("PS5LM_SEED");
++                    if(seed22 && *seed22>='0' && *seed22<='9')cfg22.seed=uint32_t(std::strtoul(seed22,nullptr,10));
+                 }
+                 slot.observed2312=0;
+                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+-                if(task.menu2312 && slot.smpl && task.type==SERVER_TASK_TYPE_COMPLETION &&
++                if(slot.smpl && task.type==SERVER_TASK_TYPE_COMPLETION &&
+                    task.role17==ps5lm17::Role::chat){
+-                    const auto w=task.menu2312;
+                     auto *chain=common_sampler_get(slot.smpl.get());
+                     const auto actual=common_sampler_get_seed(slot.smpl.get());
+                     const float p=llama_sampler_min_p2312(chain);
+@@ -3260,11 +3276,8 @@
+                     const int seed_ok=actual==LLAMA_DEFAULT_SEED?-1:
+                         int(cfg22.seed==LLAMA_DEFAULT_SEED || actual==cfg22.seed);
+                     const int min_ok=p<0?-1:int(p==cfg22.min_p);
+-                    live2312::rng.set(w,seed_ok);
+-                    live2312::filter.set(w,min_ok);
+-                    live2312::draft.set(w,-2);
+                     ps5lm13::log("live2312 task=%d rev=%u seed=%u actual_seed=%u seed_ok=%d min_ppm=%d actual_ppm=%d min_ok=%d",
+-                        task.id,live2312::rev(w),cfg22.seed,actual,seed_ok,
++                        task.id,1u,cfg22.seed,actual,seed_ok,
+                         int(cfg22.min_p*1000000),p<0?-1:int(p*1000000),min_ok);
+                 }
+                 if(ps5lm22::detail() && task.type==SERVER_TASK_TYPE_COMPLETION)
+@@ -5780,7 +5793,6 @@
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+                             /* .seed     = */ slot.task->params.sampling.seed,
+-                            /* .limit2312 = */ int(live2312::limit(slot.task->menu2312)),
+                             /* .read2312  = */ &slot.observed2312,
+                         };
+
+@@ -7849,7 +7861,7 @@
+ // generator-like API for HTTP response generation
+ // may have bypass_sleep = true if the task does not use ctx_server
+ struct server_res_generator : server_res_spipe {
+-    live2312::Ticket admission2312;
++    restart2313::Ticket admission2312;
+     server_response_reader rd;
+     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
+@@ -7904,7 +7916,6 @@
+         res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
+         return res;
+     }
+-    const auto menu2312=live2312::current.load();
+     auto completion_id = gen_chatcmplid();
+     auto & rd = res->rd;
+     auto & params = this->params;
+@@ -7998,7 +8009,6 @@
+             task.params.res_type          = res_type;
+             task.params.oaicompat_cmpl_id = completion_id;
+             task.entered2311=entered2311;
+-            task.menu2312=menu2312;
+             task.queued13=ps5lm13::us();
+             if (trace_kind) {
+                 // This ID was generated by the server, never taken from a request header.
+diff --git a/tools/server/ps5lm-trace.hpp b/tools/server/ps5lm-trace.hpp
+--- a/tools/server/ps5lm-trace.hpp
++++ b/tools/server/ps5lm-trace.hpp
+@@ -103,13 +103,19 @@
+     size_t ssd = 0, incompatible = 0, best_size = 0;
+     int best_prefix = -1;
+     const char * reason = "no_ssd_entry";
+-    void consider(size_t size, int prefix, bool too_short, bool preferred) {
++    void consider(size_t size, int prefix, bool too_short, bool preferred, const char * rejection=nullptr) {
+         ++ssd;
+         if (prefix < best_prefix || (prefix == best_prefix && !preferred)) return;
+         best_prefix = prefix;
+         best_size = size;
+-        reason = prefix == 0 ? "no_common_prefix" : too_short ? "below_25pct" :
++        reason = prefix == 0 ? "no_common_prefix" : rejection ? rejection :
++                 too_short ? "below_25pct" :
+                  preferred ? "candidate" : "not_better_than_current";
++    }
++    void paired(size_t size,int prefix,size_t input,int past,bool preferred){
++        const char *why=past>0?nullptr:
++            (size_t(prefix)==input && size==input?"exact_needs_checkpoint":"prefix_needs_checkpoint");
++        consider(size,prefix,false,preferred,why);
+     }
+     const char * outcome(bool from_disk, int selected_prefix) const {
+         if (from_disk && best_prefix == selected_prefix) return "selected";
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -4545,7 +4545,7 @@
+                 ps5lm13::log("candidate task=%d id=%llu n=%d prefix=%d usable=%d read_mib=%llu better=%d",
+                     trace_id,(unsigned long long)it->id,it->prompt.n_tokens(),lcp_cur,r.n_past,
+                     (unsigned long long)(rank.bytes>>20),int(win));
+-                if (it->on_disk()) trace.consider(it->prompt.tokens.size(),lcp_cur,!r.n_past,win);
++                if (it->on_disk()) trace.paired(it->prompt.tokens.size(),lcp_cur,tokens_new.size(),r.n_past,win);
+                 if (win) {
+                     best19=rank;source232=option232;
+                     it_best=it;

@@ -30,7 +30,7 @@ def audit(meta,answer,lines):
     events=defaultdict(lambda:defaultdict(list))
     ids={}
     for line in lines:
-        e=re.search(r'\bPS5V23\.(11|12) run=(\d+) at_ms=\d+ (\w+) task=(\d+) ',line)
+        e=re.search(r'\bPS5V23\.(11|12|13) run=(\d+) at_ms=\d+ (\w+) task=(\d+) ',line)
         if not e:continue
         v,run,name,task=e.groups()
         if name not in ('bench_end2','timing2311','tokens22','end23','exit2311','choice2311','live2312','depth2312'):continue

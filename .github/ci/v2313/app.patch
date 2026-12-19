@@ -1,0 +1,654 @@
+diff --git a/ps5/app/screen_final.hpp b/ps5/app/screen_final.hpp
+--- a/ps5/app/screen_final.hpp
++++ b/ps5/app/screen_final.hpp
+@@ -1,6 +1,11 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #pragma once
+ #include "pool23.hpp"
++#include <fcntl.h>
++#include <unistd.h>
++#include <cstdio>
++#include <cstring>
++#include <string>
+
+ namespace screen_final {
+ // Admission budget, not a measured upper bound. Include a separate allowance
+@@ -14,27 +19,54 @@
+            v.free>=reserve+screen && v.largest>=(after?16*MiB:4*framebuffer) &&
+            flex>=(after?8:16)*MiB;
+ }
+-enum class Event {none, memory, open};
++// A local model and the dashboard never share an address space. Only the
++// physical hold may interrupt a request. Remote commands keep their guards.
++enum class Event {none, memory, confirm, menu, model};
+ struct Gesture {
+     int64_t since=-1, last=-1;
+     bool consume=false;
++    void gap(int64_t now){
++        if(last>=0 && (now<last || now-last>500000)){
++            if(since>=0)consume=true;
++            since=-1;
++        }
++    }
+     Event step(int64_t now,bool connected,bool down,bool visible){
+-        if(!connected || now<last){since=-1;last=-1;consume=false;return Event::none;}
+-        if(last>=0 && now-last>500000)since=-1; // no continuous input
++        gap(now);
++        if(!connected){
++            if(since>=0)consume=true;
++            since=last=-1;
++            return Event::none;
++        }
+         last=now;
+         if(consume){if(!down)consume=false;return Event::none;}
+-        if(visible){since=-1;return Event::none;}
+-        if(!down){
+-            const auto t=since;since=-1;
+-            if(t>=0 && now-t>=5000000)return Event::open;
+-            return t>=0?Event::memory:Event::none;
++        if(down && since<0)since=now;
++        if(since<0)return Event::none;
++        if(now-since>=5000000){
++            since=-1;consume=down;
++            return visible?Event::model:Event::menu;
+         }
+-        if(since<0)since=now;
+-        if(now-since<5000000)return Event::none;
+-        since=-1;consume=true;return Event::open;
++        if(down)return Event::none;
++        since=-1;
++        return visible?Event::confirm:Event::memory;
+     }
+-    void gap(int64_t now){if(last>=0 && now-last>500000)since=-1;}
+ };
++inline bool menu_only(const std::string&choice,bool default_ui){
++    if(choice=="model2313" || choice=="package")return false;
++    return choice=="menu2313" || choice=="none" || default_ui;
++}
++// Both paths are allocated at boot. No heap, HTTP mutex or server join
++// on the emergency path. Publish one complete choice or leave it untouched.
++inline bool save_switch(const char *tmp,const char *path,bool menu){
++    const char *line=menu?"menu2313\n":"model2313\n";
++    const size_t n=std::strlen(line);
++    const int fd=::open(tmp,O_CREAT|O_TRUNC|O_WRONLY,0600);
++    if(fd<0)return false;
++    const bool ok=::write(fd,line,n)==ssize_t(n);
++    if(!::close(fd) && ok && !std::rename(tmp,path))return true;
++    ::unlink(tmp);
++    return false;
++}
+ struct Alerts {
+     bool latched=false;
+     unsigned good=0;
+diff --git a/ps5/app/profile11.hpp b/ps5/app/profile11.hpp
+--- a/ps5/app/profile11.hpp
++++ b/ps5/app/profile11.hpp
+@@ -137,7 +137,7 @@
+     Map confirmed, active, selected;
+     bool trial=false, recovered=false, has_confirmed=false;
+     const char *reason18=nullptr;
+-    void open(const std::string &directory);
++    void open(const std::string &directory,bool preview=false);
+     bool prepare_first_draft();
+     Page page() const {return Page{active,{}};}
+     bool commit();
+diff --git a/ps5/app/profile11.inc b/ps5/app/profile11.inc
+--- a/ps5/app/profile11.inc
++++ b/ps5/app/profile11.inc
+@@ -130,7 +130,7 @@
+     return store_menu(root+"/menu-state.json",j);
+ }
+
+-void Profile::open(const std::string &directory) {
++void Profile::open(const std::string &directory,bool preview) {
+     root=directory;
+     confirmed=factory_menu();
+     trial=recovered=has_confirmed=false;
+@@ -145,6 +145,10 @@
+                 else { recovered=true; reason18=conflict18(good); }
+                 if (has_confirmed && j.contains("pending")) {
+                     auto candidate=upgrade22(j.at("pending").get<Map>());
++                    // A dashboard cannot confirm or consume a model trial.
++                    if(preview && valid_menu(candidate)){
++                        active=confirmed;selected=candidate;return;
++                    }
+                     // Consume before loading. If the process dies before Ready
+                     // the next launch has the entire previous working profile.
+                     if(valid_menu(candidate) && state(root,confirmed,confirmed)) {
+diff --git a/ps5/app/groups.inc b/ps5/app/groups.inc
+--- a/ps5/app/groups.inc
++++ b/ps5/app/groups.inc
+@@ -14,8 +14,8 @@
+ }
+ constexpr SettingRow modelRows2[]={
+     {Setting::auto_load,"Запуск и интерфейс","Экран, проверка файлов и загрузка модели",0,true},
+-    option2(0,"PS5LM_HEADLESS","Оставляет сервер активным без графики. Удерживайте X 5 с для входа."),
+-    option2(0,"PS5LM_FILE_CHECK","Быстрый режим использует проверенные хеши. Полный читает все файлы."),
++    option2(0,"PS5LM_HEADLESS","Выкл. — старт в меню без модели. X 5 с переключает режим."),
++    option2(0,"PS5LM_FILE_CHECK","Быстрый — по метке PKG. Полный — читать все веса при запуске."),
+     {Setting::sounds,"Звуки","Звуки навигации и подтверждений на телевизоре.",0,false},
+     option2(0,"--mmproj","Подключать модуль изображений, если он есть в пакете."),
+     option2(0,"-fit","Автоподбор загрузки под доступную память."),
+diff --git a/ps5/app/dashboard.hpp b/ps5/app/dashboard.hpp
+--- a/ps5/app/dashboard.hpp
++++ b/ps5/app/dashboard.hpp
+@@ -86,7 +86,7 @@
+     struct Request {
+         enum Kind { none, load, unload, settings, clear_scratch, market_search, market_open, market_plan, market_download,
+                     market_download_unload, download_pause, download_resume, download_remove, suggested_download, ask,
+-                    debug_report, storage_app, restart, apply_pending, apply_context } kind = none;
++                    debug_report, storage_app, restart, apply_context } kind = none;
+         std::string path;   // a model, a market query, the folder a download goes to (empty: the setting), or what to ask
+         int repo = -1, file = -1;  // a market file, a download's index (repo), or a suggestion's (repo)
+     };
+@@ -187,7 +187,6 @@
+     int   setting_row_ = 0;
+     unsigned open_groups2_ = 0;
+     int remembered2_[3] = {};
+-    uint64_t restart_confirm2312_=0;
+     bool  in_rows_ = false;         // the focus is on the rows, not the categories
+     bool  picker_ = false;          // a row's choices are open in a list under it
+     int   picker_cursor_ = 0;
+diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -889,10 +889,70 @@
+     // 1/3), and a HOME for llama.cpp, which throws without one.
+     setenv("radv_enable_unified_heap_on_apu", "true", 1);
+     setenv("HOME", data_root().c_str(), 0);
++    // PS5 RADV defaults to a directory inside the read-only package.
++    const auto shader_dir=data_path("radv-shader-cache");
++    const bool writable=(!mkdir(shader_dir.c_str(),0777) || errno==EEXIST) &&
++        access(shader_dir.c_str(),W_OK)==0 && !setenv("MESA_SHADER_CACHE_DIR",shader_dir.c_str(),1);
++    ps5lm::log_line("shader2313 writable=%d path=%s\n",int(writable),shader_dir.c_str());
++    setenv("PS5LM_APP_ROOT_2313",sandbox_path("/app0").c_str(),1);
+     setenv("LLAMA_CACHE", data_path("cache").c_str(), 0);
+
++    const FleetWorkerConfig fleet = read_fleet_worker_config(kFleetWorker);
++    const bool worker = fleet.state == FleetWorkerConfig::enabled;
++    const bool local_screen=fleet.state==FleetWorkerConfig::disabled;
++    const auto choice=local_screen?take_request_file(g_files.choice):std::string{};
++    const auto switch_tmp=g_files.choice+".switch";
++    hui::ps5::Pad pad;
++    hui::PadSample samples[64];
++    screen_final::Gesture gesture;
++    gesture.consume=choice=="menu2313" || choice=="model2313";
++    bool want_memory=false,confirm2313=false;
++    if(local_screen)pad.open();
++    using ScreenEvent=screen_final::Event;
++    auto cross_final=[&](size_t count,int64_t now,bool visible){
++        ScreenEvent command=ScreenEvent::none;
++        if(!count)gesture.gap(now);
++        for(size_t i=0;i<count;++i){
++            auto &sample=samples[i];
++            const bool usable=sample.connected && !(sample.buttons&0x80000000u);
++            const bool down=(sample.buttons&0x4000u)!=0;
++            sample.buttons&=~0x4000u; // defer the normal confirm until release
++            const auto action=gesture.step(now,usable,down,visible);
++            if(action==ScreenEvent::memory)want_memory=true;
++            if(action==ScreenEvent::confirm)confirm2313=true;
++            if(action==ScreenEvent::menu || action==ScreenEvent::model)command=action;
++        }
++        return command;
++    };
++    auto switch2313=[&](ScreenEvent command){
++        if(command!=ScreenEvent::menu && command!=ScreenEvent::model)return;
++        confirm2313=false;
++        if(screen_final::save_switch(switch_tmp.c_str(),g_files.choice.c_str(),command==ScreenEvent::menu)){
++            // LoadExec replaces the entire process, including a blocked server,
++            // before the other mode allocates anything. Success never returns.
++            sceSystemServiceLoadExec("/app0/eboot.bin",nullptr);
++            unlink(g_files.choice.c_str());
++        }
++        notify("PS5LM · Не удалось переключить режим. Повторите удержание X.");
++    };
+     profile11::Profile profile;
+-    profile.open(data_root());
++    profile.open(data_root(),true);
++    bool menu2313=local_screen && screen_final::menu_only(choice,profile.active.at("PS5LM_HEADLESS")=="off");
++    // Allow a cold start with X already down without starting the model first.
++    if(local_screen && !menu2313 && choice.empty()){
++        const auto deadline=hui::sys::monotonic_us()+150000;
++        do{
++            const auto now=hui::sys::monotonic_us();
++            const auto count=pad.read(samples);
++            if(cross_final(count,now,false)==ScreenEvent::menu){menu2313=true;break;}
++            if((!count || !samples[count-1].connected) && now<deadline){sceKernelUsleep(5000);continue;}
++            if(gesture.since<0)break;
++            sceKernelUsleep(16667);
++        }while(true);
++    }
++    if(!menu2313 && local_screen)profile.open(data_root());
++    ps5lm13::log("mode2313 local=%d menu=%d model=%d held_restart=%d",int(local_screen),
++        int(menu2313),int(local_screen && !menu2313),int(gesture.consume));
+     if (profile.recovered) notify(profile.reason18 ? profile.reason18 : "PS5LM: recovered menu settings");
+     if (!profile11::valid_menu(profile.active)) {
+         notify("PS5LM: invalid startup profile. Check menu settings.");
+@@ -911,9 +971,9 @@
+     }
+     // Read GGUF metadata before any Vulkan/ggml device discovery.
+     auto initial18=package10::discover(sandbox_path("/app0/models"));
+-    const auto bytes18=initial18.error.empty()?package10::scratch18(initial18.model,boot11):0;
++    const auto bytes18=!menu2313 && initial18.error.empty()?package10::scratch18(initial18.model,boot11):0;
+     const int env18=setenv("GGML_VK_PREALLOC_X",std::to_string(bytes18).c_str(),1);
+-    ps5lm13::log("boot version=23.12 grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    ps5lm13::log("boot version=23.13 grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
+     ps5lm13::log("scratch bytes=%llu env_ok=%d kv_heads=%u dk=%u dv=%u k=%s v=%s ub=%d",
+         (unsigned long long)bytes18,int(env18==0),initial18.model.n_head_kv,
+         initial18.model.key_length,initial18.model.value_length,
+@@ -926,16 +986,9 @@
+                                       ? "patches/sdk, empty segments go back to the pool after each request and every 10 s"
+                                       : "the SDK's own, no trim");
+
+-    // Fleet worker or not, before the screen: a worker started with
+-    // PS5LM_WORKER_SCREEN=off opens no screen at all, and the app
+-    // local title follows its saved menu. The screen and the dashboard take
+-    // about 350 MiB of the pool (measured), which a console that only serves
+-    // can give to the model instead.
+-    const FleetWorkerConfig fleet = read_fleet_worker_config(kFleetWorker);
+-    const bool worker = fleet.state == FleetWorkerConfig::enabled;
+     const char * const worker_screen=getenv("PS5LM_WORKER_SCREEN");
+     bool headless=worker ? worker_screen && !std::strcmp(worker_screen,"off") :
+-        fleet.state==FleetWorkerConfig::disabled && boot11.value("PS5LM_HEADLESS","on")=="on";
++        local_screen && !menu2313;
+
+     // UI deltas are changes in the largest block, not exact allocations.
+     auto sample_ui13=[](const char *stage) {
+@@ -945,14 +998,9 @@
+         sceKernelAvailableFlexibleMemorySize(&flex);
+         ps5lm13::log("ui stage=%s largest_MiB=%zu flex_MiB=%zu",stage,block>>20,flex>>20);
+     };
+-    hui::ps5::Pad pad;
+-    hui::PadSample samples[64];
+-    const bool local_screen=fleet.state==FleetWorkerConfig::disabled;
+-    if(local_screen)pad.open();
+-    screen_final::Gesture gesture;
+     screen_final::Alerts alerts;
+     pool23::Peak peak23;
+-    bool want_memory=false,ui_ok=false;
++    bool ui_ok=false;
+     Display display;
+     hui::gfx::Renderer renderer;
+     hui::gfx::Font regular,semibold,headline,mono;
+@@ -971,7 +1019,7 @@
+         const std::string prefix=warn?"PS5LM · Критически мало памяти. ":"PS5LM · ";
+         notify((prefix+m.label()).c_str(),warn?"low":"memory");
+     };
+-    auto open_ui=[&](bool late){
++    auto open_ui=[&](){
+         if(ui_ok)return true;
+         auto inspect2=[&](const char *stage,bool after){
+             auto m=measure_final();
+@@ -980,13 +1028,10 @@
+             const bool busy=ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0;
+             const bool ok=screen_final::can_open(m,flex,busy,after);
+             ps5lm13::log("screen_final %s late=%d valid=%d free_B=%llu largest_B=%llu flex_B=%zu busy=%d allowed=%d",
+-                stage,int(late),int(m.complete && m.valid),m.free,m.largest,flex,int(busy),int(ok));
++                stage,0,int(m.complete && m.valid),m.free,m.largest,flex,int(busy),int(ok));
+             return ok;
+         };
+-        if(!inspect2("before",false) && late){
+-            notify("PS5LM · Недостаточно подтверждённой памяти для экрана","refused");
+-            return false;
+-        }
++        inspect2("before",false);
+         sample_ui13("before_display");
+         bool opened=false;
+         try {
+@@ -1000,13 +1045,13 @@
+                       load_font(renderer,"dejavu-sans-mono.huifont",&mono,&fonts.mono);
+             }
+         } catch(...) {ui_ok=false;}
+-        if(ui_ok && !inspect2("fonts",true) && late)ui_ok=false;
++        if(ui_ok)inspect2("fonts",true);
+         if(!ui_ok){
+             if(opened)renderer.release();
+             fonts={};regular={};semibold={};headline={};mono={};
+             display.close();
+             inspect2("rollback",true);
+-            notify("PS5LM · Не удалось открыть экран. Удерживайте X при запуске","screen_error");
++            notify("PS5LM · Экран недоступен. X 5 с — запуск модели","screen_error");
+             return false;
+         }
+         fonts.pixel=fonts.mono;fonts.hand=fonts.regular;
+@@ -1014,36 +1059,7 @@
+         sample_ui13("fonts");
+         return true;
+     };
+-    auto cross_final=[&](size_t count,int64_t now){
+-        bool show=false;
+-        if(!count)gesture.gap(now);
+-        for(size_t i=0;i<count;++i){
+-            auto &s=samples[i];
+-            constexpr uint32_t cross=0x4000u;
+-            const bool usable=s.connected && !(s.buttons&0x80000000u);
+-            const bool eat=!ui_ok || gesture.consume || show;
+-            const auto action=gesture.step(now,usable,(s.buttons&cross)!=0,ui_ok || show);
+-            if(eat)s.buttons&=~cross;
+-            if(action==screen_final::Event::memory)want_memory=true;
+-            if(action==screen_final::Event::open)show=true;
+-        }
+-        return show;
+-    };
+-    if(local_screen && headless){
+-        // Allow a brief first sample if the controller is still connecting.
+-        const auto initial_deadline=hui::sys::monotonic_us()+150000;
+-        do{
+-            const auto now=hui::sys::monotonic_us();
+-            const auto count=pad.read(samples);
+-            if(cross_final(count,now)){open_ui(false);break;}
+-            if((!count || !samples[count-1].connected) && now<initial_deadline){
+-                sceKernelUsleep(5000);continue;
+-            }
+-            if(want_memory)announce(measure_final(),now);
+-            if(gesture.since<0)break;
+-            sceKernelUsleep(16667);
+-        }while(true);
+-    }else if(!headless)open_ui(false);
++    if(!headless)open_ui();
+     headless=!ui_ok;
+     ps5lm::log_line("dashboard %s\n",ui_ok?"ready":"off");
+     // What the screen and the dashboard took, apart from the GPU's own start-up.
+@@ -1069,7 +1085,7 @@
+     };
+     // The splash at once, so a restart for a model is never a black screen.
+     if (ui_ok) {
+-        dash.set_busy("Starting", "Opening the GPU and reading the models");
++        dash.set_busy(menu2313?"Открытие меню":"Starting",menu2313?"Модель остановлена":"Opening the GPU and reading the models");
+         render();
+         display.swap();
+         sample_ui13("splash");
+@@ -1078,8 +1094,9 @@
+     // something on the TV, drawn by the system, from none of the app's memory.
+     if (!headless) {
+         sceSystemServiceHideSplashScreen();
+-    } else if (!worker) {
+-        notify("PS5LM · X — память, держите 5 секунд для меню","hint");
++        if(menu2313)notify("PS5LM · Модель остановлена. X 5 с — запустить без меню","hint");
++    } else if (!worker && !menu2313) {
++        notify("PS5LM · X — память. X 5 с — остановить модель и открыть меню","hint");
+     }
+
+     // Fleet is a mutually exclusive startup mode, not another local model.
+@@ -1231,6 +1248,8 @@
+     Models models;
+     models.settings = load_settings(g_files.settings.c_str());
+     models.settings.config11=boot11;
++    if(menu2313)for(const auto &kv:profile.selected)
++        if(profile.active.at(kv.first)!=kv.second)models.settings.config11.apply(kv.first,kv.second);
+     models.settings.ctx_cap=boot11.number("-c",65536);
+     models.settings.disk_cache=boot11.memory_only()?"off":"on";
+     models.settings.disk_cache_mib=boot11.number("--cache-disk-mib",8192);
+@@ -1241,7 +1260,7 @@
+         if (!profile.publish(phase,s.sounds,s.tools,s.introspect,s.scratch_limit_gib,s.report_kernel_log))
+             ps5lm::log_line("Could not export menu snapshot\n");
+     };
+-    export_menu("loading");
++    export_menu(menu2313?"menu":"loading");
+     stats.set_state(ServerState::loading);
+     stats.set_phase("Opening the GPU and reading the packaged GGUF");
+
+@@ -1249,6 +1268,13 @@
+     // header, the model's start) while the screen keeps moving: the splash
+     // for a moment, then Home, where the load shows.
+     std::function<void()> boot = [&] {
++        if(menu2313){
++            // Only the small GGUF headers are used to validate menu choices.
++            models.pkg=std::move(initial18);
++            stats.set_state(ServerState::no_model);
++            stats.set_phase("");
++            return;
++        }
+         for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+             size_t free = 0, total = 0;
+@@ -1271,14 +1297,10 @@
+         const auto & info = pkg.model;
+         const auto & path = info.path;
+         std::vector<std::string> args;
+-        // Only a one-shot unload is honoured. Never follow a saved filesystem path.
+-        const auto choice = read_lines(g_files.choice);
+-        const bool unloaded = choice.size() == 1 && choice.front() == "none";
+-        if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V23.12 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V23.13 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+-        } else if (!unloaded && package10::publish_parts(pkg)) {
++        } else if (package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+                 (pkg.drafts.size()!=1 || info.arch!="qwen4exp" || info.n_embd!=2048)) {
+                 notify("PS5LM: missing or ambiguous DFlash2 draft. Loading Qwen4 alone.");
+@@ -1328,7 +1350,7 @@
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V23.12 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V23.13 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
+@@ -1338,7 +1360,7 @@
+             model_part.kv_type=models.settings.kv_type;
+             model_part.args=args;
+             ps5lm::log_line("Menu package: %s (%zu part(s))\n",path.c_str(),pkg.parts.size());
+-        } else if (!unloaded) {
++        } else {
+             notify("PS5LM: cannot prepare packaged GGUF parts");
+         }
+         // A projector this llama.cpp cannot read stops the server (#15); the
+@@ -1358,7 +1380,6 @@
+         if (!args.empty()) {
+             setenv("LLAMA_INTROSPECT", models.settings.introspect ? "1" : "0", 1);
+             models.settings.config11=profile.page();
+-            live2312::current=live2312::encode(profile.active,1,false);
+             models.start(path, args, stats, model_part);
+         } else {
+             stats.set_state(ServerState::no_model);
+@@ -1378,8 +1399,7 @@
+         int64_t next_boot_sample=0;
+         while (!booted) {
+             const int64_t now = hui::sys::monotonic_us();
+-            if(local_screen && cross_final(pad.read(samples),now) && open_ui(true))
+-                sceSystemServiceHideSplashScreen();
++            if(local_screen)switch2313(cross_final(pad.read(samples),now,menu2313));
+             if(want_memory || now>=next_boot_sample){
+                 const auto v=measure_final();
+                 next_boot_sample=now+1000000;
+@@ -1448,13 +1468,13 @@
+         last = now;
+
+         const size_t count = pad.read(samples);
+-        if(cross_final(count,now) && open_ui(true)){
+-            start_inputs();
+-            dash.set_live(stats.snapshot());
+-            sceSystemServiceHideSplashScreen();
+-            next_sample13=0;
+-        }
+-        const hui::InputFrame pad_in = tracker.update(std::span<const hui::PadSample>(samples, count), (uint64_t) now);
++        if(local_screen)switch2313(cross_final(count,now,menu2313));
++        hui::InputFrame pad_in = tracker.update(std::span<const hui::PadSample>(samples, count), (uint64_t) now);
++        if(confirm2313 && ui_ok){
++            pad_in.pressed|=hui::action_bit(hui::Action::confirm);
++            pad_in.released|=hui::action_bit(hui::Action::confirm);
++        }
++        confirm2313=false;
+         const bool pad_active = pad_in.pressed != 0 || pad_in.nav != hui::Direction::none ||
+                                 pad_in.stick_x != 0.0f || pad_in.stick_y != 0.0f;
+         const UsbFrame usb = ui_ok ? usb_input.poll((uint64_t) now, dash.wants_text_input(), pad_active) : UsbFrame{};
+@@ -1697,7 +1717,7 @@
+         if (restart_at != 0 && n >= restart_at) {
+             if(guarded2312 && (ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0 ||
+                               live.state==ServerState::generating || live.state==ServerState::loading)){
+-                live2312::cancel();
++                restart2313::cancel();
+                 guarded2312=false;
+                 restart_at=0;
+                 dash.set_busy("");
+@@ -1708,7 +1728,7 @@
+                 log_sink_flush(1000);
+                 sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
+                 // A successful LoadExec never returns.
+-                if(guarded2312)live2312::cancel();
++                if(guarded2312)restart2313::cancel();
+                 guarded2312=false;
+                 restart_at=0;
+                 dash.set_busy("");
+@@ -1739,31 +1759,14 @@
+                     notify("PS5LM: menu settings could not be saved.");
+                     dash.set_settings(was);
+                 } else {
+-                    // stage() validated and persisted the entire selection.
+-                    // Never publish a subset of a pending cold profile.
+-                    const auto w=live.state==ServerState::ready && !profile.trial &&
+-                        profile.active==profile.confirmed ?
+-                        live2312::prepare(profile.active,profile.selected):0;
+-                    if(w){
+-                        const auto previous=profile.active;
+-                        profile.active=profile.selected;
+-                        if(profile.commit()){
+-                            live2312::current.store(w);
+-                            ps5lm13::log("menu2312 rev=%u seed=%u min_mode=%u depth=%u",
+-                                live2312::rev(w),live2312::seed(w),live2312::minp(w),live2312::depth(w));
+-                        }else{
+-                            profile.active=previous; // pending on disk, running settings unchanged
+-                            ps5lm13::log("menu2312 pending=1 commit_error=1");
+-                        }
+-                    }
++                    // stage() writes only the pending profile. Ready commits a trial after LoadExec.
+                     models.settings.config11=profile.page();
+                     for(const auto &kv:profile.selected)if(profile.active.at(kv.first)!=kv.second)
+                         models.settings.config11.apply(kv.first,kv.second);
+                     dash.set_settings(models.settings);
+                     const bool pending=profile.selected!=profile.active;
+-                    export_menu(pending?"pending":live.state==ServerState::ready?"ready":"loading");
++                    export_menu(pending?"pending":menu2313?"menu":live.state==ServerState::ready?"ready":"loading");
+                     if(pending)notify("PS5LM · Сохранено на перезапуск");
+-                    else if(w)notify("PS5LM · Со следующего запроса");
+                     else notify("PS5LM · Нет отложенных изменений");
+                 }
+             } else {
+@@ -1773,8 +1776,8 @@
+                     dash.set_settings(was);
+                     notify("PS5LM: menu settings could not be saved.");
+                 }
+-                export_menu(profile.selected!=profile.active?"pending":serving?"ready":"loading");
+-                if (models.settings.disk_cache == "off" && models.running.empty()) {
++                export_menu(profile.selected!=profile.active?"pending":menu2313?"menu":serving?"ready":"loading");
++                if (was.disk_cache != "off" && models.settings.disk_cache == "off" && models.running.empty()) {
+                     clear_prompt_cache_dir();
+                 }
+                 if (was.ctx_cap != models.settings.ctx_cap || was.kv_type != models.settings.kv_type ||
+@@ -1878,21 +1881,17 @@
+                 std::thread(probe_memory, !models.running.empty()).detach();
+             }
+         }
+-        if (req.kind == Dashboard::Request::unload || req.kind == Dashboard::Request::load ||
+-            req.kind == Dashboard::Request::apply_pending) {
+-            const bool pending=req.kind==Dashboard::Request::apply_pending;
++        if (req.kind == Dashboard::Request::unload || req.kind == Dashboard::Request::load) {
+             const bool loading=req.kind!=Dashboard::Request::unload;
+-            if(pending && profile.selected==profile.active){
+-                notify("PS5LM · Нет отложенных изменений");
+-            }else if(restart_at || live.state==ServerState::loading || live.state==ServerState::generating ||
+-                     ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0 || !live2312::reserve()){
++            if(restart_at || live.state==ServerState::loading || live.state==ServerState::generating ||
++                     ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0 || !restart2313::reserve()){
+                 notify("PS5LM · Занято, перезапуск отменён");
+             }else{
+                 std::ofstream choice(g_files.choice);
+                 choice << (loading ? "package" : "none") << "\n";
+                 choice.close();
+                 if(!choice){
+-                    live2312::cancel();
++                    restart2313::cancel();
+                     notify("PS5LM · Не удалось сохранить выбор запуска");
+                 }else{
+                     guarded2312=true;
+diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -22,7 +22,6 @@
+ //   notify       a model is ready (not from a button)
+ //   complete     a download is saved (not from a button)
+ #include "dashboard.hpp"
+-#include "ps5lm-live2312.h"
+ #include "ps5lm-v22.h"
+ #include "pool23.hpp"
+ #include "suggested.hpp"
+@@ -1117,21 +1116,6 @@
+         return;
+     }
+     if (!in_rows_) {
+-        if(setting_category_==0 && !settings_.config11.edit.empty() && input.is_pressed(Action::north)){
+-            const auto now=ps5lm13::us();
+-            if(restart_confirm2312_>now){
+-                restart_confirm2312_=0;
+-                request_={Request::apply_pending,""};
+-                feedback.play(Cue::select);
+-            }else{
+-                restart_confirm2312_=now+4000000;
+-                feedback.play(Cue::modal_open);
+-            }
+-            return;
+-        }
+-        if(input.nav==Direction::left || input.nav==Direction::right || input.nav==Direction::up ||
+-           input.nav==Direction::down || input.is_pressed(Action::confirm) || input.is_pressed(Action::back))
+-            restart_confirm2312_=0;
+         if (input.nav == Direction::up || input.nav == Direction::down) {
+             const int next = setting_category_ + (input.nav == Direction::down ? 1 : -1);
+             if (next >= 0 && next < kCategoryCount) {
+@@ -1433,9 +1417,6 @@
+         }
+         h.push_back({ { ui::Button::dpad, "Choose" }, Action::count });
+         h.push_back({ { ui::Button::cross, "Open" }, Action::confirm });
+-        if(setting_category_==0 && !settings_.config11.edit.empty())
+-            h.push_back({ { ui::Button::triangle, restart_confirm2312_>ps5lm13::us() ?
+-                            "Подтвердить перезапуск":"Перезапуск" }, Action::north });
+     } else if (setting_category_ == kDiagnostics) {
+         h = { { { ui::Button::dpad, "Scroll" }, Action::count },
+               { { ui::Button::square, log_llama_ ? "App log" : "Server log" }, Action::west },
+@@ -1542,9 +1523,9 @@
+
+     // Left: the model.
+     if (!loaded || live_.state == ServerState::no_model) {
+-        put(l, f.regular, "Nothing is loaded", kLeft, 260, 26, kInk2);
++        put(l, f.regular, "Модель остановлена", kLeft, 260, 26, kInk2);
+         put(l, f.regular, "PS5LM", kLeft, 340, 64, kInk);
+-        put(l, f.regular, "Check the GGUF files in /app0/models/ and the model settings.", kLeft, 400, 24, kInk2);
++        put(l, f.regular, "Удерживайте X 5 с для запуска модели без меню.", kLeft, 400, 24, kInk2);
+         if (!live_.address.empty()) {
+             put(l, f.regular, "On your network", kLeft, 540, 22, kInk3);
+             put(l, f.regular, "http://" + live_.address, kLeft, 586, 32, kInk2);
+@@ -2169,7 +2150,7 @@
+     const int offset11=first11(setting_category_,setting_row_,open_groups2_);
+     if (setting_category_==0) {
+         put(l,f.regular,std::to_string(setting_row_+1)+" / "+std::to_string(c.count),kRight-28,kListY-30,22,kInk2,gfx::Align::right);
+-        put(l,f.regular,settings_.config11.edit.empty()?"X   Открыть или выбрать     O   Назад":"Есть изменения для следующего запуска",kListX+28,kListY-30,22,kInk2);
++        put(l,f.regular,settings_.config11.edit.empty()?"X   Выбрать     O   Назад     X 5 с   Запустить модель":"Изменения сохранены. X 5 с   Запустить модель",kListX+28,kListY-30,22,kInk2);
+     }
+     for (int i=offset11;i<std::min(c.count,offset11+page11);++i) {
+         const SettingRow & r = c.rows[i];
+@@ -2234,21 +2215,7 @@
+             if (key=="--spec-draft-n-max" && settings_.config11.value("--spec-type","none")=="none")note="Не применяется при выключенном DFlash2.";
+             put(l,f.regular,f.regular.font->fit(note,20,kRight-x-375),x,y+66,20,kInk2);
+             put(l,f.regular,f.regular.font->fit(value,24,435),kRight-36,y+35,24,changed?kBlue:kInk,gfx::Align::right);
+-            const int cap=live2312::capacity.load();
+-            const bool canDepth=key=="--spec-draft-n-max" && cap>0;
+-            const bool hot=settings_.config11.edit.empty() && (live2312::sampleKey(key) || canDepth);
+-            if(hot){
+-                const auto w=live2312::current.load();
+-                const auto status=canDepth?live2312::draft.get(w):key=="PS5LM_SEED"?
+-                    live2312::rng.get(w):live2312::filter.get(w);
+-                if(status==0)note="Значение в последнем запросе отличается";
+-                if(status==-1)note="Запрос не подтвердил параметр";
+-                if(status==1)note=(key=="PS5LM_SEED" && !live2312::seed(w)) ||
+-                    (key=="PS5LM_MINP" && !live2312::minp(w))?
+-                    "Использовано значение запроса":"Подтверждено в последнем запросе";
+-            }
+-            const std::string when=changed?"Сохранено на перезапуск":!hot?"После перезапуска":
+-                canDepth?"Без перезапуска до "+std::to_string(cap):"Со следующего запроса";
++            const std::string when=changed?"Сохранено на перезапуск":"После перезапуска";
+             put(l,f.regular,when,kRight-36,y+65,19,changed?kBlue:kInk3,gfx::Align::right);
+             continue;
+         }
