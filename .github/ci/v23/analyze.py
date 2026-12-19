@@ -1,4 +1,4 @@
-"""Offline v23.1 through v23.14, including both v23.final variants. Input is quant-v22.tsv plus optional app.log from the same run.
+"""Offline v23.1 through v23.15, including both v23.final variants. Input is quant-v22.tsv plus optional app.log from the same run.
 Only committed, single-slot requests have a Z row. The older moment file and
 uncommitted calibration rows cannot establish completeness and are not pooled.
 """
@@ -102,7 +102,7 @@ def logs(data,path):
         if int(nums.get('run',0))!=data['run']:continue
         task=int(nums.get('task',-1));fields={k:int(v) for k,v in nums.items() if k not in ('task','run')}
         version=match.group(1)
-        if version not in ('1','2','3','6','10','11','12','13','14','final','final-v2'):raise ValueError('unrecognized log version')
+        if version not in ('1','2','3','6','10','11','12','13','14','15','final','final-v2'):raise ValueError('unrecognized log version')
         versions.add(version)
         if ' end23 ' in line and fields.get('cancelled')==1:
             data['cancelled'].append(dict(task=task,epoch=fields.get('epoch')))
@@ -124,7 +124,7 @@ def logs(data,path):
     data['version']=versions.pop()
     for task in list(data['tasks']):
         row=data['tasks'][task]
-        if (data['version'].startswith('final') or data['version'] in ('11','12','13','14')) and row['execution'].keys()!=row['batches'].keys():
+        if (data['version'].startswith('final') or data['version'] in ('11','12','13','14','15')) and row['execution'].keys()!=row['batches'].keys():
             latest[task]=0
         events=row.get('events',{})
         route=events.get('timing2311',[])
@@ -134,7 +134,7 @@ def logs(data,path):
             row['first_us']=r['first_us']
             row['route_prefill_us']=r['route_us']+r['prefill_us']
             if len(chosen)==1 and not chosen[-1].get('attempt') and chosen[-1].get('priced') and chosen[-1].get('past')==row['cached'] and (
-                    data['version'] not in ('12','13','14') or chosen[-1].get('input')==row['cached']+row['evaluated']):
+                    data['version'] not in ('12','13','14','15') or chosen[-1].get('input')==row['cached']+row['evaluated']):
                 # No queue or request preparation in the estimate. Writer waits
                 # are included in these stages, not added again.
                 row['kv_forecast_error_us']=r['route_us']+r['prefill_us']-chosen[-1]['predicted_us']

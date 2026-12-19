@@ -1,0 +1,226 @@
+{
+  "--checkpoint-min-step": [
+    "1024",
+    "2048",
+    "4096",
+    "8192",
+    "16384"
+  ],
+  "--ctx-checkpoints": [
+    "0",
+    "1",
+    "2",
+    "4",
+    "8",
+    "12",
+    "16"
+  ],
+  "--moe-cache-mib": [
+    "4096",
+    "5120",
+    "6144",
+    "6656",
+    "7168",
+    "7680",
+    "8192"
+  ],
+  "--spec-draft-n-max": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7"
+  ],
+  "--spec-type": [
+    "none",
+    "draft-dflash2"
+  ],
+  "-b": [
+    "auto",
+    "256",
+    "512",
+    "1024",
+    "2048",
+    "4096"
+  ],
+  "-c": [
+    "16384",
+    "32768",
+    "65536",
+    "98304",
+    "131072",
+    "262144"
+  ],
+  "-ctk": [
+    "q4_0",
+    "q8_0",
+    "f16"
+  ],
+  "-ctv": [
+    "q4_0",
+    "q8_0",
+    "f16"
+  ],
+  "-fa": [
+    "on",
+    "off",
+    "auto"
+  ],
+  "-ub": [
+    "32",
+    "64",
+    "128",
+    "256",
+    "512"
+  ],
+  "GGML_VK_PRERECORD": [
+    "auto",
+    "0",
+    "1"
+  ],
+  "LLAMA_GATE_INP_QUANT": [
+    "q8_0",
+    "f16",
+    "none"
+  ],
+  "LLAMA_REPLY_AS_GENERATED": [
+    "0",
+    "1"
+  ],
+  "PS5LM_APR236": [
+    "expert",
+    "projection",
+    "pair",
+    "adaptive",
+    "early",
+    "gap16",
+    "dense",
+    "off",
+    "legacy"
+  ],
+  "PS5LM_BUDGET": [
+    "default",
+    "adaptive"
+  ],
+  "PS5LM_CACHE236": [
+    "base",
+    "tail32",
+    "tail128",
+    "phase",
+    "equal",
+    "miss",
+    "cost",
+    "second",
+    "protect",
+    "profile"
+  ],
+  "PS5LM_COPY236": [
+    "auto",
+    "stripe128",
+    "min256",
+    "workers2"
+  ],
+  "PS5LM_FFN236": [
+    "base",
+    "overlap",
+    "slice",
+    "both"
+  ],
+  "PS5LM_HEAD2": [
+    "base",
+    "mask"
+  ],
+  "PS5LM_HINTS": [
+    "abba",
+    "off",
+    "on"
+  ],
+  "PS5LM_INDEX2": [
+    "base",
+    "tiles64"
+  ],
+  "PS5LM_IQ236": [
+    "base",
+    "shift"
+  ],
+  "PS5LM_KPOOL": [
+    "off",
+    "check",
+    "on"
+  ],
+  "PS5LM_LOAD_BUFFERS": [
+    "2x2",
+    "4x1"
+  ],
+  "PS5LM_MINP": [
+    "default",
+    "0",
+    "0.05"
+  ],
+  "PS5LM_PACK2": [
+    "base",
+    "qkv",
+    "linear",
+    "both"
+  ],
+  "PS5LM_PAIR_FINAL": [
+    "base",
+    "probe",
+    "value"
+  ],
+  "PS5LM_PREFETCH_FINAL": [
+    "base",
+    "off",
+    "observe",
+    "adaptive"
+  ],
+  "PS5LM_PREFILL2": [
+    "base",
+    "group"
+  ],
+  "PS5LM_QSA2": [
+    "base",
+    "dense",
+    "8",
+    "12",
+    "16",
+    "24"
+  ],
+  "PS5LM_RECORD2": [
+    "base",
+    "filter"
+  ],
+  "PS5LM_ROUTER2": [
+    "base",
+    "separate"
+  ],
+  "PS5LM_ROWS236": [
+    "unique",
+    "two",
+    "legacy"
+  ],
+  "PS5LM_SAMPLE2": [
+    "base",
+    "verify",
+    "topk"
+  ],
+  "PS5LM_SEED": [
+    "random",
+    "42",
+    "109",
+    "170121",
+    "170122"
+  ],
+  "PS5LM_STATE2": [
+    "base",
+    "single",
+    "narrow",
+    "both"
+  ],
+  "PS5LM_WINDOW236": [
+    "base",
+    "two"
+  ]
+}
