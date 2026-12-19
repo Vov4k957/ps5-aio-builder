@@ -1,0 +1,87 @@
+diff --git a/ggml/include/ps5lm-v13.h b/ggml/include/ps5lm-v13.h
+index c4cfc71..2b75d5a 100644
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -47,7 +47,7 @@ inline Counters & stats() { static Counters c; return c; }
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V23.15 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V23.16 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+diff --git a/tools/server/ps5lm-identity232.hpp b/tools/server/ps5lm-identity232.hpp
+index 477bd89..180bd73 100644
+--- a/tools/server/ps5lm-identity232.hpp
++++ b/tools/server/ps5lm-identity232.hpp
+@@ -1,4 +1,5 @@
+-// Cache only complete, versioned lists of immutable package members.
++// The record is a complete verified list. A marked package can share
++// the main shards between selections with and without its draft.
+ // A cache hit checks file identity and metadata, not the underlying bytes.
+ #pragma once
+ #include <cstdio>
+@@ -170,6 +171,27 @@ inline bool matches(const std::vector<Row>&a,const std::vector<Row>&b){
+     }
+     return true;
+ }
++// Align a private copy only. Never truncate a verified record on disk just
++// because the active profile has disabled its draft. The caller always
++// streams a newly inserted role 3 before publishing an extended record.
++enum class DraftDelta { none, removed, added };
++inline DraftDelta align_draft(const std::vector<Row>&now,std::vector<Row>&old){
++    auto draft=[](const Row&r){return r.role==3;};
++    if(now.size()+1==old.size() && std::none_of(now.begin(),now.end(),draft)){
++        const auto it=std::find_if(old.begin(),old.end(),draft);
++        if(it!=old.end()){
++            old.erase(it);
++            if(matches(now,old))return DraftDelta::removed;
++        }
++    }else if(old.size()+1==now.size() && std::none_of(old.begin(),old.end(),draft)){
++        const auto it=std::find_if(now.begin(),now.end(),draft);
++        if(it!=now.end() && it->index==0){
++            old.insert(old.begin()+(it-now.begin()),*it);
++            if(matches(now,old))return DraftDelta::added;
++        }
++    }
++    return DraftDelta::none;
++}
+ // Sequential is the conservative console default. The bounded two-block
+ // path is for paired timing with identical hash order, including the tail.
+ template<class H> bool stream(const Part&p,Row&r,bool overlap){
+@@ -286,23 +308,29 @@ template<class H> Result identify(const std::vector<Part>&parts,const std::strin
+         if(!reliable(now[i]) || !clock_ok(now[i]))s.trusted=false;
+     }
+     const bool hit=!packaged && s.trusted && !full && load<H>(path,mode,old);
+-    s.sealed=s.marked && !full && load<H>(path,mode,old,id) && matches(now,old);
++    const bool verified=s.marked && !full && load<H>(path,mode,old,id);
++    const bool exact=verified && matches(now,old);
++    const auto delta=verified && !exact ? align_draft(now,old) : DraftDelta::none;
++    const bool extend=delta==DraftDelta::added;
++    s.sealed=exact || delta==DraftDelta::removed;
+     if(packaged && !s.sealed){
+         // A failed Full verification must not leave a reusable old record.
+         if(std::remove(path.c_str()) && errno!=ENOENT){s.reason="invalidate";return s;}
+     }else if(!packaged && !s.trusted)std::remove(path.c_str());
+-    s.reason=full?"full":s.sealed?"package_hit":packaged?(s.marked?"package_miss":"unmarked"):
++    s.reason=full?"full":extend?"draft_add":delta==DraftDelta::removed?"draft_off":
++        s.sealed?"package_hit":packaged?(s.marked?"package_miss":"unmarked"):
+         !s.trusted?"metadata":hit?"reuse":"cold";
+     s.meta_us=clock_us()-t;t=clock_us();
+-    const bool warmed=early && !s.sealed && !full && !s.trusted && early->take(parts,now);
++    const bool need_pair=!s.sealed && !extend && !full && !s.trusted;
++    const bool warmed=early && need_pair && early->take(parts,now);
+     if(early && !warmed)early->join();
+-    if(!s.sealed && !full && !s.trusted && (warmed || pair2311<H>(parts,now))){
++    if(need_pair && (warmed || pair2311<H>(parts,now))){
+         s.parallel2311=true;s.hashed=2;s.bytes=now[0].bytes+now[1].bytes;
+     }
+     for(size_t i=0;i<now.size();++i){
+         if(i<2 && s.parallel2311)continue;
+         auto&r=now[i];
+-        if(s.sealed || (hit && i<old.size() && same(r,old[i]))){
++        if(s.sealed || (extend && r.role!=3) || (hit && i<old.size() && same(r,old[i]))){
+             r.hash=old[i].hash;++s.reused;continue;
+         }
+         if(hit){

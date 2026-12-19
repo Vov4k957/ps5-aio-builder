@@ -53,6 +53,19 @@ def reject(fn):
 
 reject(lambda:sw.evidence(log,'33',1))
 reject(lambda:sw.evidence(log,'331',2))
+v16=log.replace('PS5V23.15','PS5V23.16')
+assert sw.evidence(v16,'331',1)[0]==stats
+current=v16.splitlines()[-4:]
+stale='\n'.join((current[0],current[2].replace('105','92'),current[1]))
+reject(lambda:sw.evidence(stale,'331',1))
+assert sw.evidence(stale,'331',1,restoring=True)[0]['free_mib'] is None
+late=stale.replace('at_ms=92 notify2','at_ms=34916 notify2')
+reject(lambda:sw.evidence(late,'331',1))
+assert sw.evidence(late,'331',1,restoring=True)[0]['ready_ms']==34916
+reject(lambda:sw.evidence(late,'331',2,restoring=True))
+reject(lambda:sw.evidence(late.replace('rc=0','rc=1'),'331',1,restoring=True))
+reject(lambda:sw.evidence(late,'332',1,restoring=True))
+reject(lambda:sw.evidence(v16.replace('complete=1 valid=1','complete=0 valid=1'),'331',1))
 reject(lambda:sw.measure(data,'f'*16,resp,20))
 reject(lambda:sw.measure(data+data,old['marker'],resp,20))
 reject(lambda:sw.measure(data+['live2312 task=2 seed_ok=0'],old['marker'],resp,20))
@@ -72,7 +85,12 @@ class Fake:
         self.recorded=[]
         self.fail=fail
         self.done=0
-    def inspect(self):
+    def inspect(self, *, restoring=False):
+        if self.fail=='slow' and self.recorded:
+            if self.s.step:
+                return self.s,self.current,sw.evidence(late,'331',1,restoring=restoring)[0]
+            assert restoring
+            return self.s,self.current,sw.evidence(stale,'331',0,restoring=True)[0]
         return self.s,self.current,stats
     def request(self,path):
         return {'data':[{'id':'synthetic'}]}
@@ -96,7 +114,7 @@ class Fake:
 
 
 with patch.object(sw.time,'sleep',lambda n:None):
-    for fail in ('','ack','cancel','answer','busy','foreign'):
+    for fail in ('','ack','cancel','answer','busy','foreign','slow'):
         with tempfile.TemporaryDirectory() as d:
             home=Path(d)
             fake=Fake(fail)
@@ -109,6 +127,8 @@ with patch.object(sw.time,'sleep',lambda n:None):
             else:
                 assert not fail and fake.done==24 and fake.recorded==list(range(1,13))+[0]
             assert (home/'session.json').exists()==(fail=='foreign')
+            if fail=='slow':
+                assert fake.done==0 and fake.recorded==[1,0]
             if fail=='foreign':
                 assert fake.recorded==[1]
             elif fail=='busy':
@@ -126,3 +146,7 @@ reject(lambda:sw.stream_result(wire))
 assert sw.stream_result(wire+b'data: [DONE]\n\n')['choices'][0]['message']['content']=='51'
 
 print("Offline: 12 profiles, 24 probes and restore, cancel, busy, lost ACK and foreign owner passed")
+
+lines16=[s.replace('PS5V23.15','PS5V23.16') for s in lines]
+assert old['parse'](lines16)['version']=='16'
+assert old['audit'](old['m'],old['answer'],lines16)['priced_pairs']==1

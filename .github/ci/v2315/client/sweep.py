@@ -1,4 +1,4 @@
-"""PS5LM 23.15. Dry run by default. A sweep never promotes a trial."""
+"""PS5LM 23.15/23.16. Dry run by default. A sweep never promotes a trial."""
 import argparse
 import contextlib
 import dataclasses
@@ -151,16 +151,20 @@ def snapshot(f):
     return menu
 
 
-def evidence(log, run, step):
-    lines = re.findall(r'PS5V23\.15 run='+run+r' at_ms=(\d+) ([^\r\n]+)',log)
-    ready = [int(t) for t,s in lines if s.startswith('notify2 kind=ready rc=0')]
+def evidence(log, run, step, *, restoring=False):
+    lines = re.findall(r'PS5V23\.1[56] run='+run+r' at_ms=(\d+) ([^\r\n]+)',log)
+    ready = [(i,int(t)) for i,(t,s) in enumerate(lines) if s.startswith('notify2 kind=ready rc=0')]
     require(ready and (not step or any(s == f'sweep15 ready step={step} temporary=1'
                                         for _,s in lines)), 'Ready not verified in app.log')
-    pool = [(int(a),int(b)) for at,s in lines
-            if int(at) >= ready[-1] for a,b in re.findall(r'^pool23 task=-?\d+ phase=\d+ complete=1 valid=1 rc=0 pool_B=\d+ free_B=(\d+) largest_B=(\d+)',s)]
-    require(pool, 'no complete memory sample')
-    return {'ready_ms':ready[-1], 'free_mib':min(a for a,_ in pool)//MIB,
-            'largest_mib':min(b for _,b in pool)//MIB}, [s for _,s in lines]
+    index,ms = ready[-1]
+    pool = [(int(a),int(b)) for at,s in lines[index+1:]
+            if int(at) >= ms for a,b in re.findall(r'^pool23 task=-?\d+ phase=\d+ complete=1 valid=1 rc=0 pool_B=\d+ free_B=(\d+) largest_B=(\d+)',s)]
+    # Recovery requires the exact signed session, Ready, snapshot and idle
+    # checks. A missing measurement must never keep a trial active.
+    require(restoring or not step or ms <= 8000, f'model launch {ms} ms exceeded 8 s')
+    require(pool or restoring, 'no complete memory sample')
+    return {'ready_ms':ms, 'free_mib':min(a for a,_ in pool)//MIB if pool else None,
+            'largest_mib':min(b for _,b in pool)//MIB if pool else None}, [s for _,s in lines]
 
 
 def measure(lines, marker, data, elapsed):
@@ -259,7 +263,7 @@ class Console:
         require(not empty or totals == (0,0), 'existing session, restart manually when free')
         return totals
 
-    def inspect(self):
+    def inspect(self, *, restoring=False):
         with self.ftp() as f:
             before = snapshot(f)
             self.idle(before['menu'])
@@ -281,7 +285,7 @@ class Console:
                 raise OSError('no sweep15 acknowledgement')
             require(snapshot(f) == before and s.active == digest(before['menu']), 'menu changed')
             log = get(f,'app.log',2097152,True).decode('utf8','replace')
-            return s, before, evidence(log,s.run,s.step)[0]
+            return s, before, evidence(log,s.run,s.step,restoring=restoring)[0]
 
     def submit(self, s, session, step, row, current, expected_counts=None):
         wire = s.command(session,step,row,key)
@@ -325,11 +329,11 @@ def jsonify_headers(headers):
     return {'Content-Type':'application/json', **(headers or {})}
 
 
-def wait_ready(console, old_run=None, timeout=55):
+def wait_ready(console, old_run=None, timeout=55, *, restoring=False):
     until = time.monotonic()+timeout
     while time.monotonic() < until:
         try:
-            state, current, stats = console.inspect()
+            state, current, stats = console.inspect(restoring=restoring)
             if state.run != old_run:
                 return state, current, stats
         except TRANSPORT:
@@ -361,14 +365,14 @@ def save_result(home, record, item):
 def restore(console, home, record):
     # A new challenge invalidates any not-yet-consumed command. Do not retry
     # delivery on a lost ACK. A disconnected controller can verify later.
-    state, current, stats = wait_ready(console)
+    state, current, stats = wait_ready(console,restoring=True)
     if state.step:
         require(state.owner==record['owner'] and state.base==digest(record['original']['menu']),
                 'another session, will not touch it')
         check(state,current,record,state.step)
         console.submit(state,record['owner'],0,{},current)
         time.sleep(2)
-        state,current,stats = wait_ready(console,state.run)
+        state,current,stats = wait_ready(console,state.run,restoring=True)
     check(state,current,record,0)
     save_result(home,record,dict(event='restored',run=state.run,**stats))
     (home/'session.json').unlink()
@@ -409,13 +413,16 @@ def run(console, home, rows):
             margin(control or stats,row,original['menu'])
             print('Trial',step,'of',len(rows),row,flush=True)
             save_result(home,record,dict(event='request',step=step,values=row))
+            sent = time.monotonic()
             console.submit(state,owner,step,row,current,counts)
             time.sleep(2)
             state,current,stats = wait_ready(console,state.run)
             check(state,current,record,step)
             record['last'] = state.run
             margin(stats,{},current['menu'])
-            save_result(home,record,dict(event='ready',step=step,run=state.run,**stats))
+            transition_ms = round((time.monotonic()-sent)*1000)
+            save_result(home,record,dict(event='ready',step=step,run=state.run,transition_ms=transition_ms,**stats))
+            require(transition_ms <= 15000, f'profile transition {transition_ms} ms exceeded 15 s')
             counts = console.idle(current['menu'],empty=True)
             models = console.request('/v1/models')['data']
             require(len(models)==1 and (model is None or model==models[0]['id']), 'model changed')

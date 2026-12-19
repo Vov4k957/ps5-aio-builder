@@ -1,0 +1,28 @@
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -1478,4 +1478,5 @@
+     int64_t  trim_due = 0, last_trim = last, last_figures = last;
+     int64_t next_sample13=0, next_report13=0;
++    bool ready_sample16=false;
+     bool warned13=false, active13=false;
+     size_t min_direct13=SIZE_MAX,min_flex13=SIZE_MAX;
+@@ -1529,4 +1530,9 @@
+         if (serving && !was_serving) {
+             notify(live.decision.empty() ? "PS5LM: ready, chat in a browser on this network" : "PS5LM: ready for decisions at /v1/systemone","ready");
++            // Force a complete post-Ready sample even if the memory peak
++            // was reached during a long package validation. Retry partial
++            // walks at the normal cadence, without touching the token path.
++            ready_sample16=true;
++            next_sample13=0;
+             log_memory("when ready");  // the weights, the cache and the compute buffers are all allocated by now
+             if (access("/data/PS5LM/boot-warmup", F_OK) == 0 && !g_warmup_fired.exchange(true)) std::thread(boot_warmup).detach();  // lever #5: boot warmup
+@@ -1588,5 +1594,8 @@
+                 pool23::publish(poolView23);
+                 announce(poolView23,now,warned13?ServerState::failed:live.state);
+-                if(high23 || busy13!=active13 || (busy13 && now>=next_report13) ||
++                const bool publish_ready16=ready_sample16 && serving && poolView23.complete &&
++                                           poolView23.valid && poolView23.error==0;
++                if(publish_ready16)ready_sample16=false;
++                if(publish_ready16 || high23 || busy13!=active13 || (busy13 && now>=next_report13) ||
+                    (!poolView23.complete && (peak23.incomplete & (peak23.incomplete-1))==0)){
+                     ps5lm13::log("pool23 task=%d phase=%d complete=%d valid=%d rc=%d pool_B=%llu free_B=%llu largest_B=%llu ranges=%u probes=%u walk_us=%llu sampled_peak_B=%llu complete_count=%u partial_count=%u new_peak=%d",
