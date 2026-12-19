@@ -859,51 +859,7 @@ jobs:
           set -euo pipefail
           dest=build/app-ps5/title/PPSA99575
           test -s "$dest/eboot.bin"
-          python3 - <<'ARCHIVE'
-          from pathlib import Path
-          from zipfile import ZipFile, ZIP_DEFLATED
-          root=Path('build/app-ps5/title/PPSA99575')
-          import json, os
-          param=json.loads((root/'sce_sys/param.json').read_text())
-          assert param['titleId']=='PPSA99575'
-          assert param['localizedParameters']['en-US']['titleName']=='PS5LM ${{ env.PS5LM_VARIANT }}'
-          report=Path('build/native-ci/result.json')
-          result=json.loads(report.read_text())
-          result.update(variant='${{ env.PS5LM_VARIANT }}',iq_grid=os.environ['IQ_GRID_0109'],ftp=os.environ['PS5LM_V19_FTP'])
-          report.write_text(json.dumps(result,indent=2)+'\n')
-          (root/'models').mkdir(exist_ok=True)
-          config=root/'config'
-          assert not config.exists() or (config.is_dir() and not any(config.iterdir()))
-          assert not list((root/'models').iterdir())
-          assert not any(p.name in ('app-args.txt','env.txt') for p in root.rglob('*'))
-          executable=['eboot.bin','sce_module/libc.prx']
-          for rel in executable:
-              f=root/rel
-              assert f.is_file() and not f.is_symlink() and f.stat().st_size>0
-              f.chmod(0o755)
-          tools=Path(os.environ['GITHUB_WORKSPACE'])/'.github/ci/v2313'
-          helper=('Pack-PS5LM.cmd','pack.py','README-RU.txt')
-          assert not (root/'ps5lm-pack.id').exists()
-          with ZipFile('PS5LM-${{ env.PS5LM_VARIANT }}.zip','w',ZIP_DEFLATED) as z:
-              for name in helper:
-                  data=(tools/name).read_bytes()
-                  if name.endswith('.cmd'):
-                      data=data.replace(b'\r\n',b'\n').replace(b'\n',b'\r\n')
-                  z.writestr(name,data)
-              for p in sorted(root.rglob('*')):
-                  if p != config:
-                      z.write(p,p.relative_to(root.parent))
-          with ZipFile('PS5LM-${{ env.PS5LM_VARIANT }}.zip') as z:
-              assert z.testzip() is None
-              assert all(z.getinfo(name).file_size>0 for name in helper)
-              assert 'PPSA99575/ps5lm-pack.id' not in z.namelist()
-              for rel in executable:
-                  e=z.getinfo('PPSA99575/'+rel)
-                  assert e.create_system==3 and ((e.external_attr>>16)&0o777)==0o755
-              assert z.getinfo('PPSA99575/models/').is_dir()
-              assert not any(n.startswith('PPSA99575/config/') for n in z.namelist())
-              assert z.getinfo('PPSA99575/eboot.bin').file_size>0
-          ARCHIVE
+          python3 "$GITHUB_WORKSPACE/.github/ci/v2313/archive.py" "${{ env.PS5LM_VARIANT }}"
           stat --format='%n %s bytes' PS5LM-${{ env.PS5LM_VARIANT }}.zip
           sha256sum PS5LM-${{ env.PS5LM_VARIANT }}.zip
 
