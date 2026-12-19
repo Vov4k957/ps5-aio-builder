@@ -18,11 +18,19 @@ git apply "$ci/app.patch"
 python3 "$ci/app.py" "$app"
 grep -Fq "boot version=23.final grid=$IQ_GRID_0109 ftp=$PS5LM_V19_FTP" "$app/main.cpp"
 grep -Fq 'PS5V23.final run=' "$llama/ggml/include/ps5lm-v13.h"
-g++ -std=c++17 -O1 -pthread -I"$llama/ggml/include" -I"$llama/tools/server" "$ci/test.cpp" -o "$tmp/model"
-"$tmp/model" "$tmp"
-g++ -std=c++20 -O1 -I"$app" "$ci/screen.cpp" -o "$tmp/screen"
-"$tmp/screen"
-g++ -std=c++20 -O1 -I"$app" -I"$llama/vendor" "$ci/menu.cpp" "$app/settings.cpp" -o "$tmp/menu"
-"$tmp/menu" "$ci/menu-defaults.json" "$ci/../v2310/menu-defaults.json"
+source "$ci/../fast/parallel.sh"
+check_model() {
+    g++ -std=c++17 -O1 -pthread -I"$llama/ggml/include" -I"$llama/tools/server" "$ci/test.cpp" -o "$tmp/model"
+    "$tmp/model" "$tmp"
+}
+check_screen() {
+    g++ -std=c++20 -O1 -I"$app" "$ci/screen.cpp" -o "$tmp/screen"
+    "$tmp/screen"
+}
+check_menu() {
+    g++ -std=c++20 -O1 -I"$app" -I"$llama/vendor" "$ci/menu.cpp" "$app/settings.cpp" -o "$tmp/menu"
+    "$tmp/menu" "$ci/menu-defaults.json" "$ci/../v2310/menu-defaults.json"
+}
+ps5lm_parallel check_model check_screen check_menu
 python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import client;print(client.tests())' "$ci" | node
 echo "V23.final verification complete"

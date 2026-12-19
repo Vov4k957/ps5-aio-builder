@@ -4,6 +4,10 @@ on:
     branches: ['ci/ps5lm-fast']
   workflow_dispatch:
     inputs:
+      cold_build:
+        description: Rebuild from scratch with serial checks and no restored caches
+        type: boolean
+        default: false
       disable_0109:
         description: Build only the diagnostic variant without 0109
         type: boolean
@@ -19,50 +23,63 @@ jobs:
     name: PS5LM V23.12 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    container:
-      # Official Debian image; trixie supplies compatible LLVM19/SPIRV host tools.
-      image: debian:trixie-20261020-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
-      options: --cpus 4
     defaults:
       run:
-        shell: bash
+        shell: bash ../.github/ci/fast/exec.sh {0}
     env:
       DEBIAN_FRONTEND: noninteractive
       BUILD_JOBS: '4'
+      PS5LM_COLD: ${{ inputs.cold_build && 'true' || 'false' }}
       PS5LM_V19_FTP: ${{ inputs.legacy_ftp && 'legacy' || 'fast' }}
       IQ_GRID_0109: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'disabled' || 'enabled' }}
       PS5LM_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'V23.12-control' || 'V23.12' }}
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
-      - name: Public cross-build prerequisites
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential ccache zstd nodejs git ca-certificates wget curl unzip rsync cmake ninja-build \
-            clang-19 llvm-19-dev lld-19 libclang-rt-19-dev libclang-19-dev libclang-cpp19-dev \
-            libllvmspirvlib-19-dev libclc-19-dev spirv-tools spirv-headers glslang-tools \
-            meson pkgconf flex bison python3 python3-mako python3-yaml python3-packaging python3-setuptools \
-            zlib1g-dev libzstd-dev libffi-dev libedit-dev libxml2-dev libvulkan-dev glslc ffmpeg xxd
-          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
       - name: Fetch CI helpers
         uses: actions/checkout@v4
         with:
           persist-credentials: false
           sparse-checkout: .github/ci
-      - name: Fetch exact upstream source
+      - name: Refresh dependency image weekly
+        id: epoch
+        shell: bash
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore Debian and cross-build prerequisites
+        if: env.PS5LM_COLD != 'true'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/ps5lm-image
+          key: ps5lm-image-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-${{ hashFiles('.github/ci/fast/Dockerfile') }}
+      - name: Verify or build the toolchain image
+        id: image
+        shell: bash
+        run: bash .github/ci/fast/image.sh
+      - name: Restore pinned downloads
+        if: env.PS5LM_COLD != 'true'
+        uses: actions/cache@v5
+        with:
+          path: .ci-cache/downloads
+          key: ps5lm-downloads-v1-${{ hashFiles('.github/ci/fast/pins.sh', '.github/ci/fast/sources.sh', '.github/ci/fast/native.py') }}
+      - name: Restore host compiler cache
+        if: env.PS5LM_COLD != 'true'
+        uses: actions/cache@v5
+        with:
+          path: .ci-cache/host
+          key: ps5lm-host-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-${{ github.sha }}
+          restore-keys: |
+            ps5lm-host-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-
+      - name: Verify cache invalidation and parallel failure handling
+        working-directory: ps5lm
+        shell: bash ../.github/ci/fast/exec.sh {0} native
+        run: bash "$GITHUB_WORKSPACE/.github/ci/fast/check.sh"
+      - name: Fetch exact upstream, pinned PRs, submodules and UI
+        working-directory: ps5lm
+        shell: bash ../.github/ci/fast/exec.sh {0} native
         run: |
-          git init ps5lm
-          cd ps5lm
-          git fetch --depth=1 https://github.com/cobanov/PS5LM.git 96efdab0b15c9d568fd5d6ac7c81154b69935086
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "96efdab0b15c9d568fd5d6ac7c81154b69935086"
-      - name: Pinned llama.cpp and UI sources
-        run: |
-          # Container root differs from the runner owner. Trust only this checkout,
-          # in the disposable job container; never use safe.directory='*'.
-          cd ps5lm
-          git config --global --add safe.directory "$PWD"
-          git submodule update --init --depth 1
+          if [[ "$PS5LM_COLD" != true ]]; then
+              CCACHE_DIR="$GITHUB_WORKSPACE/.ci-cache/host" ccache --zero-stats
+          fi
+          bash "$GITHUB_WORKSPACE/.github/ci/fast/sources.sh"
       - name: Apply dashboard fix and pin original browser assets
         working-directory: ps5lm
         run: |
@@ -87,19 +104,12 @@ jobs:
           export PS5LM_PREBUILT_UI=ON''')
           replace('scripts/test-native-build.sh', "'omitted; native console dashboard is built'", "'pinned b12641; embedded browser and native dashboard'")
           PY
-          curl -fL --retry 3 'https://huggingface.co/buckets/ggml-org/llama-ui/resolve/b12641/dist.tar.gz?download=true' -o /tmp/ui.tar.gz
           echo '88c4eae05d497b4c3a27f0d073d8e378bab9b48ac641eb524c7ee83cff416360  /tmp/ui.tar.gz' | sha256sum -c
       - name: Preflight pinned PRs 137, 157, 159, 165, 166 and package support
         working-directory: ps5lm
         run: |
           set -euo pipefail
-          up=https://github.com/cobanov/PS5LM.git
-          plan=830ad75abdd7808ac2ef15958fce33bd72ae311e
-          base=dc46c95999e7a263bfaed2b31854f519547d40c3
-          prefix=870384b91dced6a57052cab9a73b6f8b3f90a224
-          iq=519c5c1bf00cecadd8aa62444dc75ecdf4fbad60
-          warm=8edfef5ed7dadd4105a186da5bbea14a3ff8cb9e
-          git fetch --no-tags --depth=1 "$up" "$base" "$plan" "$prefix" "$iq" "$warm"
+          source "$GITHUB_WORKSPACE/.github/ci/fast/pins.sh"
           git diff "$base" "$plan" -- ps5/app/main.cpp ps5/app/model_plan{.cpp,.hpp,_test.cpp} | git apply -
           c++ -std=c++17 -O1 ps5/app/model_plan{_test,}.cpp -o /tmp/check-plan
           /tmp/check-plan
@@ -804,18 +814,21 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/ci/v2312/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
-        working-directory: ps5lm
+        shell: bash
         run: |
-          abi=$(bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" key scripts/test-native-build.sh)
+          abi=$(docker exec ps5lm-build bash -eo pipefail -c 'bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" key scripts/test-native-build.sh')
+          [[ $abi =~ ^[0-9a-f]{64}$ ]]
           echo "abi=$abi" >> "$GITHUB_OUTPUT"
 
       - name: Restore compiled RADV and Vulkan headers
+        if: env.PS5LM_COLD != 'true'
         uses: actions/cache@v5
         with:
           path: .ci-cache/radv
           key: ps5lm-radv-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}
 
       - name: Restore C and C++ compiler cache
+        if: env.PS5LM_COLD != 'true'
         uses: actions/cache@v5
         with:
           path: .ci-cache/objects
@@ -823,10 +836,21 @@ jobs:
           restore-keys: |
             ps5lm-ccache-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-
 
+      - name: Restore Vulkan shader generation cache
+        if: env.PS5LM_COLD != 'true'
+        uses: actions/cache@v5
+        with:
+          path: .ci-cache/shaders
+          key: ps5lm-shaders-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-${{ hashFiles('ps5lm/third_party/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/**', '.github/ci/fast/shader.py', '.github/ci/fast/0133-ci.patch') }}
+          restore-keys: |
+            ps5lm-shaders-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-
+
       - name: Build patched RADV and title, inspect ELF and FSELF
         working-directory: ps5lm
-        run: scripts/test-native-build.sh
+        shell: bash ../.github/ci/fast/exec.sh {0} native
+        run: bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh"
       - name: Verify and archive title with empty models directory
+        shell: bash ../.github/ci/fast/exec.sh {0} native
         working-directory: ps5lm
         run: |
           set -euo pipefail
@@ -878,3 +902,7 @@ jobs:
             ps5lm/PS5LM-${{ env.PS5LM_VARIANT }}.zip
             ps5lm/build/native-ci/result.json
           if-no-files-found: error
+      - name: Stop the disposable compiler container
+        if: always() && steps.image.outcome == 'success'
+        shell: bash
+        run: docker rm -f ps5lm-build

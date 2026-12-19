@@ -52,13 +52,25 @@ Path(sys.argv[2]).with_name("rows.inc").write_text(d[a:b]+"""
 ggml_tensor * llama_model_dflash::graph_base::lookup(ggml_tensor *inp_tokens) {
 """+d[c:e]+"    return inpL;\n}\n"+g[x:y]+"}\n")
 PY
-c++ -std=c++17 -O1 -I"$tmp" "$ci/test-rows.cpp" -o "$tmp/rows"
-"$tmp/rows"
-c++ -std=c++17 -O1 -I"$tmp" "$ci/test-dflash.cpp" -o "$tmp/dflash"
-"$tmp/dflash"
-c++ -std=c++17 -O1 -pthread -I"$server" -I"$tmp" "$ci/test-pairs.cpp" -o "$tmp/pairs"
-"$tmp/pairs"
-c++ -std=c++17 -O1 -I"$app" "$ci/test-package.cpp" "$app/model_plan.cpp" -o "$tmp/package"
-"$tmp/package"
-c++ -std=c++20 -O1 -I"$app" -I"$llama/vendor" "$ci/test-profile.cpp" "$app/settings.cpp" -o "$tmp/profile"
-"$tmp/profile"
+source "$ci/../fast/parallel.sh"
+check_rows() {
+    c++ -std=c++17 -O1 -I"$tmp" "$ci/test-rows.cpp" -o "$tmp/rows"
+    "$tmp/rows"
+}
+check_draft() {
+    c++ -std=c++17 -O1 -I"$tmp" "$ci/test-dflash.cpp" -o "$tmp/dflash"
+    "$tmp/dflash"
+}
+check_pairs() {
+    c++ -std=c++17 -O1 -pthread -I"$server" -I"$tmp" "$ci/test-pairs.cpp" -o "$tmp/pairs"
+    "$tmp/pairs"
+}
+check_package() {
+    c++ -std=c++17 -O1 -I"$app" "$ci/test-package.cpp" "$app/model_plan.cpp" -o "$tmp/package"
+    "$tmp/package"
+}
+check_profile() {
+    c++ -std=c++20 -O1 -I"$app" -I"$llama/vendor" "$ci/test-profile.cpp" "$app/settings.cpp" -o "$tmp/profile"
+    "$tmp/profile"
+}
+ps5lm_parallel check_rows check_draft check_pairs check_package check_profile

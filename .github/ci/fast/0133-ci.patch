@@ -1,0 +1,23 @@
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -247,6 +247,11 @@
+     )
+     target_sources(ggml-vulkan PRIVATE ${_ggml_vk_header})
+
++    set(_ps5lm_shader_launcher)
++    if (DEFINED ENV{PS5LM_SHADER_WRAPPER})
++        set(_ps5lm_shader_launcher "python3" "$ENV{PS5LM_SHADER_WRAPPER}")
++    endif()
++
+     foreach (file_full ${_ggml_vk_shader_files})
+         get_filename_component(file ${file_full} NAME)
+         set (_ggml_vk_target_cpp "${CMAKE_CURRENT_BINARY_DIR}/${file}.cpp")
+@@ -254,7 +259,7 @@
+         add_custom_command(
+             OUTPUT  ${_ggml_vk_target_cpp}
+             DEPFILE ${_ggml_vk_target_cpp}.d
+-            COMMAND ${_ggml_vk_genshaders_cmd}
++            COMMAND ${_ps5lm_shader_launcher} ${_ggml_vk_genshaders_cmd}
+                 --glslc      ${Vulkan_GLSLC_EXECUTABLE}
+                 --source     ${file_full}
+                 --output-dir ${_ggml_vk_output_dir}

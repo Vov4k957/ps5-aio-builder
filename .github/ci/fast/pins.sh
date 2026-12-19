@@ -1,0 +1,7 @@
+upstream=96efdab0b15c9d568fd5d6ac7c81154b69935086
+up=https://github.com/cobanov/PS5LM.git
+plan=830ad75abdd7808ac2ef15958fce33bd72ae311e
+base=dc46c95999e7a263bfaed2b31854f519547d40c3
+prefix=870384b91dced6a57052cab9a73b6f8b3f90a224
+iq=519c5c1bf00cecadd8aa62444dc75ecdf4fbad60
+warm=8edfef5ed7dadd4105a186da5bbea14a3ff8cb9e

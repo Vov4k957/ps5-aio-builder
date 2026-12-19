@@ -129,19 +129,22 @@ new file mode 100644
      if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
      int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
      if(m<0) return;
---- a/include/llama.h
-+++ b/include/llama.h
-@@ -1778,6 +1778,7 @@
-
-     // Returns the seed used by the sampler if applicable, LLAMA_DEFAULT_SEED otherwise
-     LLAMA_API uint32_t llama_sampler_get_seed(const struct llama_sampler * smpl);
-+    LLAMA_API float llama_sampler_min_p2312(struct llama_sampler * chain);
-
-     /// @details Sample and accept a token from the idx-th output of the last evaluation
-     // For multiple outputs from one sampler, call this function in output order without gaps.
+diff --git a/ggml/include/ps5lm-minp2312.h b/ggml/include/ps5lm-minp2312.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/include/ps5lm-minp2312.h
+@@ -0,0 +1,4 @@
++#pragma once
++#include "llama.h"
++// Private readback shared only by the sampler and the server.
++extern "C" LLAMA_API float llama_sampler_min_p2312(struct llama_sampler * chain);
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
-@@ -4377,6 +4377,23 @@
+@@ -1,2 +1,3 @@
+ #include "ps5lm-exit2311.h"
++#include "ps5lm-minp2312.h"
+ #include "llama-sampler.h"
+@@ -4377,6 +4378,23 @@
 
  // utils
 
@@ -374,13 +377,14 @@ new file mode 100644
      return last;
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  #include "ps5lm-inventory2311.hpp"
 +#include "ps5lm-live2312.h"
++#include "ps5lm-minp2312.h"
  #include "ps5lm-exit2311.h"
  #include "ps5lm-block2.h"
  #include "ps5lm-block236.h"
-@@ -589,6 +590,7 @@
+@@ -589,6 +591,7 @@
  struct server_slot {
      int id;
      ps5lm13::Window diag13;
@@ -388,7 +392,7 @@ new file mode 100644
      ps5lm15::Request perf15;
      ps5lm13::HintTrial trial14;
      ps5lm22::Output output22;
-@@ -1153,6 +1155,13 @@
+@@ -1153,6 +1156,13 @@
                              perf15.first?perf15.first-task->entered2311:0ULL,U2311(ps5lm13::us()-task->entered2311),
                              perf15.own2311,perf15.previous2311,perf15.wait_us-perf15.own2311-perf15.previous2311);
                      }
@@ -402,7 +406,7 @@ new file mode 100644
                      perf15.finish(task->id,task->queued13,aborted13);
                      if(!task->view233_key.empty() && task->role17==ps5lm17::Role::chat &&
                          !aborted13 && !perf15.cancelled && !ps5lm13::restart_needed() &&
-@@ -1819,6 +1828,8 @@
+@@ -1819,6 +1829,8 @@
 
          params_base = params;
          package22=0;
@@ -411,7 +415,7 @@ new file mode 100644
          if (params_base.n_ctx_checkpoints > 16) {
              params_base.n_ctx_checkpoints = 16;
          }
-@@ -1832,6 +1843,18 @@
+@@ -1832,6 +1844,18 @@
                                          params_base.speculative.types.end(),
                                          COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
          const bool has_spec = has_draft || spec_mtp;
@@ -430,7 +434,7 @@ new file mode 100644
 
          if (callback_state) {
              std::vector<std::string> stages = {"text_model"};
-@@ -2179,6 +2202,14 @@
+@@ -2179,6 +2203,14 @@
              ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
          }
 
@@ -445,7 +449,7 @@ new file mode 100644
          if (spec) {
              SRV_TRC("%s", "speculative decoding context initialized\n");
          } else {
-@@ -2308,7 +2339,7 @@
+@@ -2308,7 +2340,7 @@
 
              // Bind all flavors of persistent state to every byte of the
              // installed package. The digest is computed once per load.
@@ -454,7 +458,7 @@ new file mode 100644
              pmf1_fingerprint fp;
              fp.format_version = 1;
              fp.n_ctx          = n_ctx;
-@@ -2480,29 +2511,34 @@
+@@ -2480,29 +2512,34 @@
      struct Package2311 {
          uint64_t id=0;
          bool fake=false;
@@ -495,7 +499,7 @@ new file mode 100644
      }
      static void observe_package2311(Package2311 key,uint64_t verified){
          if(!key.id)return;
-@@ -2521,8 +2557,9 @@
+@@ -2521,8 +2558,9 @@
              if(std::fclose(f)!=0 || !ok || std::rename(tmp.c_str(),path.c_str()))std::remove(tmp.c_str());
          }
      }
@@ -506,7 +510,7 @@ new file mode 100644
          if (package22) return package22;
          const auto start=ps5lm13::us();
          disk_fast_hasher h;
-@@ -2539,16 +2576,25 @@
+@@ -2539,16 +2577,25 @@
          if(!params_base.mmproj.path.empty())files232.push_back({params_base.mmproj.path,4,0});
          const auto *choice232=std::getenv("PS5LM_FILE_CHECK");
          const bool full232=choice232 && !std::strcmp(choice232,"Полный");
@@ -535,7 +539,7 @@ new file mode 100644
          const bool ok=complete232 && result232.ok && stable2311;
          ps5lm13::log("files2311 package=%d fake=%d stable=%d parallel=%d trusted=%d full_mode=%d",
              int(pkg2311.id!=0),int(pkg2311.fake),int(stable2311),int(result232.parallel2311),
-@@ -3193,12 +3239,33 @@
+@@ -3193,12 +3240,33 @@
                      }
                  }
                  if(task.type==SERVER_TASK_TYPE_COMPLETION && task.role17==ps5lm17::Role::chat){
@@ -574,7 +578,7 @@ new file mode 100644
                  if(ps5lm22::detail() && task.type==SERVER_TASK_TYPE_COMPLETION)
                      ps5lm13::log("reason23 task=%d role=%d valid=%d open=%d closed=%d prompt_B=%zu budget=%d ctl=%d predict=%d",
                          int(task.id),int(task.role17)+1,int(o22.valid),int(o22.in),int(o22.closed),
-@@ -5712,6 +5779,8 @@
+@@ -5712,6 +5780,8 @@
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
@@ -583,7 +587,7 @@ new file mode 100644
                          };
 
                          drafting.push_back(&slot);
-@@ -7779,6 +7848,7 @@
+@@ -7779,6 +7849,7 @@
  // generator-like API for HTTP response generation
  // may have bypass_sleep = true if the task does not use ctx_server
  struct server_res_generator : server_res_spipe {
@@ -591,7 +595,7 @@ new file mode 100644
      server_response_reader rd;
      server_queue * queue_awake = nullptr; // set while this response keeps the server awake
      server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
-@@ -7828,8 +7898,12 @@
+@@ -7828,8 +7899,12 @@
              const char * trace_kind) {
      GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
      const auto entered2311=ps5lm13::us();
@@ -605,7 +609,7 @@ new file mode 100644
      auto completion_id = gen_chatcmplid();
      auto & rd = res->rd;
      auto & params = this->params;
-@@ -7923,6 +7997,7 @@
+@@ -7923,6 +7998,7 @@
              task.params.res_type          = res_type;
              task.params.oaicompat_cmpl_id = completion_id;
              task.entered2311=entered2311;
@@ -613,7 +617,7 @@ new file mode 100644
              task.queued13=ps5lm13::us();
              if (trace_kind) {
                  // This ID was generated by the server, never taken from a request header.
-@@ -9354,6 +9429,10 @@
+@@ -9354,6 +9430,10 @@
 
  std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {
      auto res = create_response();
@@ -624,7 +628,7 @@ new file mode 100644
      const json request_data = json::parse(req.body);
      std::string filename = request_data.at("filename");
      if (!fs_validate_filename(filename)) {
-@@ -9390,6 +9469,10 @@
+@@ -9390,6 +9470,10 @@
 
  std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot) {
      auto res = create_response();
@@ -635,7 +639,7 @@ new file mode 100644
      const json request_data = json::parse(req.body);
      std::string filename = request_data.at("filename");
      if (!fs_validate_filename(filename)) {
-@@ -9427,6 +9510,10 @@
+@@ -9427,6 +9511,10 @@
 
  std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const server_http_req & req, int id_slot) {
      auto res = create_response();
@@ -646,7 +650,7 @@ new file mode 100644
      auto & rd = res->rd;
      {
          server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
-@@ -9454,6 +9541,10 @@
+@@ -9454,6 +9542,10 @@
 
  std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(const server_http_req & req, task_response_type res_type) {
      auto res = create_response();
@@ -657,7 +661,7 @@ new file mode 100644
      if (!params.embedding) {
          res->error(format_error_response("This server does not support embeddings. Start it with `--embeddings`", ERROR_TYPE_NOT_SUPPORTED));
          return res;
-@@ -9573,6 +9664,10 @@
+@@ -9573,6 +9665,10 @@
 
  std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const server_http_req & req) {
      auto res = create_response();
@@ -668,7 +672,7 @@ new file mode 100644
      if (!params.embedding || params.pooling_type != LLAMA_POOLING_TYPE_RANK) {
          res->error(format_error_response("This server does not support reranking. Start it with `--reranking`", ERROR_TYPE_NOT_SUPPORTED));
          return res;
-@@ -9721,6 +9816,10 @@
+@@ -9721,6 +9817,10 @@
 
  std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const server_http_req & req, json body) {
      auto res = create_response();
