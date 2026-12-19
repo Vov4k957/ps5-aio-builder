@@ -876,6 +876,7 @@ jobs:
           sha256sum PS5LM-${{ env.PS5LM_VARIANT }}.zip
 
       - name: Check optional V24 desktop archive
+        shell: bash
         run: |
           python3 -m zipfile -t PS5LM-V24-client.zip
           cp PS5LM-V24-client.zip ps5lm/
