@@ -1,4 +1,4 @@
-"""Offline v23.1 through v23.final-v2. Input is quant-v22.tsv plus optional app.log from the same run.
+"""Offline v23.1 through v23.11, including both v23.final variants. Input is quant-v22.tsv plus optional app.log from the same run.
 Only committed, single-slot requests have a Z row. The older moment file and
 uncommitted calibration rows cannot establish completeness and are not pooled.
 """
@@ -102,7 +102,7 @@ def logs(data,path):
         if int(nums.get('run',0))!=data['run']:continue
         task=int(nums.get('task',-1));fields={k:int(v) for k,v in nums.items() if k not in ('task','run')}
         version=match.group(1)
-        if version not in ('1','2','3','6','10','final','final-v2'):raise ValueError('unrecognized log version')
+        if version not in ('1','2','3','6','10','11','final','final-v2'):raise ValueError('unrecognized log version')
         versions.add(version)
         if ' end23 ' in line and fields.get('cancelled')==1:
             data['cancelled'].append(dict(task=task,epoch=fields.get('epoch')))
@@ -116,7 +116,7 @@ def logs(data,path):
         if event=='end23' and fields.get('epoch')==item['epoch']:
             if task in latest:raise ValueError('duplicate end')
             latest[task]=0 if fields.get('cancelled') else fields.get('complete')
-        if event in ('span','storage','sampling','tokens22','reason23','reasoning_end','begin23','end23','draft22','request_end','vk22','pool23','layout23'):
+        if event in ('span','storage','sampling','tokens22','reason23','reasoning_end','begin23','end23','draft22','request_end','exit2311','timing2311','choice2311','price2311','isolate2311','vk22','pool23','layout23'):
             tag=re.search(r'phase=(\w+)',line)
             if tag:fields['phase']=tag[1]
             item.setdefault('events',{}).setdefault(event,[]).append(fields)
@@ -124,8 +124,18 @@ def logs(data,path):
     data['version']=versions.pop()
     for task in list(data['tasks']):
         row=data['tasks'][task]
-        if data['version'].startswith('final') and row['execution'].keys()!=row['batches'].keys():
+        if (data['version'].startswith('final') or data['version']=='11') and row['execution'].keys()!=row['batches'].keys():
             latest[task]=0
+        events=row.get('events',{})
+        route=events.get('timing2311',[])
+        chosen=events.get('choice2311',[])
+        if len(route)==1 and route[0].get('first_us',0):
+            r=route[0]
+            row['first_us']=r['first_us']
+            if len(chosen)==1 and not chosen[-1].get('attempt') and chosen[-1].get('priced') and chosen[-1].get('past')==row['cached']:
+                # No queue or request preparation in the estimate. Writer waits
+                # are included in these stages, not added again.
+                row['kv_forecast_error_us']=r['route_us']+r['prefill_us']-chosen[-1]['predicted_us']
         if latest.get(task)!=1:
             del data['tasks'][task];data['discarded'].append(task)
     if not data['tasks']:raise ValueError('no matching complete request in app.log')

@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V23.final-v2 - Grouped settings, benchmark accounting and model verification
+name: PS5LM PPSA99575 V23.11 - XHigh reasoning, isolated KV, storage and startup
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -16,7 +16,7 @@ permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5LM V23.final-v2 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
+    name: PS5LM V23.11 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
@@ -31,7 +31,7 @@ jobs:
       BUILD_JOBS: '4'
       PS5LM_V19_FTP: ${{ inputs.legacy_ftp && 'legacy' || 'fast' }}
       IQ_GRID_0109: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'disabled' || 'enabled' }}
-      PS5LM_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'V23.final-v2-control' || 'V23.final-v2' }}
+      PS5LM_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'V23.11-control' || 'V23.11' }}
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
       - name: Public cross-build prerequisites
@@ -771,31 +771,34 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/ci/v20/check.sh"
       - name: Verify V21 live reasoning control and sampler diagnostics
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V21}" bash "$GITHUB_WORKSPACE/.github/ci/v21/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V21}" bash "$GITHUB_WORKSPACE/.github/ci/v21/check.sh"
       - name: Verify V22 cache selection, menu migration and calibration
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V22}" bash "$GITHUB_WORKSPACE/.github/ci/v22/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V22}" bash "$GITHUB_WORKSPACE/.github/ci/v22/check.sh"
       - name: Verify V23.1 counters, memory pool, menu and independent coding fixtures
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V23.1}" bash "$GITHUB_WORKSPACE/.github/ci/v23/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V23.1}" bash "$GITHUB_WORKSPACE/.github/ci/v23/check.sh"
       - name: Verify V23.2 file identity, wire budget, APR and restore policy
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V23.2}" bash "$GITHUB_WORKSPACE/.github/ci/v232/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V23.2}" bash "$GITHUB_WORKSPACE/.github/ci/v232/check.sh"
       - name: Verify V23.3 Qwen history, bounded progress and prefix estimates
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V23.3}" bash "$GITHUB_WORKSPACE/.github/ci/v233/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V23.3}" bash "$GITHUB_WORKSPACE/.github/ci/v233/check.sh"
       - name: Verify V23.4-6 APR scheduling, expert cache, FFN, replay and Ready migration
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V23.6}" bash "$GITHUB_WORKSPACE/.github/ci/v236/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V23.6}" bash "$GITHUB_WORKSPACE/.github/ci/v236/check.sh"
       - name: Verify V23.7-10 attention, draft, rollback, Swift profiles and menu migration
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V23.10}" bash "$GITHUB_WORKSPACE/.github/ci/v2310/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V23.10}" bash "$GITHUB_WORKSPACE/.github/ci/v2310/check.sh"
       - name: Verify final menu, pool, file identity, PLE, prefetch and Vulkan controls
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.final-v2/V23.final}" bash "$GITHUB_WORKSPACE/.github/ci/v23final/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V23.final}" bash "$GITHUB_WORKSPACE/.github/ci/v23final/check.sh"
       - name: Validate final menu, request accounting, model files and cancellation
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v23v2/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V23.11/V23.final-v2}" bash "$GITHUB_WORKSPACE/.github/ci/v23v2/check.sh"
+      - name: Verify V23.11 XHigh, cache isolation, adjacent checkpoints, accounting and startup
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v2311/check.sh"
       - name: Fingerprint the driver build inputs
         id: toolchain
         working-directory: ps5lm

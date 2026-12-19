@@ -1,0 +1,50 @@
+--- a/ps5/app/dashboard.cpp
++++ b/ps5/app/dashboard.cpp
+@@ -2198,6 +2198,18 @@
+             const float x=kListX+(r.group<nRoot2?68:94);
+             put(l,f.regular,key=="PS5LM_MEASURE_FINAL"?"Измерения производительности":r.label,x,y+36,26,changed?kBlue:kInk);
+             std::string note=r.help;
++            const auto &usage=ps5lm13::space2311;
++            const auto sample=usage.at.load();
++            if(sample){
++                const auto mib=[](const auto &v){return std::to_string((v.load()+524288)/1048576);};
++                std::string measured;
++                if(key=="--sys-cache-dir")measured="Всего "+mib(usage.sys)+" МиБ, другие профили "+mib(usage.other)+" МиБ";
++                if(key=="--sys-cache-mib")measured="Текущий "+mib(usage.active)+" МиБ, вне учёта "+mib(usage.unknown)+" МиБ";
++                if(key=="--cache-disk")measured="Всего "+mib(usage.disk)+" МиБ, точки "+mib(usage.points)+" МиБ";
++                if(key=="--slot-save-path")measured="Сохранения "+mib(usage.slots)+" МиБ";
++                if(!measured.empty() && sample==usage.at.load())
++                    note=measured+(usage.errors.load()?" (частично)":"")+" · "+std::to_string((ps5lm13::us()-sample)/1000000)+" с назад";
++            }
+             if (key=="--ctx-checkpoints" && settings_.config11.memory_only())note="Без SSD доступно до двух точек.";
+             if (key=="--spec-draft-n-max" && settings_.config11.value("--spec-type","none")=="none")note="Не применяется при выключенном DFlash2.";
+             put(l,f.regular,f.regular.font->fit(note,20,kRight-x-375),x,y+66,20,kInk2);
+--- a/ps5/app/main.cpp
++++ b/ps5/app/main.cpp
+@@ -912,7 +912,7 @@
+     auto initial18=package10::discover(sandbox_path("/app0/models"));
+     const auto bytes18=initial18.error.empty()?package10::scratch18(initial18.model,boot11):0;
+     const int env18=setenv("GGML_VK_PREALLOC_X",std::to_string(bytes18).c_str(),1);
+-    ps5lm13::log("boot version=23.final-v2 grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
++    ps5lm13::log("boot version=23.11 grid=enabled ftp=fast ctx=%d moe=%d",boot11.number("-c",0),boot11.number("--moe-cache-mib",0));
+     ps5lm13::log("scratch bytes=%llu env_ok=%d kv_heads=%u dk=%u dv=%u k=%s v=%s ub=%d",
+         (unsigned long long)bytes18,int(env18==0),initial18.model.n_head_kv,
+         initial18.model.key_length,initial18.model.value_length,
+@@ -1275,7 +1275,7 @@
+         const bool unloaded = choice.size() == 1 && choice.front() == "none";
+         if (!choice.empty()) unlink(g_files.choice.c_str());
+         if (!pkg.error.empty()) {
+-            ps5lm::log_line("V23.final-v2 package: %s\n", pkg.error.c_str());
++            ps5lm::log_line("V23.11 package: %s\n", pkg.error.c_str());
+             notify(("PS5LM: " + pkg.error).c_str());
+         } else if (!unloaded && package10::publish_parts(pkg)) {
+             if (boot11.value("--spec-type")=="draft-dflash2" &&
+@@ -1327,7 +1327,7 @@
+                 commit11=false;
+                 notify("PS5LM: could not configure the draft from the package.");
+             }
+-            ps5lm::log_line("V23.final-v2 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
++            ps5lm::log_line("V23.11 draft candidates=%zu DFlash2=%d depth=%d\n",pkg.drafts.size(),
+                 int(valid && mode=="draft-dflash2"),boot11.number("--spec-draft-n-max",3));
+             model_part.model_label=base_name(path);
+             model_part.model_arch=info.arch;
