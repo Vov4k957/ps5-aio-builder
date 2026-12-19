@@ -14,7 +14,7 @@ diff --git a/ps5/app/screen_final.hpp b/ps5/app/screen_final.hpp
 
  namespace screen_final {
  // Admission budget, not a measured upper bound. Include a separate allowance
-@@ -14,27 +20,73 @@
+@@ -14,27 +20,101 @@
             v.free>=reserve+screen && v.largest>=(after?16*MiB:4*framebuffer) &&
             flex>=(after?8:16)*MiB;
  }
@@ -68,8 +68,7 @@ diff --git a/ps5/app/screen_final.hpp b/ps5/app/screen_final.hpp
 +}
 +// Both paths are allocated at boot. No heap, HTTP mutex or server join
 +// on the emergency path. Publish one complete choice or leave it untouched.
-+inline bool save_switch(const char *tmp,const char *path,bool menu){
-+    const char *line=menu?"menu2313\n":"model2313\n";
++inline bool save_choice(const char *tmp,const char *path,const char *line){
 +    const size_t n=std::strlen(line);
 +    const int fd=::open(tmp,O_CREAT|O_TRUNC|O_WRONLY,0600);
 +    if(fd<0)return false;
@@ -77,6 +76,35 @@ diff --git a/ps5/app/screen_final.hpp b/ps5/app/screen_final.hpp
 +    if(!::close(fd) && ok && !std::rename(tmp,path))return true;
 +    ::unlink(tmp);
 +    return false;
++}
++inline bool save_switch(const char *tmp,const char *path,bool menu){
++    return save_choice(tmp,path,menu?"menu2313\n":"model2313\n");
++}
++// Only load gets extra probes, and only while idle. Keep the original
++// cadence for legacy triggers, unload, benchmarks and diagnostics.
++struct LoadPoll {
++    int64_t next=0;
++    bool due(int64_t now,bool slow,bool idle){
++        if(!slow && (!idle || now<next))return false;
++        next=now+100000;
++        return true;
++    }
++};
++inline bool take_load(const char *path,bool slow){
++    if(::access(path,F_OK)!=0)return false;
++    if(!slow){
++        // The PC writes a single line. Avoid consuming a newly truncated
++        // or partially written FTP file during an extra probe.
++        const int fd=::open(path,O_RDONLY|O_NONBLOCK);
++        if(fd<0)return false;
++        char last=0;
++        const bool done=::lseek(fd,-1,SEEK_END)>=0 && ::read(fd,&last,1)==1 && last=='\n';
++        ::close(fd);
++        if(!done)return false;
++    }
++    // Older launchers also use an empty file or omit the newline.
++    // The path in a request never selects an arbitrary external model.
++    return ::unlink(path)==0;
 +}
 +// The once-per-second metrics snapshot can lag both ends of a short request.
 +// A task is immediate evidence. Do not retain a stale busy indication after
@@ -501,7 +529,18 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                  ps5lm13::log("pool_final boot complete=%d rc=%d free_B=%llu largest_B=%llu sampled_peak_B=%llu",
                      int(v.complete),v.error,v.free,v.largest,peak23.used);
              }
-@@ -1448,13 +1473,13 @@
+@@ -1430,7 +1455,9 @@
+     int64_t last = hui::sys::monotonic_us();
+     bool was_serving = false;
+     bool rescanning = false;
+-    bool guarded2312=false;
++    bool guarded2312=false, load_package2313=false;
++    screen_final::LoadPoll load_poll2313;
++    const auto load_path2313=data_path("load");
+     uint64_t restart_at = 0;  // the frame to stop the model and restart on, or 0
+     // The heap trim (heap_info.hpp), on where the heap can; the PC's request
+     // file "trim" turns it off and on, and "memory each" adds a memory line
+@@ -1448,13 +1475,13 @@
          last = now;
 
          const size_t count = pad.read(samples);
@@ -522,7 +561,29 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
          const bool pad_active = pad_in.pressed != 0 || pad_in.nav != hui::Direction::none ||
                                  pad_in.stick_x != 0.0f || pad_in.stick_y != 0.0f;
          const UsbFrame usb = ui_ok ? usb_input.poll((uint64_t) now, dash.wants_text_input(), pad_active) : UsbFrame{};
-@@ -1541,7 +1566,7 @@
+@@ -1474,12 +1501,17 @@
+                 notify(("PS5LM: the server stopped, see " + g_files.llama_log).c_str());
+             }
+         }
+-        const bool serving = live.state == ServerState::ready || live.state == ServerState::generating;
++        const bool serving = (live.state == ServerState::ready || live.state == ServerState::generating) &&
++                             g_server_rc.load()<0 && !ps5lm13::restart_needed();
+         if (commit11 && serving && !was_serving) {
+             commit11=false;
+-            if (!profile.commit()) notify("PS5LM: could not save menu settings");
+-            else ps5lm::log_line("Menu settings confirmed at Ready\n");
+-            export_menu("ready");
++            if (!profile.commit()) {
++                notify("PS5LM: could not save menu settings");
++                export_menu("pending");
++            } else {
++                ps5lm::log_line("Menu settings confirmed at Ready\n");
++                export_menu("ready");
++            }
+         }
+         if (serving && !was_serving) {
+             notify(live.decision.empty() ? "PS5LM: ready, chat in a browser on this network" : "PS5LM: ready for decisions at /v1/systemone","ready");
+@@ -1541,7 +1573,7 @@
                      m23.ckpt_read.load(),m23.ckpt_write.load(),m23.lattice.load(),m23.draft_output.load(),m23.draft_features.load()};
                  const bool high23=peak23.observe(poolView23,live23);
                  pool23::publish(poolView23);
@@ -531,7 +592,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                  if(high23 || busy13!=active13 || (busy13 && now>=next_report13) ||
                     (!poolView23.complete && (peak23.incomplete & (peak23.incomplete-1))==0)){
                      ps5lm13::log("pool23 task=%d phase=%d complete=%d valid=%d rc=%d pool_B=%llu free_B=%llu largest_B=%llu ranges=%u probes=%u walk_us=%llu sampled_peak_B=%llu complete_count=%u partial_count=%u new_peak=%d",
-@@ -1552,7 +1577,7 @@
+@@ -1552,7 +1584,7 @@
                          task13,int(high23),live23.scratch,live23.sync,live23.prefetch,live23.read,live23.write,
                          live23.lattice,live23.output,live23.features,m23.sync_too_big.load(),m23.pf_cap_skips.load());
                  }
@@ -540,7 +601,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
              if (serving || busy13 || active13 || fault13) {
                  int64_t at13=0;
                  size_t block13=0,flex13=0;
-@@ -1697,7 +1722,7 @@
+@@ -1697,18 +1729,28 @@
          if (restart_at != 0 && n >= restart_at) {
              if(guarded2312 && (ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0 ||
                                live.state==ServerState::generating || live.state==ServerState::loading)){
@@ -549,16 +610,29 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                  guarded2312=false;
                  restart_at=0;
                  dash.set_busy("");
-@@ -1708,7 +1733,7 @@
+                 notify("PS5LM · Запрос активен, перезапуск отменён");
++            }else if(guarded2312 && !screen_final::save_choice(switch_tmp.c_str(),g_files.choice.c_str(),
++                                                               load_package2313?"package\n":"none\n")){
++                restart2313::cancel();
++                guarded2312=false;
++                restart_at=0;
++                dash.set_busy("");
++                notify("PS5LM · Не удалось сохранить выбор запуска");
+             }else{
+                 std::fflush(nullptr);
+                 models.stop();
                  log_sink_flush(1000);
                  sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
                  // A successful LoadExec never returns.
 -                if(guarded2312)live2312::cancel();
-+                if(guarded2312)restart2313::cancel();
++                if(guarded2312){
++                    unlink(g_files.choice.c_str());
++                    restart2313::cancel();
++                }
                  guarded2312=false;
                  restart_at=0;
                  dash.set_busy("");
-@@ -1739,31 +1764,14 @@
+@@ -1739,31 +1781,14 @@
                      notify("PS5LM: menu settings could not be saved.");
                      dash.set_settings(was);
                  } else {
@@ -592,7 +666,7 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                      else notify("PS5LM · Нет отложенных изменений");
                  }
              } else {
-@@ -1773,8 +1781,8 @@
+@@ -1773,8 +1798,8 @@
                      dash.set_settings(was);
                      notify("PS5LM: menu settings could not be saved.");
                  }
@@ -603,7 +677,31 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
                      clear_prompt_cache_dir();
                  }
                  if (was.ctx_cap != models.settings.ctx_cap || was.kv_type != models.settings.kv_type ||
-@@ -1878,21 +1886,17 @@
+@@ -1840,11 +1865,18 @@
+             std::lock_guard<std::mutex> lock(g_report_mutex);
+             dash.set_report_status(g_report_busy, g_report_status);
+         }
+-        // The same requests from the PC (scripts/ps5lm-app.sh load|unload).
+-        if (restart_at == 0 && n % 60 == 30 && req.kind == Dashboard::Request::none) {
+-            if (std::string p = take_request_file(data_path("load")); !p.empty()) {
+-                req = { Dashboard::Request::load, p };
+-            } else if (!take_request_file(data_path("unload")).empty()) {
++        // A load always restarts the packaged model. Keep the original
++        // priority and both busy checks, including the final frame.
++        const bool slow2313=n%60==30;
++        if(!restart_at && req.kind==Dashboard::Request::none &&
++           load_poll2313.due(now,slow2313,live.state==ServerState::ready &&
++                              ps5lm13::stats().task.load()<0 && !ps5lm::heap_requests_in_flight()) &&
++           screen_final::take_load(load_path2313.c_str(),slow2313)){
++            req={Dashboard::Request::load,"package"};
++            ps5lm13::log("load2313 received=1 slow=%d",int(slow2313));
++        }
++        if (restart_at == 0 && slow2313 && req.kind == Dashboard::Request::none) {
++            if (!take_request_file(data_path("unload")).empty()) {
+                 req = { Dashboard::Request::unload, "" };
+             } else if (std::string u = take_request_file(data_path("fetch")); !u.empty()) {
+                 std::thread(probe_fetch, u).detach();
+@@ -1878,27 +1910,16 @@
                  std::thread(probe_memory, !models.running.empty()).detach();
              }
          }
@@ -620,15 +718,24 @@ diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
 +                     ps5lm13::stats().task.load()>=0 || ps5lm::heap_requests_in_flight()>0 || !restart2313::reserve()){
                  notify("PS5LM · Занято, перезапуск отменён");
              }else{
-                 std::ofstream choice(g_files.choice);
-                 choice << (loading ? "package" : "none") << "\n";
-                 choice.close();
-                 if(!choice){
+-                std::ofstream choice(g_files.choice);
+-                choice << (loading ? "package" : "none") << "\n";
+-                choice.close();
+-                if(!choice){
 -                    live2312::cancel();
-+                    restart2313::cancel();
-                     notify("PS5LM · Не удалось сохранить выбор запуска");
-                 }else{
-                     guarded2312=true;
+-                    notify("PS5LM · Не удалось сохранить выбор запуска");
+-                }else{
+-                    guarded2312=true;
+-                    dash.set_busy(loading ? "Reloading packaged model" : "Unloading model", "Restarting PS5LM");
+-                    restart_at=n+3;
+-                }
++                load_package2313=loading;
++                guarded2312=true;
++                dash.set_busy(loading ? "Reloading packaged model" : "Unloading model", "Restarting PS5LM");
++                restart_at=n+3;
+             }
+         }
+
 diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
 --- a/ps5/app/dashboard.cpp
 +++ b/ps5/app/dashboard.cpp
@@ -716,3 +823,61 @@ diff --git a/ps5/app/dashboard.cpp b/ps5/app/dashboard.cpp
              put(l,f.regular,when,kRight-36,y+65,19,changed?kBlue:kInk3,gfx::Align::right);
              continue;
          }
+diff --git a/ps5/app/stats.cpp b/ps5/app/stats.cpp
+--- a/ps5/app/stats.cpp
++++ b/ps5/app/stats.cpp
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #include "stats.hpp"
++#include "ps5lm-live2312.h"
++#include "ps5lm-v13.h"
+ #include "log.hpp"
+ #include "storage.hpp"
+
+@@ -130,7 +132,7 @@
+
+ std::string http_get(int port, const char * path, int timeout_s) { return http_post(port, path, {}, timeout_s); }
+
+-std::string http_post(int port, const char * path, const std::string & body, int timeout_s) {
++static std::string http_exchange(int port, const char * path, const std::string & body, int timeout_s, bool metrics) {
+     const int fd = socket(AF_INET, SOCK_STREAM, 0);
+     if (fd < 0) {
+         return {};
+@@ -180,7 +182,12 @@
+     }
+     close(fd);
+     const size_t at = out.find("\r\n\r\n");
++    if(metrics && !restart2313::valid_metrics(out,at))return {};
+     return at == std::string::npos ? std::string() : out.substr(at + 4);
++}
++
++std::string http_post(int port, const char * path, const std::string & body, int timeout_s) {
++    return http_exchange(port,path,body,timeout_s,false);
+ }
+
+ double metric(const std::string & text, const char * name) {
+@@ -361,13 +368,18 @@
+     double last_exporter_try = start - 60.0;
+     // Home uses live counters and the generation trace. Skip the eight
+     // history vectors once copied on every frame for the Console page.
++    bool verified=false;
+     for (;;) {
+-        std::this_thread::sleep_for(std::chrono::seconds(1));
+-
+-        const std::string m = http_get(port_, "/metrics", kLlamaPollTimeoutS);
+-        // Only real metrics: while the model loads the server already answers,
+-        // with 503 "Loading model", and that is not ready.
+-        const bool        up = m.find("llamacpp:") != std::string::npos;
++        const auto period=std::chrono::seconds(1);
++        bool woke=false;
++        if(verified)std::this_thread::sleep_for(period);
++        else woke=restart2313::startup.wait(period);
++
++        const std::string m = http_exchange(port_, "/metrics", {}, kLlamaPollTimeoutS, true);
++        const bool up=!m.empty();
++        if(!verified && (woke || up))
++            ps5lm13::log("startup2313 wake=%d metrics_ok=%d",int(woke),int(up));
++        verified=verified || up;
+         const double busy_s = metric(m, "prompt_seconds_total") + metric(m, "tokens_predicted_seconds_total");
+         const double tokens = metric(m, "tokens_predicted_total");
+         const double gen_s  = metric(m, "tokens_predicted_seconds_total");

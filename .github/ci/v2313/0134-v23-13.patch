@@ -178,12 +178,15 @@ diff --git a/tools/server/ps5lm-identity232.hpp b/tools/server/ps5lm-identity232
 diff --git a/ggml/include/ps5lm-live2312.h b/ggml/include/ps5lm-live2312.h
 --- a/ggml/include/ps5lm-live2312.h
 +++ b/ggml/include/ps5lm-live2312.h
-@@ -1,66 +1,16 @@
+@@ -1,66 +1,59 @@
 -// SPDX-License-Identifier: MIT
  #pragma once
  #include <atomic>
  #include <cstdint>
--#include <string>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
+ #include <string>
 -
 -// A single menu writer, multiple HTTP readers. One acquire at request
 -// admission, no environment mutation, locking or polling while decoding.
@@ -204,19 +207,31 @@ diff --git a/ggml/include/ps5lm-live2312.h b/ggml/include/ps5lm-live2312.h
 -        Word old=data.load();
 -        while(rev(old)<=rev(w) && !data.compare_exchange_weak(old,(Word(rev(w))<<32)|unsigned(result+2))){}
 +namespace restart2313 {
-+// The parser may retain NONE alongside the one configured mechanism.
-+template<class Types,class T> bool single(const Types&types,T none,T expected){
-+    bool found=false;
-+    for(const auto type:types){
-+        if(type==none)continue;
-+        if(type!=expected || found)return false;
-+        found=true;
++// One process per model. The queue only wakes the collector; the HTTP
++// probe still has to complete. Keep an early signal even across a 503.
++class Startup {
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool sent=false, pending=false;
++public:
++    void signal(){
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            if(sent)return;
++            sent=pending=true;
++        }
++        cv.notify_one();
      }
 -    int get(Word w)const{
 -        const auto actual=data.load();
 -        return !w || rev(actual)!=rev(w)?-2:int(actual&3)-2;
--    }
--};
++    bool wait(std::chrono::milliseconds timeout){
++        std::unique_lock<std::mutex> lock(mutex);
++        if(!cv.wait_for(lock,timeout,[this]{return pending;}))return false;
++        pending=false;
++        return true;
+     }
+ };
 -inline Evidence rng,filter,draft;
 -inline bool sampleKey(const std::string&k){return k=="PS5LM_SEED" || k=="PS5LM_MINP";}
 -template<class Map> Word encode(const Map&m,uint32_t r,bool dynamic){
@@ -225,7 +240,22 @@ diff --git a/ggml/include/ps5lm-live2312.h b/ggml/include/ps5lm-live2312.h
 -    const unsigned b=p=="default"?0:p=="0"?1:p=="0.05"?2:3;
 -    if(!r || a==1 || b==3 || n.size()!=1 || n[0]<'1'||n[0]>'7')return 0;
 -    return (Word(r)<<32)|a|(b<<18)|(unsigned(n[0]-'0')<<20)|(unsigned(dynamic)<<23);
--}
++inline Startup startup;
++
++inline bool valid_metrics(const std::string &reply,size_t split){
++    if(split==std::string::npos || split<12 || split>reply.size() ||
++       (reply.compare(0,12,"HTTP/1.1 200") && reply.compare(0,12,"HTTP/1.0 200")) ||
++       (reply[12]!=' ' && reply[12]!='\r'))return false;
++    // Require a complete numerical gauge from the local queue, not a
++    // comment, a partial response, or a loading/error page.
++    constexpr char key[]="\nllamacpp:requests_processing ";
++    const size_t at=reply.find(key,split+3);
++    if(at==std::string::npos)return false;
++    const size_t begin=at+sizeof(key)-1;
++    const size_t end=reply.find_first_not_of("0123456789",begin);
++    return end!=std::string::npos && end>begin && (reply[end]=='\n' ||
++        (reply[end]=='\r' && reply[end+1]=='\n'));
+ }
 -template<class Map> Word prepare(const Map&active,const Map&next){
 -    Word w=current.load();
 -    if(!w || rev(w)==UINT32_MAX || active.size()!=next.size() ||
@@ -240,7 +270,15 @@ diff --git a/ggml/include/ps5lm-live2312.h b/ggml/include/ps5lm-live2312.h
 -        if(kv.first!="--spec-draft-n-max" || next.at("--spec-type")!="draft-dflash2" ||
 -           next.at("-np")!="1" || next.at("PS5LM_REPEAT2")!="off")return 0;
 -        dynamic=true;
--    }
++
++// The parser may retain NONE alongside the one configured mechanism.
++template<class Types,class T> bool single(const Types&types,T none,T expected){
++    bool found=false;
++    for(const auto type:types){
++        if(type==none)continue;
++        if(type!=expected || found)return false;
++        found=true;
+     }
 -    if(!changed)return 0;
 -    const Word out=encode(next,rev(w)+1,dynamic);
 -    if(dynamic && (int(depth(out))>capacity.load() || int(depth(out))<minimum.load()))return 0;
@@ -559,3 +597,22 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
                  if (win) {
                      best19=rank;source232=option232;
                      it_best=it;
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -1,5 +1,6 @@
+ #include "ps5lm-v22.h"
+ #include "ps5lm-v13.h"
++#include "ps5lm-live2312.h"
+ #include "ps5lm-v18.hpp"
+ #include "server-task.h"
+ #include "server-queue.h"
+@@ -360,6 +361,8 @@
+     worker.busy     = false;
+     worker.yielding = false;
+     worker.thread = std::thread([this]() { worker_loop(); });
++    ps5lm13::log("startup2313 queue=1");
++    restart2313::startup.signal();
+
+     constexpr auto max_wait_time = std::chrono::seconds(1);
+     auto should_sleep = [&]() -> bool {

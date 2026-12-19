@@ -10,6 +10,63 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <thread>
+
+static void startup_tests(){
+    using namespace restart2313;
+    using namespace std::chrono_literals;
+    Startup before;
+    before.signal();
+    assert(before.wait(0ms));
+    before.signal();
+    assert(!before.wait(0ms));
+    Startup during;
+    assert(!during.wait(1ms)); // periodic fallback, no signal
+    std::thread worker([&]{std::this_thread::sleep_for(2ms);during.signal();});
+    assert(during.wait(2s));
+    worker.join();
+    assert(!during.wait(0ms));
+    auto good=[](const std::string &r){return valid_metrics(r,r.find("\r\n\r\n"));};
+    const std::string m="\r\n\r\n# HELP llamacpp:requests_processing Number\nllamacpp:requests_processing 0\n";
+    assert(good("HTTP/1.1 200 OK"+m));
+    assert(good("HTTP/1.0 200 OK\r\n\r\nllamacpp:requests_processing 1\r\n"));
+    assert(!good("HTTP/1.1 503 Loading"+m));
+    assert(!good("HTTP/1.1 2000 Error"+m));
+    assert(!good("HTTP/1.1 200 OK\r\n\r\n# HELP llamacpp:requests_processing 0\n"));
+    assert(!good("HTTP/1.1 200 OK\r\n\r\nllamacpp:requests_processing 0"));
+    assert(!good("HTTP/1.1 200 OK\r\n\r\nllamacpp:requests_processing -1\n"));
+    assert(!good("HTTP/1.1 200 OK\r\n\r\nllamacpp:requests_processing bad\n"));
+    assert(!good("") && !good("HTTP/1.1 200 OK"));
+}
+static void remote_load_tests(){
+    using namespace screen_final;
+    LoadPoll poll;
+    assert(poll.due(0,false,true));
+    assert(!poll.due(99999,false,true));
+    assert(poll.due(100000,false,true));
+    assert(!poll.due(200000,false,false)); // no extra polls under load
+    assert(poll.due(200000,true,false));   // original busy rejection
+    assert(!poll.due(200001,false,true));
+    assert(poll.due(300000,false,true));
+    const char *path="load-test";
+    std::ofstream(path,std::ios::trunc).close();
+    assert(!take_load(path,false));
+    std::ofstream(path)<<"pack";
+    assert(!take_load(path,false));
+    std::ofstream(path,std::ios::app)<<"age\n";
+    assert(take_load(path,false) && !take_load(path,false));
+    std::ofstream(path)<<"legacy";
+    assert(take_load(path,true) && !take_load(path,true));
+    std::ofstream(path,std::ios::trunc).close();
+    assert(take_load(path,true));
+    assert(save_choice("choice.tmp","choice","package\n"));
+    assert(!save_choice("missing/choice.tmp","choice","none\n"));
+    std::string result;std::ifstream("choice")>>result;
+    assert(result=="package" && !std::filesystem::exists("choice.tmp"));
+    assert(save_choice("choice.tmp","choice","none\n"));
+    std::ifstream("choice")>>result;
+    assert(result=="none");
+}
 
 static void memory_status(){
     using namespace screen_final;
@@ -166,4 +223,4 @@ static void identity(){
     assert(!identify(parts,"record",mode,false,h,false,nullptr,&empty,"app0").ok);
     assert(!std::filesystem::exists("record"));
 }
-int main(){controls();memory_status();menu();reasons();identity();}
+int main(){startup_tests();remote_load_tests();controls();memory_status();menu();reasons();identity();}
