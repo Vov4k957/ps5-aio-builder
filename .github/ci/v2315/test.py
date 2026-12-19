@@ -55,6 +55,13 @@ reject(lambda:sw.evidence(log,'33',1))
 reject(lambda:sw.evidence(log,'331',2))
 v16=log.replace('PS5V23.15','PS5V23.16')
 assert sw.evidence(v16,'331',1)[0]==stats
+def timed_ready(ms):
+    return v16.replace('at_ms=92 notify2',f'at_ms={ms} notify2').replace(
+        'at_ms=105 pool23',f'at_ms={ms+1} pool23')
+for ms in (8001, 15001, 19999, 20000):
+    assert sw.evidence(timed_ready(ms),'331',1)[0]['ready_ms']==ms
+reject(lambda:sw.evidence(timed_ready(20001),'331',1))
+assert sw.TRANSITION_LIMIT_S==27
 current=v16.splitlines()[-4:]
 stale='\n'.join((current[0],current[2].replace('105','92'),current[1]))
 reject(lambda:sw.evidence(stale,'331',1))
@@ -114,6 +121,32 @@ class Fake:
 
 
 with patch.object(sw.time,'sleep',lambda n:None):
+    for delay in (20, 27, 27.001):
+        clock=[0.0]
+        fake=Fake()
+        def inspect_delayed(*,restoring=False):
+            if fake.s.step and not restoring:
+                clock[0]+=delay
+            return Fake.inspect(fake,restoring=restoring)
+        fake.inspect=inspect_delayed
+        with tempfile.TemporaryDirectory() as d, patch.object(sw.time,'monotonic',lambda:clock[0]), contextlib.redirect_stdout(io.StringIO()):
+            if delay<=27:
+                sw.run(fake,Path(d),rows[:1])
+                assert fake.done==2
+            else:
+                reject(lambda:sw.run(fake,Path(d),rows[:1]))
+                assert fake.done==0
+            assert fake.current==base and fake.recorded==[1,0]
+    class PartialPool(Fake):
+        def inspect(self, *, restoring=False):
+            sw.evidence(timed_ready(6123).replace('complete=1 valid=1 rc=0 pool_B=', 'complete=0 valid=1 rc=-4 pool_B='),'331',1)
+    with patch.object(sw.time,'monotonic',side_effect=[0,0,28]):
+        try:
+            sw.wait_ready(PartialPool(),timeout=27)
+        except sw.Stop as exc:
+            assert 'Ready observed, no complete memory sample' in str(exc)
+        else:
+            raise AssertionError('partial pool accepted')
     for fail in ('','ack','cancel','answer','busy','foreign','slow'):
         with tempfile.TemporaryDirectory() as d:
             home=Path(d)

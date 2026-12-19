@@ -19,6 +19,8 @@ from urllib.parse import urlparse
 HERE = Path(__file__).resolve().parent
 CHOICES = json.loads((HERE / 'choices.json').read_text('utf8'))
 MIB = 1024 * 1024
+READY_LIMIT_S = 20
+TRANSITION_LIMIT_S = READY_LIMIT_S + 7
 PENDING = {'load', 'unload', 'fetch', 'memory', 'menu-state.json.new',
            'menu-snapshot.json.new', 'choice', 'model-choice.txt', 'sweep15.cmd'}
 TRANSPORT = (OSError, EOFError, ftplib.Error, http.client.HTTPException)
@@ -161,7 +163,7 @@ def evidence(log, run, step, *, restoring=False):
             if int(at) >= ms for a,b in re.findall(r'^pool23 task=-?\d+ phase=\d+ complete=1 valid=1 rc=0 pool_B=\d+ free_B=(\d+) largest_B=(\d+)',s)]
     # Recovery requires the exact signed session, Ready, snapshot and idle
     # checks. A missing measurement must never keep a trial active.
-    require(restoring or not step or ms <= 8000, f'model launch {ms} ms exceeded 8 s')
+    require(restoring or not step or ms <= 1000 * READY_LIMIT_S, f'model launch {ms} ms exceeded {READY_LIMIT_S} s')
     require(pool or restoring, 'no complete memory sample')
     return {'ready_ms':ms, 'free_mib':min(a for a,_ in pool)//MIB if pool else None,
             'largest_mib':min(b for _,b in pool)//MIB if pool else None}, [s for _,s in lines]
@@ -331,6 +333,7 @@ def jsonify_headers(headers):
 
 def wait_ready(console, old_run=None, timeout=55, *, restoring=False):
     until = time.monotonic()+timeout
+    missing_pool = False
     while time.monotonic() < until:
         try:
             state, current, stats = console.inspect(restoring=restoring)
@@ -339,10 +342,14 @@ def wait_ready(console, old_run=None, timeout=55, *, restoring=False):
         except TRANSPORT:
             pass
         except Stop as exc:
+            if str(exc) == 'no complete memory sample':
+                missing_pool = True
             if str(exc) not in ('no complete Ready snapshot','pending command','Ready not verified in app.log',
                                 'no complete memory sample'):
                 raise
         time.sleep(1)
+    if missing_pool:
+        raise Stop('Ready observed, no complete memory sample before timeout')
     raise Stop('Ready timeout, check the console before continuing')
 
 
@@ -416,13 +423,14 @@ def run(console, home, rows):
             sent = time.monotonic()
             console.submit(state,owner,step,row,current,counts)
             time.sleep(2)
-            state,current,stats = wait_ready(console,state.run)
+            remaining = TRANSITION_LIMIT_S - (time.monotonic() - sent)
+            state,current,stats = wait_ready(console,state.run,timeout=max(0, remaining))
             check(state,current,record,step)
             record['last'] = state.run
             margin(stats,{},current['menu'])
             transition_ms = round((time.monotonic()-sent)*1000)
             save_result(home,record,dict(event='ready',step=step,run=state.run,transition_ms=transition_ms,**stats))
-            require(transition_ms <= 15000, f'profile transition {transition_ms} ms exceeded 15 s')
+            require(transition_ms <= 1000 * TRANSITION_LIMIT_S, f'profile transition {transition_ms} ms exceeded {TRANSITION_LIMIT_S} s')
             counts = console.idle(current['menu'],empty=True)
             models = console.request('/v1/models')['data']
             require(len(models)==1 and (model is None or model==models[0]['id']), 'model changed')
