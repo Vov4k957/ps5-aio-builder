@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {observe,chunk,start,pyright} from './monitor24.mjs';
+const a=[],s={seq:2},t='one two three four five six seven eight nine 17'.padEnd(192);
+observe(s,t.repeat(24),x=>a.push(x));
+assert.deepEqual(a.map(x=>x.suspect),[false,false,true]);
+observe(s,t.replace('17','37').repeat(8),x=>a.push(x));
+assert.ok(a.at(-1).progress&&!a.at(-1).suspect);
+const w={messages:[{role:'system'}]},cfg={getSessionId:()=>1};
+start(cfg,w,1,()=>{});
+chunk(w,{delta:{content:'hi',reasoning_content:'secret',tool_calls:[{index:0,id:'1',function:{name:'tool',arguments:'{}'}}]},finish_reason:'tool_calls'});
+start(cfg,{messages:[...w.messages,{role:'assistant',content:'hi',tool_calls:[{id:'1',function:{name:'tool',arguments:'{}'}}]},{role:'tool',tool_call_id:'1'}]},2,x=>a.push(x));
+assert.ok(a.at(-1).paired&&a.at(-1).reasonChanged&&!a.at(-1).bodyChanged&&!a.at(-1).callsChanged);
+assert.ok(!JSON.stringify(a).includes('secret'));
+assert.equal(pyright({},'pyright main.py'),'pyright main.py');
+console.log('24.3 observer and tool boundary OK');
