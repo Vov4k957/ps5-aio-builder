@@ -1,0 +1,739 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1615,7 +1615,8 @@
+
+             const int32_t n = (int32_t) dp.pos0;
+
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft = dp.limit2312>0 && dp.limit2312>=params.n_min ?
++                std::min(dp.limit2312,params.n_max) : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -1648,6 +1649,7 @@
+
+             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
++            if(dp.read2312 && !*dp.read2312)*dp.read2312=n_block_tokens-1;
+
+             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
+             const bool sample = params.probabilistic && dp.result_q;
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -79,6 +79,8 @@
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
++    int limit2312=0;
++    int *read2312=nullptr;
+ };
+
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+diff --git a/ggml/include/ps5lm-live2312.h b/ggml/include/ps5lm-live2312.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/include/ps5lm-live2312.h
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++// A single menu writer, multiple HTTP readers. One acquire at request
++// admission, no environment mutation, locking or polling while decoding.
++namespace live2312 {
++using Word=uint64_t;
++inline std::atomic<Word> current{0};
++inline std::atomic<int> capacity{0},minimum{0};
++inline uint32_t rev(Word w){return uint32_t(w>>32);}
++inline unsigned seed(Word w){return unsigned(w&0x3ffffu);}
++inline unsigned minp(Word w){return unsigned(w>>18)&3u;}
++inline unsigned depth(Word w){return unsigned(w>>20)&7u;}
++inline unsigned limit(Word w){return w&(1u<<23)?depth(w):0;}
++// Consumer evidence belongs to one revision. Finishing an old request
++// cannot confirm a newly selected value (including A -> B -> A).
++struct Evidence {
++    std::atomic<Word> data{0};
++    void set(Word w,int result){
++        Word old=data.load();
++        while(rev(old)<=rev(w) && !data.compare_exchange_weak(old,(Word(rev(w))<<32)|unsigned(result+2))){}
++    }
++    int get(Word w)const{
++        const auto actual=data.load();
++        return !w || rev(actual)!=rev(w)?-2:int(actual&3)-2;
++    }
++};
++inline Evidence rng,filter,draft;
++inline bool sampleKey(const std::string&k){return k=="PS5LM_SEED" || k=="PS5LM_MINP";}
++template<class Map> Word encode(const Map&m,uint32_t r,bool dynamic){
++    const auto &s=m.at("PS5LM_SEED"),&p=m.at("PS5LM_MINP"),&n=m.at("--spec-draft-n-max");
++    const unsigned a=s=="random"?0:s=="42"?42:s=="109"?109:s=="170121"?170121:s=="170122"?170122:1;
++    const unsigned b=p=="default"?0:p=="0"?1:p=="0.05"?2:3;
++    if(!r || a==1 || b==3 || n.size()!=1 || n[0]<'1'||n[0]>'7')return 0;
++    return (Word(r)<<32)|a|(b<<18)|(unsigned(n[0]-'0')<<20)|(unsigned(dynamic)<<23);
++}
++template<class Map> Word prepare(const Map&active,const Map&next){
++    Word w=current.load();
++    if(!w || rev(w)==UINT32_MAX || active.size()!=next.size() ||
++       encode(active,rev(w),limit(w)!=0)!=w)return 0;
++    bool dynamic=limit(w)!=0,changed=false;
++    for(const auto &kv:next){
++        auto i=active.find(kv.first);
++        if(i==active.end())return 0;
++        if(i->second==kv.second)continue;
++        changed=true;
++        if(sampleKey(kv.first))continue;
++        if(kv.first!="--spec-draft-n-max" || next.at("--spec-type")!="draft-dflash2" ||
++           next.at("-np")!="1" || next.at("PS5LM_REPEAT2")!="off")return 0;
++        dynamic=true;
++    }
++    if(!changed)return 0;
++    const Word out=encode(next,rev(w)+1,dynamic);
++    if(dynamic && (int(depth(out))>capacity.load() || int(depth(out))<minimum.load()))return 0;
++    return out;
++}
++template<class Sampling> void apply(Word w,Sampling &s){
++    // random/default preserve the client's own request, just like cold boot.
++    if(seed(w))s.seed=seed(w);
++    if(minp(w))s.min_p=minp(w)==1?0.0f:0.05f;
++}
++// Hold a ticket until the response has been destroyed, including streaming.
++// Atomic exclusion closes the gap between the idle check and LoadExec.
++inline std::atomic<int> tickets{0};
++struct Ticket {
++    bool held=false;
++    Ticket()=default;
++    Ticket(const Ticket&)=delete;
++    Ticket& operator=(const Ticket&)=delete;
++    bool enter(){
++        if(held)return true;
++        int n=tickets.load();
++        while(n>=0 && n<INT32_MAX)
++            if(tickets.compare_exchange_weak(n,n+1)){held=true;return true;}
++        return false;
++    }
++    ~Ticket(){if(held)--tickets;}
++};
++inline bool reserve(){int expected=0;return tickets.compare_exchange_strong(expected,-1);}
++inline void cancel(){int expected=-1;tickets.compare_exchange_strong(expected,0);}
++}
+--- a/ggml/include/ps5lm-v13.h
++++ b/ggml/include/ps5lm-v13.h
+@@ -47,7 +47,7 @@
+ template<class... A> inline void log(const char * fmt,A... a) noexcept {
+     char buf[640];
+     const auto & c=stats();
+-    int n=std::snprintf(buf,sizeof(buf),"PS5V23.11 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
++    int n=std::snprintf(buf,sizeof(buf),"PS5V23.12 run=%llu at_ms=%llu ",c.run,(us()-c.run)/1000);
+     if(n<=0 || size_t(n)>=sizeof(buf)-1) return;
+     int m=std::snprintf(buf+n,sizeof(buf)-n,fmt,a...);
+     if(m<0) return;
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1778,6 +1778,7 @@
+
+     // Returns the seed used by the sampler if applicable, LLAMA_DEFAULT_SEED otherwise
+     LLAMA_API uint32_t llama_sampler_get_seed(const struct llama_sampler * smpl);
++    LLAMA_API float llama_sampler_min_p2312(struct llama_sampler * chain);
+
+     /// @details Sample and accept a token from the idx-th output of the last evaluation
+     // For multiple outputs from one sampler, call this function in output order without gaps.
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -4377,6 +4377,23 @@
+
+ // utils
+
++// Query the constructed chain including a disabled min-p node. Missing or
++// ambiguous filters are not evidence that a requested value took effect.
++float llama_sampler_min_p2312(struct llama_sampler * chain) {
++    float p=-1;
++    for(int i=0;i<llama_sampler_chain_n(chain);++i){
++        auto *s=llama_sampler_chain_get(chain,i);
++        if(s->iface==&llama_sampler_min_p_i){
++            if(p>=0)return -1;
++            p=static_cast<const llama_sampler_min_p*>(s->ctx)->p;
++        }else if(!std::strcmp(llama_sampler_name(s),"?min-p")){
++            if(p>=0)return -1;
++            p=0;
++        }
++    }
++    return p;
++}
++
+ uint32_t llama_sampler_get_seed(const struct llama_sampler * smpl) {
+     if (smpl->iface == &llama_sampler_dist_i) {
+         return ((const llama_sampler_dist *) smpl->ctx)->seed_cur;
+--- a/tools/server/ps5lm-identity232.hpp
++++ b/tools/server/ps5lm-identity232.hpp
+@@ -182,8 +182,52 @@
+         return a && b;
+     }catch(const std::system_error&){return false;}
+ }
++// A single load may overlap the initial scan of the two packaged shards
++// with model initialization. No path outside this launch can inject a hit.
++// All exits join. Before use, compare the original manifest, current metadata
++// and both open/close observations. identify() still validates the full set.
++template<class H> class Early {
++    std::thread worker;
++    std::vector<Part> parts;
++    std::vector<Row> rows;
++    bool complete=false;
++public:
++    U start_us=0,end_us=0,wait_us=0;
++    bool consumed=false;
++    ~Early(){join();}
++    void join(){if(worker.joinable())worker.join();}
++    void start(const std::vector<Part>&v){
++        if(start_us || v.size()<2 || v[0].role!=1 || v[1].role!=2)return;
++        parts.assign(v.begin(),v.begin()+2);
++        rows.resize(2);
++        for(int i=0;i<2;++i){
++            if(!inspect<H>(parts[i],rows[i]) || (reliable(rows[i]) && clock_ok(rows[i])) ||
++               rows[i].bytes<block)return;
++        }
++        try {
++            start_us=clock_us();
++            worker=std::thread([this]{
++                complete=pair2311<H>(parts,rows);
++                end_us=clock_us();
++            });
++        }catch(const std::system_error&){start_us=0;}
++    }
++    bool take(const std::vector<Part>&v,std::vector<Row>&now){
++        const auto t=clock_us();
++        join();
++        wait_us=clock_us()-t;
++        if(!complete || consumed || now.size()<2 || v.size()!=now.size())return false;
++        for(int i=0;i<2;++i){
++            Row after{};
++            if(v[i].path!=parts[i].path || !same(rows[i],now[i]) ||
++               !inspect<H>(v[i],after) || !same(rows[i],after))return false;
++        }
++        for(int i=0;i<2;++i)now[i].hash=rows[i].hash;
++        return consumed=true;
++    }
++};
+ template<class H> Result identify(const std::vector<Part>&parts,const std::string&path,
+-                                 U mode,bool full,H&combined,bool overlap=false,Report report=nullptr){
++                                 U mode,bool full,H&combined,bool overlap=false,Report report=nullptr,Early<H>*early=nullptr){
+     Result s;
+     if(parts.empty()||parts.size()>limit)return s;
+     auto t=clock_us();
+@@ -196,7 +240,9 @@
+     const bool hit=s.trusted && !full && load<H>(path,mode,old);
+     s.reason=!s.trusted?"metadata":full?"full":hit?"reuse":"cold";
+     s.meta_us=clock_us()-t;t=clock_us();
+-    if(!full && !s.trusted && pair2311<H>(parts,now)){
++    const bool warmed=early && !full && !s.trusted && early->take(parts,now);
++    if(early && !warmed)early->join();
++    if(!full && !s.trusted && (warmed || pair2311<H>(parts,now))){
+         s.parallel2311=true;s.hashed=2;s.bytes=now[0].bytes+now[1].bytes;
+     }
+     for(size_t i=0;i<now.size();++i){
+@@ -215,7 +261,9 @@
+         if(!read_ok){s.reason="read";std::remove(path.c_str());return s;}
+         ++s.hashed;s.bytes+=r.bytes;
+     }
+-    s.hash_us=clock_us()-t;t=clock_us();
++    s.hash_us=clock_us()-t;
++    if(warmed)s.hash_us+=early->end_us-early->start_us-std::min(early->wait_us,early->end_us-early->start_us);
++    t=clock_us();
+     for(size_t i=0;i<now.size();i++){
+         Row again{};
+         if(!inspect<H>(parts[i],again,report,true)||!same(again,now[i])){
+--- a/tools/server/ps5lm-inventory2311.hpp
++++ b/tools/server/ps5lm-inventory2311.hpp
+@@ -2,6 +2,12 @@
+ #pragma once
+ #include "ps5lm-v13.h"
+ #include <filesystem>
++#include <cerrno>
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <memory>
+ #include <fstream>
+ #include <map>
+ #include <set>
+@@ -28,10 +34,27 @@
+ };
+ struct Snapshot {
+     U sys=0,current=0,foreign=0,unclassified=0,profiles=0;
++    U files=0,legacy=0,old_headers=0,dir_errors=0,open_errors=0,stat_errors=0,header_errors=0;
++    int first_errno=0;
++    void fail(U &group,int e){if(!errors)first_errno=e;++group;++errors;}
+     U disk=0,seq=0,checkpoints=0,idx=0,other=0,slots=0,errors=0,at=0;
+ };
+ inline bool ends(const std::string&s,const char*x){
+     auto n=std::strlen(x);return s.size()>=n && s.compare(s.size()-n,n,x)==0;
++}
++inline std::string member(const std::string&dir,const std::string&name){
++    return dir+(dir.back()=='/'?"":"/")+name;
++}
++inline int open_file(const std::string&path){
++    int flags=O_RDONLY|O_NONBLOCK;
++#ifdef O_NOFOLLOW
++    flags|=O_NOFOLLOW;
++#else
++    struct stat check{};
++    if(::lstat(path.c_str(),&check))return -1;
++    if(!S_ISREG(check.st_mode)){errno=ELOOP;return -1;}
++#endif
++    return ::open(path.c_str(),flags);
+ }
+ inline Snapshot scan(const Paths&p){
+     Snapshot r;
+@@ -39,18 +62,32 @@
+     auto entries=[&](const std::string &d,U &total){
+         Files files;
+         if(d.empty()||d=="off")return files;
+-        std::error_code ec;
+-        fs::directory_iterator i(d,ec),end;
+-        for(;!ec&&i!=end;i.increment(ec)){
+-            if(files.size()>=16384){++r.errors;break;}
+-            std::error_code err;
+-            if(!fs::is_regular_file(i->symlink_status(err))){if(err)++r.errors;continue;}
+-            auto bytes=i->file_size(err);
+-            if(err){++r.errors;continue;}
+-            total+=bytes;
+-            files.emplace(i->path().filename().string(),bytes);
++        auto closeDir=[](DIR *x){::closedir(x);};
++        std::unique_ptr<DIR,decltype(closeDir)> dir(::opendir(d.c_str()),closeDir);
++        if(!dir){r.fail(r.dir_errors,errno);return files;}
++        size_t seen=0;
++        for(;;){
++            errno=0;
++            auto *entry=::readdir(dir.get());
++            if(!entry){if(errno)r.fail(r.dir_errors,errno);break;}
++            std::string name(entry->d_name);
++            if(name=="." || name=="..")continue;
++            if(++seen>16384){r.fail(r.dir_errors,EOVERFLOW);break;}
++            if(name.empty() || name.find('/')!=std::string::npos){r.fail(r.dir_errors,EINVAL);continue;}
++#if defined(DT_DIR) && defined(DT_LNK)
++            if(entry->d_type==DT_DIR || entry->d_type==DT_LNK)continue;
++#endif
++            int fd=open_file(member(d,name));
++            if(fd<0){if(errno!=ELOOP)r.fail(r.open_errors,errno);continue;}
++            struct stat st{};
++            int rc=::fstat(fd,&st),e=errno;
++            if(::close(fd)!=0)r.fail(r.open_errors,errno);
++            if(rc || st.st_size<0){r.fail(r.stat_errors,rc?e:EOVERFLOW);continue;}
++            if(!S_ISREG(st.st_mode))continue;
++            const U bytes=U(st.st_size);
++            if(!files.emplace(name,bytes).second){r.fail(r.dir_errors,EEXIST);continue;}
++            total+=bytes;++r.files;
+         }
+-        if(ec)++r.errors;
+         return files;
+     };
+     auto sys=entries(p.sys,r.sys);
+@@ -58,9 +95,19 @@
+     for(const auto&[f,n]:sys){
+         if(!ends(f,".hdr") || f.rfind("sys_",0)!=0 || n<sizeof(Header))continue;
+         Header h{};
+-        std::ifstream in(fs::path(p.sys)/f,std::ios::binary);
+-        if(!in.read(reinterpret_cast<char*>(&h),sizeof h)){++r.errors;continue;}
+-        if(h.magic!=0x4B535953u || h.version!=p.version || !h.tokens ||
++        int fd=open_file(member(p.sys,f));
++        if(fd<0){r.fail(r.header_errors,errno);continue;}
++        size_t got=0;
++        while(got<sizeof h){
++            auto k=::read(fd,reinterpret_cast<char*>(&h)+got,sizeof h-got);
++            if(k<0 && errno==EINTR)continue;
++            if(k<=0){r.fail(r.header_errors,k<0?errno:EIO);break;}
++            got+=size_t(k);
++        }
++        if(::close(fd)!=0)r.fail(r.header_errors,errno);
++        if(got!=sizeof h || h.magic!=0x4B535953u)continue;
++        if(h.version!=p.version)++r.old_headers;
++        if(!h.tokens ||
+            n!=sizeof h+4ULL*h.tokens || !h.tgt || (h.flags&~7u) ||
+            bool(h.flags&1)!=bool(h.dft) || bool(h.flags&4)!=bool(h.spec))continue;
+         const auto stem=f.substr(0,f.size()-4);
+@@ -68,6 +115,9 @@
+             auto i=sys.find(stem+ext);return !bytes || (i!=sys.end()&&i->second==bytes);
+         };
+         if(!matches(".seq",h.tgt)||!matches(".dft.seq",h.dft)||!matches(".spec",h.spec))continue;
++        // Legacy groups are a subset of unclassified. Never use them
++        // for a restore or add them to the total a second time.
++        if(h.version!=p.version){r.legacy+=n+h.tgt+h.dft+h.spec;continue;}
+         profiles.insert(h.fp);
+         (h.fp==p.fp?r.current:r.foreign)+=n+h.tgt+h.dft+h.spec;
+     }
+@@ -98,6 +148,8 @@
+         s.disk=last.disk;s.points=last.checkpoints;s.slots=last.slots;s.profiles=last.profiles;
+         s.sys=last.sys;s.errors=last.errors;s.at=last.at;
+     }
++    if(set)ps5lm13::log("storage2312 files=%llu old_headers=%llu legacy_B=%llu dirs=%llu opens=%llu stats=%llu headers=%llu first_errno=%d",
++        last.files,last.old_headers,last.legacy,last.dir_errors,last.open_errors,last.stat_errors,last.header_errors,last.first_errno);
+     if(set)ps5lm13::log("storage2311 sys_B=%llu active_B=%llu other_profiles_B=%llu unclassified_B=%llu profiles=%llu disk_B=%llu seq_B=%llu chk_B=%llu idx_B=%llu misc_B=%llu slots_B=%llu errors=%llu",
+         last.sys,last.current,last.foreign,last.unclassified,last.profiles,last.disk,last.seq,last.checkpoints,last.idx,last.other,last.slots,last.errors);
+     return last;
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,5 @@
+ #include "ps5lm-inventory2311.hpp"
++#include "ps5lm-live2312.h"
+ #include "ps5lm-exit2311.h"
+ #include "ps5lm-block2.h"
+ #include "ps5lm-block236.h"
+@@ -589,6 +590,7 @@
+ struct server_slot {
+     int id;
+     ps5lm13::Window diag13;
++    int observed2312=0;
+     ps5lm15::Request perf15;
+     ps5lm13::HintTrial trial14;
+     ps5lm22::Output output22;
+@@ -1153,6 +1155,13 @@
+                             perf15.first?perf15.first-task->entered2311:0ULL,U2311(ps5lm13::us()-task->entered2311),
+                             perf15.own2311,perf15.previous2311,perf15.wait_us-perf15.own2311-perf15.previous2311);
+                     }
++                    if(task->menu2312 && task->role17==ps5lm17::Role::chat && live2312::capacity.load()>0){
++                        const int wanted=int(live2312::depth(task->menu2312));
++                        live2312::draft.set(task->menu2312,observed2312?int(observed2312==wanted):-1);
++                        ps5lm13::log("depth2312 task=%d rev=%u wanted=%d observed=%d depth_ok=%d",
++                            task->id,live2312::rev(task->menu2312),wanted,observed2312,
++                            observed2312?int(observed2312==wanted):-1);
++                    }
+                     perf15.finish(task->id,task->queued13,aborted13);
+                     if(!task->view233_key.empty() && task->role17==ps5lm17::Role::chat &&
+                         !aborted13 && !perf15.cancelled && !ps5lm13::restart_needed() &&
+@@ -1819,6 +1828,8 @@
+
+         params_base = params;
+         package22=0;
++        live2312::capacity=0;
++        live2312::rng.data=0;live2312::filter.data=0;live2312::draft.data=0;
+         if (params_base.n_ctx_checkpoints > 16) {
+             params_base.n_ctx_checkpoints = 16;
+         }
+@@ -1832,6 +1843,18 @@
+                                         params_base.speculative.types.end(),
+                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+         const bool has_spec = has_draft || spec_mtp;
++        identity232::Early<disk_fast_hasher> early2312;
++        const char *part2312=std::getenv("PS5LM_PKG_PART_1");
++        const char *count2312=std::getenv("PS5LM_PART_COUNT");
++        const char *mode2312=std::getenv("PS5LM_FILE_CHECK");
++        if(part2312 && count2312 && std::atoi(count2312)>=2 && mode2312 && !std::strcmp(mode2312,"Быстрый") &&
++           !params_base.cache_disk_dir.empty() && params_base.cache_disk_mib>=0 &&
++           params_base.model.path.find("/app0/models/")!=std::string::npos &&
++           params_base.model.path.substr(0,params_base.model.path.rfind('/')+1)==
++           std::string(part2312).substr(0,std::string(part2312).rfind('/')+1)){
++            earlyPackage2312=package_info2311();
++            early2312.start({{params_base.model.path,1,0},{part2312,2,1}});
++        }
+
+         if (callback_state) {
+             std::vector<std::string> stages = {"text_model"};
+@@ -2179,6 +2202,14 @@
+             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+         }
+
++        if(spec && ctx_dft && params_base.n_parallel==1 && params_base.speculative.types.size()==1 &&
++           params_base.speculative.types.front()==COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
++           llama_model_dflash_variant(llama_get_model(ctx_dft))==LLAMA_DFLASH_VARIANT_DFLASH2 &&
++           !b2310::options().probe && !b2310::options().suffix){
++            live2312::minimum=params_base.speculative.draft.n_min;
++            live2312::capacity=common_speculative_n_max(spec.get());
++        }
++        ps5lm13::log("capacity2312 min=%d max=%d",live2312::minimum.load(),live2312::capacity.load());
+         if (spec) {
+             SRV_TRC("%s", "speculative decoding context initialized\n");
+         } else {
+@@ -2308,7 +2339,7 @@
+
+             // Bind all flavors of persistent state to every byte of the
+             // installed package. The digest is computed once per load.
+-            identity22();
++            identity22(&early2312);
+             pmf1_fingerprint fp;
+             fp.format_version = 1;
+             fp.n_ctx          = n_ctx;
+@@ -2480,29 +2511,34 @@
+     struct Package2311 {
+         uint64_t id=0;
+         bool fake=false;
++        const char *stage="ok";
++        int error=0;
+     };
+     static Package2311 package_info2311(){
+         try{
+             const std::string base="/user/app/PPSA99575/";
+             struct stat a{},b{};
+-            if(::stat((base+"app.pkg").c_str(),&a)||!S_ISREG(a.st_mode)||a.st_size<=0||!a.st_mtime||
+-               ::stat((base+"app.json").c_str(),&b)||!S_ISREG(b.st_mode)||b.st_size<64||b.st_size>65536)return {};
++            if(::stat((base+"app.pkg").c_str(),&a))return {0,false,"pkg_stat",errno};
++            if(!S_ISREG(a.st_mode)||a.st_size<=0)return {0,false,"pkg_size"};
++            if(!a.st_mtime)return {0,false,"pkg_clock"};
++            if(::stat((base+"app.json").c_str(),&b))return {0,false,"json_stat",errno};
++            if(!S_ISREG(b.st_mode)||b.st_size<64||b.st_size>65536)return {0,false,"json_size"};
+             std::ifstream src(base+"app.json",std::ios::binary);
+             std::string bytes(size_t(b.st_size),char(0));
+-            if(!src.read(&bytes[0],b.st_size) || src.peek()!=EOF)return {};
++            if(!src.read(&bytes[0],b.st_size) || src.peek()!=EOF)return {0,false,"json_read"};
+             auto j=json::parse(bytes);
+             if(!j.is_object() || !j.contains("fake") || !j.at("fake").is_boolean() ||
+-               j.value("numberOfSplitFiles",0)!=1 || j.value("originalFileSize",uint64_t(0))!=uint64_t(a.st_size))return {};
++               j.value("numberOfSplitFiles",0)!=1 || j.value("originalFileSize",uint64_t(0))!=uint64_t(a.st_size))return {0,false,"json_shape"};
+             const auto tag=j.value("packageDigest",std::string{});
+             if(tag.size()!=64 || tag.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos ||
+-               tag.find_first_not_of('0')==std::string::npos)return {};
++               tag.find_first_not_of('0')==std::string::npos)return {0,false,"json_digest"};
+             disk_fast_hasher digest;
+             digest.update(bytes.data(),bytes.size());
+             const uint64_t meta[]={uint64_t(a.st_dev),uint64_t(a.st_ino),uint64_t(a.st_size),
+                 uint64_t(a.st_mtime),identity232::ns(a,0),identity232::changeTime(a,0),identity232::changeNs(a,0)};
+             digest.update(meta,sizeof meta);
+             return {digest.checksum(),j.at("fake").get<bool>()};
+-        }catch(...){return {};}
++        }catch(...){return {0,false,"parse"};}
+     }
+     static void observe_package2311(Package2311 key,uint64_t verified){
+         if(!key.id)return;
+@@ -2521,8 +2557,9 @@
+             if(std::fclose(f)!=0 || !ok || std::rename(tmp.c_str(),path.c_str()))std::remove(tmp.c_str());
+         }
+     }
++    Package2311 earlyPackage2312;
+     mutable uint64_t package22=0;
+-    uint64_t identity22() const {
++    uint64_t identity22(identity232::Early<disk_fast_hasher>*early=nullptr) const {
+         if (package22) return package22;
+         const auto start=ps5lm13::us();
+         disk_fast_hasher h;
+@@ -2539,16 +2576,25 @@
+         if(!params_base.mmproj.path.empty())files232.push_back({params_base.mmproj.path,4,0});
+         const auto *choice232=std::getenv("PS5LM_FILE_CHECK");
+         const bool full232=choice232 && !std::strcmp(choice232,"Полный");
+-        const auto pkg2311=package_info2311();
++        const auto pkg2311=early && early->start_us?earlyPackage2312:package_info2311();
+         const auto result232=complete232?identity232::identify(files232,"/data/PS5LM/file-hashes-v232.bin",
+             disk_fast_hasher::active_mode_tag(),full232,h,false,
+             [](const identity232::Row&r,const char *stage,const char *why,int err){
+                 ps5lm13::log("file_final role=%u part=%u stage=%s reason=%s errno=%d dev=%llu ino=%llu size=%llu sec=%llu ns=%llu csec=%llu cns=%llu",
+                     unsigned(r.role),unsigned(r.index),stage,why,err,(unsigned long long)r.dev,(unsigned long long)r.inode,
+                     (unsigned long long)r.bytes,(unsigned long long)r.seconds,(unsigned long long)r.nanos,(unsigned long long)r.changed,(unsigned long long)r.change_ns);
+-            }):identity232::Result{};
++            },early):identity232::Result{};
++        if(early){
++            early->join();
++            ps5lm13::log("overlap2312 started=%d used=%d pair_us=%llu wait_us=%llu verify_us=%llu",
++                int(early->start_us!=0),int(early->consumed),(unsigned long long)(early->end_us-early->start_us),
++                (unsigned long long)early->wait_us,(unsigned long long)(ps5lm13::us()-start));
++        }
+         const auto post2311=package_info2311();
+-        const bool stable2311=pkg2311.id==post2311.id;
++        ps5lm13::log("package2312 before=%s errno_before=%d after=%s errno_after=%d",
++            pkg2311.stage,pkg2311.error,post2311.stage,post2311.error);
++        const bool stable2311=pkg2311.id==post2311.id &&
++            !std::strcmp(pkg2311.stage,post2311.stage) && pkg2311.error==post2311.error;
+         const bool ok=complete232 && result232.ok && stable2311;
+         ps5lm13::log("files2311 package=%d fake=%d stable=%d parallel=%d trusted=%d full_mode=%d",
+             int(pkg2311.id!=0),int(pkg2311.fake),int(stable2311),int(result232.parallel2311),
+@@ -3193,12 +3239,33 @@
+                     }
+                 }
+                 if(task.type==SERVER_TASK_TYPE_COMPLETION && task.role17==ps5lm17::Role::chat){
+-                    if(ps5lm22::is("PS5LM_MINP","0"))cfg22.min_p=0;
+-                    if(ps5lm22::is("PS5LM_MINP","0.05"))cfg22.min_p=0.05f;
+-                    const char *seed22=std::getenv("PS5LM_SEED");
+-                    if(seed22 && *seed22>='0' && *seed22<='9')cfg22.seed=uint32_t(std::strtoul(seed22,nullptr,10));
+-                }
++                    if(task.menu2312)live2312::apply(task.menu2312,cfg22);
++                    else {
++                        if(ps5lm22::is("PS5LM_MINP","0"))cfg22.min_p=0;
++                        if(ps5lm22::is("PS5LM_MINP","0.05"))cfg22.min_p=0.05f;
++                        const char *seed22=std::getenv("PS5LM_SEED");
++                        if(seed22 && *seed22>='0' && *seed22<='9')cfg22.seed=uint32_t(std::strtoul(seed22,nullptr,10));
++                    }
++                }
++                slot.observed2312=0;
+                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
++                if(task.menu2312 && slot.smpl && task.type==SERVER_TASK_TYPE_COMPLETION &&
++                   task.role17==ps5lm17::Role::chat){
++                    const auto w=task.menu2312;
++                    auto *chain=common_sampler_get(slot.smpl.get());
++                    const auto actual=common_sampler_get_seed(slot.smpl.get());
++                    const float p=llama_sampler_min_p2312(chain);
++                    // -1 = unavailable (e.g. greedy has no distribution RNG).
++                    const int seed_ok=actual==LLAMA_DEFAULT_SEED?-1:
++                        int(cfg22.seed==LLAMA_DEFAULT_SEED || actual==cfg22.seed);
++                    const int min_ok=p<0?-1:int(p==cfg22.min_p);
++                    live2312::rng.set(w,seed_ok);
++                    live2312::filter.set(w,min_ok);
++                    live2312::draft.set(w,-2);
++                    ps5lm13::log("live2312 task=%d rev=%u seed=%u actual_seed=%u seed_ok=%d min_ppm=%d actual_ppm=%d min_ok=%d",
++                        task.id,live2312::rev(w),cfg22.seed,actual,seed_ok,
++                        int(cfg22.min_p*1000000),p<0?-1:int(p*1000000),min_ok);
++                }
+                 if(ps5lm22::detail() && task.type==SERVER_TASK_TYPE_COMPLETION)
+                     ps5lm13::log("reason23 task=%d role=%d valid=%d open=%d closed=%d prompt_B=%zu budget=%d ctl=%d predict=%d",
+                         int(task.id),int(task.role17)+1,int(o22.valid),int(o22.in),int(o22.closed),
+@@ -5712,6 +5779,8 @@
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+                             /* .seed     = */ slot.task->params.sampling.seed,
++                            /* .limit2312 = */ int(live2312::limit(slot.task->menu2312)),
++                            /* .read2312  = */ &slot.observed2312,
+                         };
+
+                         drafting.push_back(&slot);
+@@ -7779,6 +7848,7 @@
+ // generator-like API for HTTP response generation
+ // may have bypass_sleep = true if the task does not use ctx_server
+ struct server_res_generator : server_res_spipe {
++    live2312::Ticket admission2312;
+     server_response_reader rd;
+     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
+@@ -7828,8 +7898,12 @@
+             const char * trace_kind) {
+     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+     const auto entered2311=ps5lm13::us();
+-
+     auto res = create_response();
++    if(!res->admission2312.enter()){
++        res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
++        return res;
++    }
++    const auto menu2312=live2312::current.load();
+     auto completion_id = gen_chatcmplid();
+     auto & rd = res->rd;
+     auto & params = this->params;
+@@ -7923,6 +7997,7 @@
+             task.params.res_type          = res_type;
+             task.params.oaicompat_cmpl_id = completion_id;
+             task.entered2311=entered2311;
++            task.menu2312=menu2312;
+             task.queued13=ps5lm13::us();
+             if (trace_kind) {
+                 // This ID was generated by the server, never taken from a request header.
+@@ -9354,6 +9429,10 @@
+
+ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {
+     auto res = create_response();
++    if(!res->admission2312.enter()){
++        res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
++        return res;
++    }
+     const json request_data = json::parse(req.body);
+     std::string filename = request_data.at("filename");
+     if (!fs_validate_filename(filename)) {
+@@ -9390,6 +9469,10 @@
+
+ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot) {
+     auto res = create_response();
++    if(!res->admission2312.enter()){
++        res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
++        return res;
++    }
+     const json request_data = json::parse(req.body);
+     std::string filename = request_data.at("filename");
+     if (!fs_validate_filename(filename)) {
+@@ -9427,6 +9510,10 @@
+
+ std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const server_http_req & req, int id_slot) {
+     auto res = create_response();
++    if(!res->admission2312.enter()){
++        res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
++        return res;
++    }
+     auto & rd = res->rd;
+     {
+         server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
+@@ -9454,6 +9541,10 @@
+
+ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(const server_http_req & req, task_response_type res_type) {
+     auto res = create_response();
++    if(!res->admission2312.enter()){
++        res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
++        return res;
++    }
+     if (!params.embedding) {
+         res->error(format_error_response("This server does not support embeddings. Start it with `--embeddings`", ERROR_TYPE_NOT_SUPPORTED));
+         return res;
+@@ -9573,6 +9664,10 @@
+
+ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const server_http_req & req) {
+     auto res = create_response();
++    if(!res->admission2312.enter()){
++        res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
++        return res;
++    }
+     if (!params.embedding || params.pooling_type != LLAMA_POOLING_TYPE_RANK) {
+         res->error(format_error_response("This server does not support reranking. Start it with `--reranking`", ERROR_TYPE_NOT_SUPPORTED));
+         return res;
+@@ -9721,6 +9816,10 @@
+
+ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const server_http_req & req, json body) {
+     auto res = create_response();
++    if(!res->admission2312.enter()){
++        res->error(format_error_response("PS5LM: restarting",ERROR_TYPE_UNAVAILABLE));
++        return res;
++    }
+     res->set_req(&req); // will also set spipe if needed
+
+     if (!ctx_server.has_cap_tts()) {
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -4585,8 +4585,17 @@
+             live22<int(tokens_new.size()) && full_pair18(ctx_tgt,ctx_dft,id_slot,live22);
+         if(paired19 && best19.past>0){
+             const auto estimate=source232.time(best19,tokens_new.size(),leaving232);
+-            ps5lm13::log("choice2311 task=%d attempt=%d src=%d past=%d predicted_us=%.0f priced=%d",
+-                trace_id,int(attempt),int(source232.kind),best19.past,estimate.us,int(estimate.measured));
++            // Same request, same rate snapshot. A full prefill is only an
++            // estimate, never an additional execution or a scheduling signal.
++            const auto &rates=policy232::prices.rates;
++            const auto input=tokens_new.size();
++            const auto &prefill=rates[policy232::prefill];
++            ps5lm13::log("choice2311 task=%d attempt=%d src=%d past=%d predicted_us=%.0f priced=%d input=%zu full_est_us=%.0f read_est_us=%.0f point_est_us=%.0f fresh_est_us=%.0f",
++                trace_id,int(attempt),int(source232.kind),best19.past,estimate.us,int(estimate.measured),input,
++                estimate.measured?prefill.cost(input):-1.,
++                estimate.measured?(source232.kind==policy232::live?0.:rates[source232.kind].cost(source232.units)):-1.,
++                estimate.measured?rates[policy232::rollback].cost(source232.point):-1.,
++                estimate.measured?prefill.cost(input-best19.past):-1.);
+         }
+         selected20 = it_best != states.end() && lcp_best < int(it_best->prompt.tokens.size()) ? lcp_best : -1;
+         const bool disk = it_best != states.end() && it_best->on_disk();
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -1679,6 +1679,14 @@
+         {"storage_index_bytes","File inventory up to 15 seconds old, partial if storage_errors is nonzero",double(inv2311.idx)},
+         {"storage_other_disk_bytes","File inventory up to 15 seconds old, partial if storage_errors is nonzero",double(inv2311.other)},
+         {"storage_slots_bytes","File inventory up to 15 seconds old, partial if storage_errors is nonzero",double(inv2311.slots)},
++        {"storage_files","Regular files successfully measured",double(inv2311.files)},
++        {"storage_old_headers","Headers with a different layout tag",double(inv2311.old_headers)},
++        {"storage_legacy_bytes","Other complete layout groups within unclassified bytes",double(inv2311.legacy)},
++        {"storage_dir_errors","Directory listing errors",double(inv2311.dir_errors)},
++        {"storage_open_errors","File open or close errors",double(inv2311.open_errors)},
++        {"storage_stat_errors","Descriptor metadata errors",double(inv2311.stat_errors)},
++        {"storage_header_errors","Header read errors",double(inv2311.header_errors)},
++        {"storage_first_errno","First file inventory error number",double(inv2311.first_errno)},
+         {"storage_errors","File inventory up to 15 seconds old, partial if storage_errors is nonzero",double(inv2311.errors)},
+         {
+             "prompt_tokens_seconds",
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -184,7 +184,7 @@
+     bool bench_trace2=false;
+     uint64_t session15 = 0; // optional run-local hash, never logged
+     int retry13 = -1;
+-    uint64_t entered2311=0,routed2311=0;
++    uint64_t entered2311=0,routed2311=0,menu2312=0;
+     uint64_t queued13 = 0; // monotonic, preserved across deferral
+
+     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
+@@ -347,6 +347,7 @@
+         copy.id        = id_child;
+         copy.id_parent = id_parent;
+         copy.role17 = role17;
++        copy.menu2312=menu2312;
+         copy.session15 = session15;
+         copy.params    = params;
+         copy.type      = type;

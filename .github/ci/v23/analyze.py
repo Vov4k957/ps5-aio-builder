@@ -1,4 +1,4 @@
-"""Offline v23.1 through v23.11, including both v23.final variants. Input is quant-v22.tsv plus optional app.log from the same run.
+"""Offline v23.1 through v23.12, including both v23.final variants. Input is quant-v22.tsv plus optional app.log from the same run.
 Only committed, single-slot requests have a Z row. The older moment file and
 uncommitted calibration rows cannot establish completeness and are not pooled.
 """
@@ -102,7 +102,7 @@ def logs(data,path):
         if int(nums.get('run',0))!=data['run']:continue
         task=int(nums.get('task',-1));fields={k:int(v) for k,v in nums.items() if k not in ('task','run')}
         version=match.group(1)
-        if version not in ('1','2','3','6','10','11','final','final-v2'):raise ValueError('unrecognized log version')
+        if version not in ('1','2','3','6','10','11','12','final','final-v2'):raise ValueError('unrecognized log version')
         versions.add(version)
         if ' end23 ' in line and fields.get('cancelled')==1:
             data['cancelled'].append(dict(task=task,epoch=fields.get('epoch')))
@@ -116,7 +116,7 @@ def logs(data,path):
         if event=='end23' and fields.get('epoch')==item['epoch']:
             if task in latest:raise ValueError('duplicate end')
             latest[task]=0 if fields.get('cancelled') else fields.get('complete')
-        if event in ('span','storage','sampling','tokens22','reason23','reasoning_end','begin23','end23','draft22','request_end','exit2311','timing2311','choice2311','price2311','isolate2311','vk22','pool23','layout23'):
+        if event in ('span','storage','sampling','tokens22','reason23','reasoning_end','begin23','end23','draft22','request_end','exit2311','timing2311','choice2311','price2311','rank232','live2312','depth2312','isolate2311','vk22','pool23','layout23'):
             tag=re.search(r'phase=(\w+)',line)
             if tag:fields['phase']=tag[1]
             item.setdefault('events',{}).setdefault(event,[]).append(fields)
@@ -124,7 +124,7 @@ def logs(data,path):
     data['version']=versions.pop()
     for task in list(data['tasks']):
         row=data['tasks'][task]
-        if (data['version'].startswith('final') or data['version']=='11') and row['execution'].keys()!=row['batches'].keys():
+        if (data['version'].startswith('final') or data['version'] in ('11','12')) and row['execution'].keys()!=row['batches'].keys():
             latest[task]=0
         events=row.get('events',{})
         route=events.get('timing2311',[])
@@ -132,13 +132,30 @@ def logs(data,path):
         if len(route)==1 and route[0].get('first_us',0):
             r=route[0]
             row['first_us']=r['first_us']
-            if len(chosen)==1 and not chosen[-1].get('attempt') and chosen[-1].get('priced') and chosen[-1].get('past')==row['cached']:
+            row['route_prefill_us']=r['route_us']+r['prefill_us']
+            if len(chosen)==1 and not chosen[-1].get('attempt') and chosen[-1].get('priced') and chosen[-1].get('past')==row['cached'] and (
+                    data['version']!='12' or chosen[-1].get('input')==row['cached']+row['evaluated']):
                 # No queue or request preparation in the estimate. Writer waits
                 # are included in these stages, not added again.
                 row['kv_forecast_error_us']=r['route_us']+r['prefill_us']-chosen[-1]['predicted_us']
+                cold=chosen[-1].get('full_est_us',-1)
+                if cold>=0:
+                    row['full_prefill_estimate_us']=cold
+                    row['estimated_saving_us']=cold-chosen[-1]['predicted_us']
+        actual=events.get('live2312',[])
+        depth=events.get('depth2312',[])
+        if len(actual)==1:
+            live=actual[0]
+            row['menu_observed']={key:live.get(key,-1) for key in ('rev','seed_ok','min_ok')}
+            row['menu_observed']['depth_ok']=depth[0]['depth_ok'] if len(depth)==1 and depth[0].get('rev')==live.get('rev') else -1
         if latest.get(task)!=1:
             del data['tasks'][task];data['discarded'].append(task)
     if not data['tasks']:raise ValueError('no matching complete request in app.log')
+    errors=[r['kv_forecast_error_us'] for r in data['tasks'].values() if 'kv_forecast_error_us' in r]
+    if errors:
+        data['forecast']=dict(pairs=len(errors),under=sum(e>0 for e in errors),
+                              mean_absolute_us=round(sum(map(abs,errors))/len(errors)))
+    data['longest_thinking_task']=max(data['tasks'],key=lambda k:data['tasks'][k]['thinking'])
 
 def test(path):
     lines=path.read_text().splitlines(True)
