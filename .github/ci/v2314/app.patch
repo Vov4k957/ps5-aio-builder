@@ -63,3 +63,15 @@ diff --git a/ps5/app/groups.inc b/ps5/app/groups.inc
      {Setting::sounds,"Звуки","Звуки навигации и подтверждений на телевизоре.",0,false},
      option2(0,"--mmproj","Подключать модуль изображений, если он есть в пакете."),
      option2(0,"-fit","Автоподбор загрузки под доступную память."),
+diff --git a/scripts/test-native-build.sh b/scripts/test-native-build.sh
+--- a/scripts/test-native-build.sh
++++ b/scripts/test-native-build.sh
+@@ -86,7 +86,7 @@
+ [[ -f "$llama/CMakeLists.txt" && $(git -C "$llama" rev-parse HEAD) == "$llama_revision" ]] || {
+     echo 'title-check: initialize the pinned llama.cpp submodule first' >&2; exit 2;
+ }
+-clang++ -std=c++20 -O1 -I"$llama/vendor" ps5/app/activity_test.cpp ps5/app/activity.cpp \
++clang++ -std=c++20 -O1 -I"$llama/vendor" -I"$llama/ggml/include" ps5/app/activity_test.cpp ps5/app/activity.cpp \
+     ps5/app/stats.cpp ps5/app/storage.cpp ps5/app/heap_info.cpp -pthread -o "$output/tools/activity_test"
+ run_with_timeout 60 "$output/tools/activity_test"
+ ftpsrv_revision=$(git ls-tree HEAD third_party/ftpsrv | awk '{print $3}')
