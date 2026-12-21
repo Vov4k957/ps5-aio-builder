@@ -1,6 +1,4 @@
-#include "sweep15.hpp"
-#include "pool23.hpp"
-#include "settings.hpp"
+#include "auto24.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -8,7 +6,7 @@
 int main() {
     const auto choices = profile11::choices24();
     if (choices.size() != 70) {
-        std::cerr << "Unexpected number of S24 menu fields\n";
+        std::cerr << "Unexpected number of Link menu fields\n";
         return 1;
     }
     std::ofstream out("schema.tsv");

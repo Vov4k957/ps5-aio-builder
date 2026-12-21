@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V24.4-A - controlled inference and telemetry
+name: PS5LM PPSA99575 V24.4-A - direct Link settings and telemetry
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -758,7 +758,7 @@ jobs:
       - name: Apply V23.16 package selection identity and post-Ready samples
         working-directory: ps5lm
         run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.16}" bash "$GITHUB_WORKSPACE/.github/ci/v2316/prepare.sh"
-      - name: Prepare V24.1–V24.3 and export the S24 client schema
+      - name: Prepare V24.1–V24.3 profile storage and recovery
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v243/prepare.sh"
       - name: Prepare isolated V24.4-A experiments on the V24.3 source tree
@@ -815,21 +815,21 @@ jobs:
           stat --format='%n %s bytes' PS5LM-${{ env.PS5LM_VARIANT }}.zip
           sha256sum PS5LM-${{ env.PS5LM_VARIANT }}.zip
 
-      - name: Verify S24 archive integrity and required entries
+      - name: Verify Link interface archive integrity and required entries
         shell: bash
         run: |
           python3 - <<'PY'
           from zipfile import ZipFile
-          with ZipFile("PS5LM-V24-client.zip") as z:
+          with ZipFile("PS5LM-Link-interface.zip") as z:
               names = z.namelist()
               if len(names) != len(set(names)) or z.testzip() is not None:
-                  raise SystemExit("Duplicate entry or CRC error in S24")
-              for key in ("schema.tsv", "sweep.py", "sweep.pub", "transport.py", "slot244.py", "observe244.py"):
+                  raise SystemExit("Duplicate entry or CRC error in Link interface")
+              for key in ("schema.tsv", "interface.json", "owner.pub"):
                   if not z.getinfo(key).file_size:
-                      raise SystemExit("Empty S24 payload: " + key)
+                      raise SystemExit("Empty Link interface entry: " + key)
           PY
-          sha256sum PS5LM-V24-client.zip
-          cp PS5LM-V24-client.zip ps5lm/
+          sha256sum PS5LM-Link-interface.zip
+          cp PS5LM-Link-interface.zip ps5lm/
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
@@ -837,7 +837,7 @@ jobs:
           path: |
             ps5lm/PS5LM-${{ env.PS5LM_VARIANT }}.zip
             ps5lm/build/native-ci/result.json
-            ps5lm/PS5LM-V24-client.zip
+            ps5lm/PS5LM-Link-interface.zip
           if-no-files-found: error
       - name: Stop the disposable compiler container
         if: always() && steps.image.outcome == 'success'

@@ -1,11 +1,6 @@
-"""One signed A2 experiment per empty, backed-up slot. Imports never touch a device."""
-from contextlib import contextmanager
-from pathlib import Path
-import secrets, json, time
-import sweep as s
-import transport as io
+"""Optional preset definitions for the Link operator. No network commands or external owner."""
+import link_wire as s
 
-# Shortcuts only. The S24 inventory accepts other compatible packaged GGUF files.
 DRAFTS={
     0:('atomic-q4','0dab01d64653007f5ad8be7b30953dc4b76f47a9042be11cebf2398a68fe36c5'),
     1:('agent-merge-iq4nl','96ba1d58a15300b1afc61ae077dbf3c1cf9b922a06f9a9fd6e5e356d20b81aa9'),
@@ -36,76 +31,7 @@ def preset(doc,base,case,number):
     target['#weights']=str(2+int(case in SPLIT))+target['#weights'][1:]
     return target
 
-def confirm(console,row,case,draft):
-    state,doc,stats,counts=row
-    s.require(doc.get('build244')=='A' and state.step==1,'not an A trial')
-    s.require(stats['free_mib']>=384 and stats['largest_mib']>=128,'low memory after launch')
-    with console.ftp() as f:
-        log=io.read_run(f,state.run,state.step)
-        _,rows=io.evidence(log,state.run,state.step)
-        s.require(s.snapshot(f)==doc,'menu changed')
-    s.confirm_tap244(doc,stats)
+def evidence(doc,rows,case):
+    """Verify that the selected LoRAs were actually bound on the target."""
     label=f"mix244 active={doc['weights244']} target={len(LORA[case])} draft_lora=0 split={int(case in SPLIT)} pairs={sum(PAIRS[i] for i in LORA[case])}"
     s.require([m for m in rows if m.startswith('mix244 ')]==[label],'wrong trial')
-    s.require(counts==(0,0) and console.idle(doc['menu'])==counts,'activity before trial')
-
-@contextmanager
-def experiment(console,journal,case,*,empty_run,backup_id,number=0,lease=120):
-    """Use only after separate conservation of the original session. No Q-series prompts."""
-    s.require(isinstance(backup_id,str) and backup_id.strip() and type(number) is int,'missing backup')
-    journal=Path(journal)
-    s.require(not journal.exists(),'use a fresh recovery path')
-    s.require(s.key()==(s.HERE/'sweep.pub').read_text('ascii').strip(),'owner key mismatch')
-    row=console.inspect()
-    old,doc,mem,counts=row
-    base=s.values(doc)
-    eff=doc['effective24']
-    s.require(doc.get('build244')=='A' and old.run==empty_run and counts==(0,0),'foreign or occupied run')
-    s.require(eff['--spec-type']=='draft-dflash2' and eff['--spec-draft-n-max']=='3' and
-              eff['-np']=='1' and eff['-c']=='98304' and eff['--cache-disk']!='off' and
-              eff['PS5LM_PAIR_FINAL']=='base' and eff['--host']!='127.0.0.1','wrong control profile')
-    s.require(mem['free_mib']>489 and mem['largest_mib']>128,'low memory before trial')
-    target=preset(doc,base,case,number)
-    delta=s.weight_bytes244(target,doc)-s.weight_bytes244(base,doc)
-    s.require(mem['free_mib']>384+max(0,(delta+1048575)//1048576),'module reserve')
-    rec=dict(owner=secrets.token_hex(16),base=base,backup_id=backup_id,original=old.run,case=case,
-             draft=number,target=target,restored=False,pending=True)
-    wire=old.command(rec['owner'],'t',target,lease)
-    with journal.open('x',encoding='utf8') as f:json.dump(rec,f)
-    with console.ftp() as f:
-        s.require(s.snapshot(f)==doc and not io.PENDING.intersection(Path(n).name for n in f.nlst())
-                  and console.idle(doc['menu'])==counts,'concurrent change')
-        sent=time.monotonic()
-        s.put(f,'sweep15.cmd',wire)
-    # A timeout after STOR is ambiguous. Do not repeat a transition or mark
-    # the old run as restored. Recovery must observe the new generation.
-    active=console.wait(old,rec,'t',target)
-    try:
-        s.require(time.monotonic()-sent<=20,'external Ready limit')
-        confirm(console,active,case,number)
-        rec.update(run=active[0].run,pending=False)
-        s.checkpoint(journal,rec)
-        yield active
-    finally:
-        recover(console,journal)
-
-def recover(console,journal):
-    journal=Path(journal)
-    rec=json.loads(journal.read_text('utf8'),object_pairs_hook=s.unique)
-    row=console.inspect(True)
-    state=row[0]
-    s.require(state.run!=rec['original'] and state.base==s.full(rec['base']),'transition still ambiguous')
-    if state.step:
-        s.require(state.owner==rec['owner'] and state.step==1 and state.run==rec.get('run',state.run),
-                  'different trial')
-        console.submit(row,rec,'b',rec['base'],120)
-        row=console.wait(state,rec,'b',rec['base'])
-    state,doc,_,_=row
-    s.require(not state.step and state.base==state.active==s.full(rec['base']) and
-              s.values(doc)==rec['base'] and doc.get('build244')=='A','profile recovery unconfirmed')
-    with console.ftp() as f:
-        log=io.read_run(f,state.run,0)
-        _,lines=io.evidence(log,state.run,0,restoring=True)
-        s.require(doc['running244'][0] in '01','trial remains')
-    rec.update(restored=True,pending=False,restored_run=state.run,slot_restore_required=True)
-    s.checkpoint(journal,rec)

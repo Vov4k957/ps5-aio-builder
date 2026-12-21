@@ -55,9 +55,6 @@ bool Profile::stage(''')
     s=sub(s,'{"menu",selected},{"ui",ui}', '''{"menu",selected},{"ui",ui},{"effective24",plan.live},
                       {"reason24",plan.why},{"boundary24","next_load"}''')
     pi.write_text(s)
-    sw=(app/'sweep15.hpp').read_text()
-    sw=sw[:sw.index('inline bool permit(')]+(here/'controller.inc').read_text()+sw[sw.index('// Do not block on special files'):sw.index('struct Control {')]+(here/'control.inc').read_text()
-    (app/'sweep15.hpp').write_text('#include "auto24.hpp"\n'+sw)
     path=app/'dashboard.cpp'
     s=sub(path.read_text(),'#include "groups.inc"','#include "groups.inc"')
     s='#include "auto24.hpp"\n'+s
@@ -90,9 +87,9 @@ bool Profile::stage(''')
     s=main.read_text()
     for a in ('boot version=23.16 grid=','V23.16 package:', 'V23.16 draft candidates='):
         s=sub(s,a,a.replace('23.16','24.3'))
-    s=sub(s,'    sweep15::Control sweep;', '''    auto settings24=load_settings(g_files.settings.c_str());
+    s=sub(s,'    link_settings::Interface linkSettings;', '''    auto settings24=load_settings(g_files.settings.c_str());
     if(profile.saved_ui24.empty())profile.saved_ui24=profile.live_ui24=profile11::read_ui24(settings24);
-    sweep15::Control sweep;''')
+    link_settings::Interface linkSettings;''')
     s=sub(s,'    const auto boot11=profile.page();','''    const auto plan24=profile11::resolve24(profile.active);
     const profile11::Page boot11{plan24.live,{}};
     for(const auto &kv:plan24.why)
@@ -105,7 +102,7 @@ bool Profile::stage(''')
     models.settings.config11=profile.page();''')
     s=sub(s,'            if (was.config11 != dash.settings().config11) {','''            if(profile.temporary15){
                 // Local action cancels a trial. Never write transient fields to settings.json.
-                dash.set_settings(was);sweep.deadline=0;
+                dash.set_settings(was);linkSettings.deadline=0;
                 notify("PS5LM: возврат временного профиля");
             } else if (was.config11 != dash.settings().config11) {''')
     s=sub(s,'                if (!save_settings(g_files.settings.c_str(), models.settings)) {',
@@ -117,9 +114,9 @@ bool Profile::stage(''')
                         poolView23.first_us,poolView23.second_us,poolView23.before,poolView23.before_largest,
                         poolView23.before_ranges,poolView23.diff,int(poolView23.reordered),poolView23.error);
                 const auto &m23=ps5lm13::memory();''')
-    s=sub(s,'            if(sweep.poll(profile,ps5lm13::us(),idle15,failed15,free15)){','''            const bool trial24=sweep.active();
-            const bool reload24=sweep.poll(profile,ps5lm13::us(),idle15,failed15,free15);
-            if(trial24&&!sweep.active()){
+    s=sub(s,'            if(linkSettings.poll(profile,ps5lm13::us(),idle15,failed15,free15)){','''            const bool trial24=linkSettings.active();
+            const bool reload24=linkSettings.poll(profile,ps5lm13::us(),idle15,failed15,free15);
+            if(trial24&&!linkSettings.active()){
                 export_menu("ready");ps5lm13::log("profile24 promoted=1");
             }
             if(reload24){''')

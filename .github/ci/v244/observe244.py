@@ -1,7 +1,7 @@
 """Redacted, per-task evidence. No quality verdict is inferred from processing speed."""
 from collections import defaultdict
 import re
-from transport import validate_task24,Stop,_records,require
+from link_wire import validate_task24,Stop,_records,require
 
 def measured(t,c):
     """Reconcile server counters. A common prefix is not a cache hit count."""

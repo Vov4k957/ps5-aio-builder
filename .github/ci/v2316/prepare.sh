@@ -14,7 +14,7 @@ python3 "$ci/install.py" "$PWD"
 grep -Fq 'PS5V23.16 run=' "$llama/ggml/include/ps5lm-v13.h"
 grep -Fq "boot version=23.16 grid=$IQ_GRID_0109 ftp=$PS5LM_V19_FTP" "$app/main.cpp"
 grep -Fq 'publish_ready16 || high23' "$app/main.cpp"
-grep -Fq 'sweep.confirmed(' "$app/main.cpp"
+grep -Fq 'linkSettings.confirmed(' "$app/main.cpp"
 grep -Fq 'identity232::identify(files232' "$llama/tools/server/server-context.cpp"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT

@@ -1,29 +1,10 @@
-"""PKG-only module discovery, signed S24 and target-only mixtures."""
+"""PKG-only module discovery, direct Link settings and target-only mixtures."""
 from pathlib import Path
 here=Path(__file__).resolve().parent
 def sub(s,old,new):
     if s.count(old)!=1:raise ValueError((old[:76],s.count(old)))
     return s.replace(old,new)
 def include(s):return '#include "ps5lm-lora1.hpp"\n'+s
-
-def sweep(s):
-    s=include(s)
-    s=sub(s,'full24(Map m,const Map &ui){','''full24(Map m,const Map &ui,const std::string &weights){
-    m.emplace("#catalog",ltrial::catalog);
-    m.emplace("#weights",weights);''')
-    s=sub(s,'    char op=0;', '    char op=0; std::string weights;')
-    s=sub(s,'const Map &ui,U now,Packet &out','const Map &ui,const std::string &original,U now,Packet &out')
-    s=sub(s,'full24(base,ui)','full24(base,ui,original)')
-    s=sub(s,'    Map m,u;',(here/'ticket.inc').read_text().rstrip())
-    s=sub(s,'!profile11::valid_menu(m)||','!profile11::valid_menu(m)||!ltrial::compatible(weights,m)||')
-    s=sub(s,'std::move(m),std::move(u),op};','std::move(m),std::move(u),op,weights};')
-    s=sub(s,'p.active==p.selected&&','p.active==p.selected&&p.active244==p.selected244&&')
-    s=sub(s,'enabled=local&&clean(p)&&p.active==p.confirmed;', 'enabled=local&&clean(p)&&p.active==p.confirmed&&p.active244==p.confirmed244;')
-    s=s.replace('p.confirmed,p.saved_ui24,now,q,key','p.confirmed,p.saved_ui24,p.confirmed244,now,q,key')
-    s=sub(s,'p.active=p.selected=q.values;', 'p.active244=p.selected244=q.weights;p.active=p.selected=q.values;')
-    s=sub(s,'q.ui!=p.live_ui24)', 'q.ui!=p.live_ui24||q.weights!=p.active244)')
-    s=sub(s,'full24(p.confirmed,p.saved_ui24)','full24(p.confirmed,p.saved_ui24,p.confirmed244)')
-    return sub(s,'full24(p.active,p.live_ui24)','full24(p.active,p.live_ui24,p.active244)')
 
 def package(s):
     s=sub(s,'namespace package10 {',(here/'check.inc').read_text().replace('#include "weights.inc"',(here/'weights.inc').read_text())+'\nnamespace package10 {')
@@ -51,7 +32,7 @@ def app(s):
     ltrial::inventory.complete(initial18.error.empty()&&initial18.model.arch=="qwen4exp"&&initial18.model.n_embd==2048);
     profile11::Profile profile;''')
     s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
-                     data_root(),sweep.active()?sweep.owner+"-"+sweep.run:std::string{},
+                     data_root(),linkSettings.active()?linkSettings.owner+"-"+linkSettings.run:std::string{},
                      profile.active.at("PS5LM_FILE_CHECK")!="Быстрый")){
         notify("PS5LM · Не удалось открыть профиль модулей");
         return 1;
@@ -255,7 +236,7 @@ def dashboard(s):
                 title=std::string(m.spine?"DSpine2    ":m.draft?"DFlash2    ":"LoRA    ")+m.label;
                 const auto file=m.path.substr(m.path.find_last_of('/')+1);
                 note=m.sha.substr(0,12)+"    "+std::to_string((m.bytes+1023)/1024)+" КиБ    "+file;
-                if(m.draft)note=std::string(n>1?"S24 ":"Авто ")+ltrial::source(m,n?n:1)+"    "+note;
+                if(m.draft)note=std::string(n>1?"Link ":"Авто ")+ltrial::source(m,n?n:1)+"    "+note;
                 if(!m.reason.empty())value="Недоступно · "+m.reason;
                 else if(m.draft)value=enabled244_&&n?"Выбрано":"";
                 else value=n?std::to_string(n)+" %":"Выкл.";
@@ -278,40 +259,6 @@ def dashboard(s):
                         if(ltrial::modules[j].spine&&ltrial::get(settings_.config11.weights244,j))value="DSpine2";
                 value+="   LoRA "+std::to_string(n);
             }''')
-
-def client(folder):
-    path=folder/'sweep.py'
-    s=path.read_text()
-    s=sub(s,'def values(d):',(here/'client.inc').read_text()+'\ndef values(d):')
-    s=sub(s,'    encode(m)\n    return m','''    rows=inventory244(d)
-    require(d['weights244']==d['running244'] and len(d['weights244'])==1+2*len(rows),'pending modules')
-    m.update({'#catalog':d['catalog244'],'#weights':d['weights244']})
-    encode(m)
-    return m''')
-    s=sub(s,'def encode(m):','''def encode(m):
-    m=dict(m)
-    require(re.fullmatch('[0-9a-f]{64}',m.pop('#catalog','')) and
-            re.fullmatch('[0-3](?:[0-9a-f]{2}){0,256}',m.pop('#weights','')),'module fields missing')''')
-    s=sub(s,"get(f,'menu-snapshot.json')","get(f,'menu-snapshot.json',262144)")
-    s=sub(s,"else encode(m))","else encode(m)+'.W'+m['#weights'])")
-    s=sub(s,"full({**rec['base'],**rows[rec['done']-1]})","full(target244(rec['base'],rows[rec['done']-1],doc))")
-    s=sub(s,"for patch in rows:encode({**rec['base'],**patch})","for patch in rows:target244(rec['base'],patch,doc)")
-    s=sub(s,"target={**rec['base'],**rows[i]}","target=target244(rec['base'],rows[i],doc)")
-    s=sub(s,'            require(stats[\'free_mib\']>extra+a.reserve', '''            delta=weight_bytes244(target,doc)-weight_bytes244(values(doc),doc)
-            extra+=max(0,(delta+1048575)//1048576)
-            require(stats['free_mib']>extra+a.reserve''')
-    s=sub(s,'stats,_=evidence(log,s.run,s.step,restoring=recovery)', '''stats,events244=evidence(log,s.run,s.step,restoring=recovery)
-            stats['tap_log244']=[line for line in events244 if line.startswith(('tap244 ','dsp244 sha='))]''')
-    s=sub(s,'            s,d,result,before=row','''            s,d,result,before=row
-            tap_info244=confirm_tap244(d,result)''')
-    s=sub(s,"            rec['results'].append(result)",'''            result['tap244']=tap_info244
-            rec['results'].append(result)''')
-    s=sub(s,"    require(not a.save or len(rows)==1,'use one explicit profile to save')",
-        '''    require(not a.save or len(rows)==1,'use one explicit profile to save')
-    if a.save:
-        require(target244(rec['base'],rows[0],doc)['#weights'][0]<'2','a mismatched tap is temporary only')''')
-    s=s.replace('returned 70/70','returned 70/70 + PKG modules')
-    path.write_text(s)
 
 def identity(s):
     # V23.16 already streams a new draft while reusing every verified

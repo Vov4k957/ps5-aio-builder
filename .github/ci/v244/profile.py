@@ -29,7 +29,7 @@ def profile(s):
 def main(s):
     s=sub(s,'screen_final::menu_only(choice,profile.active.at("PS5LM_HEADLESS")=="off")',
             'screen_final::menu_only(choice,profile.selected.at("PS5LM_HEADLESS")=="off")')
-    s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    ps5lm13::log("build244 stage=A protocol=24 base=49 local=%d menu=%d override=%d requested=%d saved=%d temporary=%d",
+    s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    ps5lm13::log("build244 stage=A protocol=Link1 base=49 local=%d menu=%d override=%d requested=%d saved=%d temporary=%d",
         int(local_screen),int(menu2313),int(!choice.empty()),int(profile.selected.at("PS5LM_HEADLESS")=="on"),
         int(profile.confirmed.at("PS5LM_HEADLESS")=="on"),int(profile.temporary15));
     const auto plan24=profile11::resolve24(profile.active);''')
@@ -125,7 +125,8 @@ static bool state(''')
     s=sub(s,'selected=next;', 'selected=next;selected244=p.weights244;')
     s=sub(s,'confirmed=startup244;\n    has_confirmed=true;', 'confirmed=startup244;confirmed244=active244;\n    has_confirmed=true;')
     s=sub(s,'confirmed=active;temporary15=false;', 'confirmed=active;confirmed244=active244;temporary15=false;')
-    return sub(s,'{"build244","A"}','''{"build244","A"},{"catalog244",ltrial::catalog},{"modules244",inventory244()},
+    return sub(s,'{"build244","A"}','''{"build244","A"},{"linkSettings",{{"version",1},{"schema","A3"},{"settings",70},{"lease",true}}},
+                      {"catalog244",ltrial::catalog},{"modules244",inventory244()},
                       {"tap244",tap244(selected244,selected.at("--spec-type")=="draft-dflash2")},
                       {"runningTap244",tap244(active244,active.at("--spec-type")=="draft-dflash2")},
                       {"weights244",selected244},{"running244",active244},{"saved244",confirmed244}''')

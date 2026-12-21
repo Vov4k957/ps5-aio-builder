@@ -1,11 +1,10 @@
-"""Apply A after #49 in a disposable runner and repack the existing S24 client."""
+"""Apply A after #49 in a disposable runner with the direct Link settings interface."""
 from pathlib import Path
-import difflib,json,os,re,shutil,sys,tempfile,zipfile
+import difflib,json,os,re,sys
 import engine,paired
 from dspine import overlay as ds
 from lora import overlay as lt
 from profile import profile,main,page,modules
-from update_s24 import install as client_patch
 here=Path(__file__).resolve().parent
 options={'PS5LM_CACHE236':'lrfu','PS5LM_APR236':'budget1 budget2','PS5LM_PAIR_FINAL':'guard244 index244'}
 
@@ -69,7 +68,7 @@ def apply_app(root):
          'groups.inc':(app/'groups.inc').read_text().replace('Генерация и DFlash2','Генерация и модули').replace('Использовать черновую модель для предложения токенов.','X   Черновик DFlash2 или DSpine2 и доли LoRA.'),
          'dashboard.cpp':lt.dashboard((app/'dashboard.cpp').read_text()),
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
-         'sweep15.hpp':lt.sweep((app/'sweep15.hpp').read_text())}
+         'link-settings.hpp':(here/'link-settings.hpp').read_text()}
     data=json.loads((app/'sce_sys/param.json').read_text())
     title=data['localizedParameters']['en-US']
     suffix='' if os.environ['IQ_GRID_0109']=='enabled' else '-control'
@@ -83,41 +82,8 @@ def apply_app(root):
     for f,body in out.items():(app/f).write_text(body)
     return fields
 
-def package(path,original):
-    with tempfile.TemporaryDirectory() as d:
-        folder=Path(d)
-        with zipfile.ZipFile(path) as z:
-            for f in z.namelist():
-                if Path(f).name!=f:raise ValueError('unexpected client layout')
-                z.extract(f,folder)
-        client_patch(folder)
-        lt.client(folder)
-        schema=folder/'schema.tsv'
-        s=schema.read_text()
-        for k,v in options.items():
-            old=k+'\t'+original[k]
-            s=lt.sub(s,old,old+' '+v)
-        schema.write_text(s)
-        for name in ['trial244.py','slot244.py','request244.mjs','observe244.py','MODELS.md','DSPINE2.md']:
-            shutil.copyfile(here/name,folder/name)
-        report=folder/'report24.py'
-        body=report.read_text()
-        body=lt.sub(body,'    return tasks,marks','''        for field in ("phase","reason","result","src"):
-            v=fields.get(field)
-            if ev in ("moe","boundary","read","disk") and v and re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*",v):
-                tasks[k][ev][-1][field]=v
-    return tasks,marks''')
-        body=lt.sub(body,'    return dict(seq=c.get(','''    from observe244 import task_report
-    extra=task_report(t,c,valid)
-    valid=valid and not extra['issues']
-    return dict(stageA=extra,seq=c.get(''')
-        report.write_text(body)
-        with zipfile.ZipFile(path.with_suffix('.part'),'x',zipfile.ZIP_DEFLATED) as z:
-            for p in sorted(folder.iterdir()):z.write(p,p.name)
-        os.replace(path.with_suffix('.part'),path)
 if __name__=='__main__':
     root=Path(sys.argv[1]).resolve()
     patch=engine_patch(root)
-    fields=apply_app(root)
-    package(Path(sys.argv[2]),fields)
+    apply_app(root)
     with (root/'patches/0139-v24-4-a.patch').open('x') as out:out.write(patch)

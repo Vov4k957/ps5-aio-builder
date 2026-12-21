@@ -13,13 +13,4 @@ grep -Fq 'PS5V24.3 run=' "$llama/ggml/include/ps5lm-v13.h"
 grep -Fq "boot version=24.3 grid=$IQ_GRID_0109 ftp=$PS5LM_V19_FTP" "$app/main.cpp"
 grep -Fq 'b2310::work.v24.accept(' "$llama/tools/server/server-context.cpp"
 grep -Fq 'ps5lm-block2.h' "$llama/common/speculative.cpp"
-tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
-cd "$tmp"
-for name in monocypher monocypher-ed25519; do
-    gcc -std=c99 -O1 -c "$app/$name.c" -o "$name.o"
-done
-g++ -std=c++20 -pthread -O1 -I"$app" -I"$llama/vendor" "$ci/export-schema.cpp" "$app/settings.cpp" monocypher*.o -o export-schema
-./export-schema
-python3 "$ci/bundle.py" schema.tsv PS5LM-V24-client
-cp PS5LM-V24-client.zip "$GITHUB_WORKSPACE/PS5LM-V24-client.zip"
+# The final Link interface exports the actual V24.4 menu after all overlays.
