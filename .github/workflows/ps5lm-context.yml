@@ -1,4 +1,4 @@
-name: PS5LM PPSA99575 V24.3 - Qwen task timing, joint auto and DFlash2 accounting
+name: PS5LM PPSA99575 V24.4-A - controlled inference and telemetry
 on:
   push:
     branches: ['ci/ps5lm-fast']
@@ -827,6 +827,12 @@ jobs:
       - name: Verify V24.1 through V24.3 and bundle the optional desktop tools
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v243/check.sh"
+      - name: Prepare isolated V24.4-A experiments on the V24.3 source tree
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/v244/prepare.sh"
+      - name: Select final title for the archive
+        shell: bash
+        run: echo "PS5LM_VARIANT=${PS5LM_VARIANT/V24.3/V24.4-A}" >> "$GITHUB_ENV"
       - name: Fingerprint the driver build inputs
         id: toolchain
         shell: bash

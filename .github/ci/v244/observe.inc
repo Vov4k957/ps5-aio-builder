@@ -1,0 +1,59 @@
+// Single-slot, same-epoch counters only. No token ids and no per-row logging.
+struct Obs244 {
+    bool on=false;
+    U waitBytes=0,readyBytes=0,busy=0,skip=0,issued=0,bankPeak=0,banks=0,failed=0,released=0;
+    U sync=0,syncs=0,target=0,decode=0,replay=0,verify=0,peak=0;
+    U seen[9]{},kept[9]{},cost[9]{},predicted[9]{},predN[9]{},actual[9]{};
+    struct Shape {U count=0,rows=0,logits=0,us=0,fail=0,low=0,high=0;};
+    Shape shape[2][12]{};
+    struct MoE {
+        U calls=0,need=0,miss=0,bytes=0,wait=0,evict=0,peak=0;
+        U hints=0,hits=0,late=0,published=0,gen=0,invalid=0;
+    } phase[5]{};
+    MoE& group(int p){return phase[p>=1&&p<=3?p:0];}
+    void micro(bool draft,U rows,U logits,U dt,bool ok){
+        constexpr U end[]={1,8,9,63,64,65,128,255,256,257,512};
+        unsigned k=0;
+        while(k<11&&rows>end[k])++k;
+        auto &s=shape[int(draft)][k];
+        ++s.count;s.rows+=rows;s.logits+=logits;s.us+=dt;s.fail+=!ok;
+        if(!s.low||s.low>rows)s.low=rows;
+        if(s.high<rows)s.high=rows;
+        if(!draft&&rows>peak)peak=rows;
+    }
+    // Prequential shadow estimate only. No probability is obtained from future
+    // accepts. Never treat a censored (unverified) suffix as a rejection.
+    void round(U d,U emitted,U dt){
+        if(!d||d>8||!emitted||emitted>d+1)return;
+        U product=1000000,expect=product;
+        bool mature=true;
+        for(U i=1;i<=d;++i){
+            if(seen[i]<8){mature=false;break;}
+            product=product*kept[i]/seen[i];expect+=product;
+        }
+        if(mature){++predN[d];predicted[d]+=expect;actual[d]+=emitted;}
+        cost[d]+=dt;
+        for(U i=1;i<=d&&i<=emitted;++i){++seen[i];kept[i]+=i<emitted;}
+    }
+    void report(int task)const{
+        if(!on)return;
+        using ps5lm13::log;
+        log("wall244 task=%d decode_us=%llu verify_us=%llu replay_us=%llu sync_us=%llu syncs=%llu peak_rows=%llu calls=%llu",
+            task,decode,verify,replay,sync,syncs,peak,target);
+        log("bank244 task=%d busy=%llu skipped=%llu issued_B=%llu ready_B=%llu waiting_B=%llu max_B=%llu taken=%llu released=%llu failed=%llu",
+            task,busy,skip,issued,readyBytes,waitBytes,bankPeak,banks,released,failed);
+        for(int p=0;p<4;++p){
+            const auto &g=phase[p];if(!g.calls&&!g.published)continue;
+            log("moe244 task=%d phase=%d calls=%llu demand=%llu miss=%llu demand_B=%llu wait_us=%llu max_us=%llu evicted=%llu forecasts=%llu matched=%llu late=%llu published=%llu generation=%llu invalid=%llu",
+                task,p,g.calls,g.need,g.miss,g.bytes,g.wait,g.peak,g.evict,g.hints,g.hits,g.late,g.published,g.gen,g.invalid);
+        }
+        for(int i=0;i<2;++i)for(int k=0;k<12;++k){
+            auto &s=shape[i][k];if(!s.count)continue;
+            log("micro244 task=%d draft=%d bucket=%d n=%llu rows=%llu lo=%llu hi=%llu logits=%llu host_us=%llu failed=%llu",
+                task,i,k,s.count,s.rows,s.low,s.high,s.logits,s.us,s.fail);
+        }
+        for(int i=1;i<=8;++i)if(seen[i]||predN[i]||cost[i])
+            log("shadow244 task=%d position=%d observed=%llu survived=%llu model_n=%llu predicted_u=%llu actual=%llu verify_us=%llu",
+                task,i,seen[i],kept[i],predN[i],predicted[i],actual[i],cost[i]);
+    }
+};
