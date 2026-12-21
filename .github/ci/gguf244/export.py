@@ -7,12 +7,25 @@ from huggingface_hub import HfApi, hf_hub_download
 out=Path('output')
 out.mkdir(exist_ok=True)
 SOURCES={
+    'DSpine2':'tencent/Qwen4-35B-A3B-DSpine2-b8',
     'SuperLogic':'SuperLogic/Swift-Qwen4-35B-A3B-Dflash2-GGUF',
     'SwiftAgent':'quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent',
     'OmkarV1':'omkardamame/Qwen4-35B-A3B-DFlash2-v1',
     'OmkarV3':'omkardamame/Qwen4-35B-A3B-DFlash2-v3',
     'Fable5':'banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF',
     'SwiftMaxDense':'jadaspecialist/Qwen4-35B-A3B-Swift-DeepSeekV4.1-FLASH-1214-Distill-Uncensored-Q8_0-BF16PLE',
+}
+# Public revisions used for the 21 Dec package. Record the actual LFS digests as well.
+PINS={
+    'tencent/Qwen4-35B-A3B-DSpine2-b8':'52c91fbb36fb9e9e6de6300869b931fd9b18c97e',
+    "quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent": "5dcb183664c91f07c2ceeab8190d1a47d80e19f3",
+    "Qwen/Qwen4-35B-A3B": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF": "bc7cb792152134294667bfa476e4144360b59ab1",
+    "omkardamame/Qwen4-35B-A3B-DFlash2-v1": "f5d4c4809f8dd1afffdd0db4c2d8cf56771888f7",
+    "omkardamame/Qwen4-35B-A3B-DFlash2-v3": "4c7e1c7a86dfa934d8f7b74081807740d4adf964",
+    "jadaspecialist/Qwen4-35B-A3B-Swift-DeepSeekV4.1-FLASH-1214-Distill-Uncensored-Q8_0-BF16PLE": "de691d2fb8ccf0af95b69162cb1acb23b4c04309",
+    "SuperLogic/Swift-Qwen4-35B-A3B-Dflash2-GGUF": "64cb1214972738ae2c7e7bbd0cb9d23dc94334f4",
+    "foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF": "7e270957d5d36ccf73e4fce9814a2575bc881e23"
 }
 name=sys.argv[1]
 manifest={'module':name,'source':{},'output':{},'converter':'e24105dc935c74598eb405540d3b7b37a68df1c3'}
@@ -26,7 +39,8 @@ class Source:
         self.repo=repo
         self.root=Path(root)
         self.root.mkdir(exist_ok=True)
-        data=HfApi().model_info(repo,files_metadata=True,token=False)
+        data=HfApi().model_info(repo,revision=PINS[repo],files_metadata=True,token=False)
+        need(data.sha==PINS[repo],'Unexpected input revision')
         self.rev=data.sha
         self.files={r.rfilename:r for r in data.siblings}
         self.info=manifest['source'][repo]={'rev':self.rev,'files':{}}
@@ -76,7 +90,12 @@ def export_draft(src,target):
         file.replace(out/file.name)
 
 src=Source(SOURCES[name],'source')
-if name=='SuperLogic':
+if name=='DSpine2':
+    from dspine import export
+    a=export(src)
+    record(a,layout='ps5lm-dspine2-v1',draft='b8',quantization='Q8_0')
+    a.replace(out/a.name)
+elif name=='SuperLogic':
     from df2p import unpack
     a,config=unpack(src,Source)
     record(a,df2p=config)
