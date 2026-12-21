@@ -76,6 +76,10 @@ def apply_app(root):
     if title['titleName']!='PS5LM V24.3'+suffix:raise ValueError('unexpected release title')
     title['titleName']='PS5LM V24.4-A'+suffix
     out['sce_sys/param.json']=json.dumps(data,indent=2)+'\n'
+    # settings.cpp and dashboard.cpp do not inherit main.cpp's GGML include path.
+    # Forward to the shared header so draft.inc is resolved alongside it.
+    if (app/'ps5lm-lora1.hpp').exists():raise ValueError('unexpected app module header')
+    out['ps5lm-lora1.hpp']='#pragma once\n#include "../../third_party/llama.cpp/ggml/include/ps5lm-lora1.hpp"\n'
     for f,body in out.items():(app/f).write_text(body)
     return fields
 
