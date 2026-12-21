@@ -33,7 +33,7 @@ def package(s):
             ltrial::inventory.add(path,m,false);
             continue;
         }
-        if(m.arch=="dflash"||m.arch=="dflash2"){
+        if(m.arch=="dflash"||m.arch=="dflash2"||m.arch=="dspine2"){
             ltrial::inventory.add(path,m,true);
             pkg.drafts.push_back(path);
             continue;
@@ -62,7 +62,7 @@ def app(s):
     const auto plan24=profile11::resolve24(profile.active);''')
     s=sub(s,'models.pkg.drafts.size()!=1','ltrial::draft(dash.settings().config11.weights244).empty()')
     s=sub(s,'pkg.drafts.size()!=1','ltrial::draft(profile.active244).empty()')
-    s=s.replace('put one Qwen4 35B DFlash2 GGUF in the package models folder.', 'выберите совместимый DFlash2 из PKG.')
+    s=s.replace('put one Qwen4 35B DFlash2 GGUF in the package models folder.', 'выберите совместимый черновик из PKG.')
     s=s.replace('profile.selected!=profile.active','(profile.selected!=profile.active||profile.selected244!=profile.active244)')
     s=sub(s,'const profile11::Page boot11{plan24.live,{}};', 'const profile11::Page boot11{plan24.live,{},profile.active244};')
     a='screen_final::memory_message(text,m,status,warn);'
@@ -235,7 +235,7 @@ def dashboard(s):
         const ui::Fonts &f=fonts_;
         const int count=int(ltrial::modules.size())+2;
         const int first=std::clamp(module244_-3,0,std::max(0,count-page11));
-        put(l,f.semibold,"DFlash2 и LoRA",kLeft,kTitleY,44,kInk);
+        put(l,f.semibold,"DFlash2, DSpine2 и LoRA",kLeft,kTitleY,44,kInk);
         put(l,f.regular,"X   Выбор     Влево / вправо   Доля LoRA     Треугольник   Шаг "+
             std::string(fine244_?"1%":"5%")+"     O   Отмена",kLeft,kListY-30,22,kInk2);
         put(l,f.regular,std::to_string(module244_+1)+" / "+std::to_string(count),
@@ -248,11 +248,11 @@ def dashboard(s):
                 title="Сохранить выбор";note="Применится при следующей загрузке модели";
                 if(ltrial::modules.empty())note="В models нет распознанных модулей";
             }else if(i==1){
-                title="Без DFlash2";note="Сохраняет выбранные LoRA";value=enabled244_?"":"Выбрано";
+                title="Без черновика";note="Сохраняет выбранные LoRA";value=enabled244_?"":"Выбрано";
             }else{
                 const auto &m=ltrial::modules[i-2];
                 const auto n=ltrial::get(preview244_,i-2);
-                title=std::string(m.draft?"DFlash2    ":"LoRA    ")+m.label;
+                title=std::string(m.spine?"DSpine2    ":m.draft?"DFlash2    ":"LoRA    ")+m.label;
                 const auto file=m.path.substr(m.path.find_last_of('/')+1);
                 note=m.sha.substr(0,12)+"    "+std::to_string((m.bytes+1023)/1024)+" КиБ    "+file;
                 if(m.draft)note=std::string(n>1?"S24 ":"Авто ")+ltrial::source(m,n?n:1)+"    "+note;
@@ -273,6 +273,9 @@ def dashboard(s):
                 int n=0;
                 for(size_t j=0;j<ltrial::modules.size();++j)
                     if(!ltrial::modules[j].draft&&ltrial::get(settings_.config11.weights244,j))++n;
+                if(settings_.config11.value("--spec-type")=="draft-dflash2")
+                    for(size_t j=0;j<ltrial::modules.size();++j)
+                        if(ltrial::modules[j].spine&&ltrial::get(settings_.config11.weights244,j))value="DSpine2";
                 value+="   LoRA "+std::to_string(n);
             }''')
 
@@ -298,7 +301,7 @@ def client(folder):
             extra+=max(0,(delta+1048575)//1048576)
             require(stats['free_mib']>extra+a.reserve''')
     s=sub(s,'stats,_=evidence(log,s.run,s.step,restoring=recovery)', '''stats,events244=evidence(log,s.run,s.step,restoring=recovery)
-            stats['tap_log244']=[line for line in events244 if line.startswith('tap244 ')]''')
+            stats['tap_log244']=[line for line in events244 if line.startswith(('tap244 ','dsp244 sha='))]''')
     s=sub(s,'            s,d,result,before=row','''            s,d,result,before=row
             tap_info244=confirm_tap244(d,result)''')
     s=sub(s,"            rec['results'].append(result)",'''            result['tap244']=tap_info244

@@ -11,9 +11,14 @@ struct Work {
     Obs244 obs;
 ''')
     s=after(s,'inline void begin(){work={};work.id=ps5lm23::epoch();',
-            '    work.obs.on=is("PS5LM_TRACE236","sample");')
+            '    if(ltrial::trial.spine)ltrial::spine_stats={};\n    work.obs.on=is("PS5LM_TRACE236","sample");')
     s='#include "ps5lm-lora1.hpp"\n'+s
     return after(s,'w.v24.report(task);','''    w.obs.report(task);
+    if(ltrial::trial.spine){
+        const auto &d=ltrial::spine_stats;
+        log("spine244 task=%d rounds=%u offered=%u commits=%u kept=%u first=%u partial=%u full=%u skips=%u failed=%u draft_us=%llu",
+            task,d.rounds,d.offered,d.commits,d.kept,d.first,d.partial,d.full,d.skips,d.failed,d.us);
+    }
     if(ltrial::trial.test)
         log("coverage244 task=%d profile=%s expected=%d observed=%d",task,ltrial::selected.c_str(),
             ltrial::coverage.expected(),ltrial::coverage.count());''')

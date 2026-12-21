@@ -42,6 +42,7 @@ def target244(base,changes,doc):
         require(patch.get('--spec-type',base['--spec-type'])=='draft-dflash2' and len(active)==1,
                 'tap244 needs one enabled DFlash2')
         i=active[0]
+        require(rows[i]['tap']!='clsm' or mode=='auto','DSpine2 always uses CLSM')
         bits[i]={'auto':1,'attn_mix':2,'hc_mean':3}[mode]
         if mode!='auto' and rows[i]['tap_origin']!='default' and rows[i]['tap']!=mode:
             flag=str(int(flag)|2)  # isolated diagnostic, never promote
@@ -59,6 +60,10 @@ def target244(base,changes,doc):
     target={**base,**patch,'#weights':flag+bits.hex()}
     if target['--spec-type']=='draft-dflash2':
         require(sum(bool(bits[i]) for i,r in enumerate(rows) if r['kind']=='draft')==1,'select one DFlash2')
+        for i,r in enumerate(rows):
+            if r['kind']=='draft' and bits[i] and r['tap']=='clsm':
+                require(bits[i]==1 and target['-fa']!='off' and target['PS5LM_KPOOL']=='on',
+                        'DSpine2 needs FA, KPool and automatic tap')
     custom=flag!='0' or any(bits[i] and (r['kind']=='lora' or
                (target['--spec-type']=='draft-dflash2' and (bits[i]!=1 or r['id']!='0dab01d64653007f5ad8be7b30953dc4b76f47a9042be11cebf2398a68fe36c5')))
                for i,r in enumerate(rows))
@@ -69,7 +74,8 @@ def target244(base,changes,doc):
 
 def weight_bytes244(values,doc):
     bits=bytes.fromhex(values['#weights'][1:])
-    return sum(row['bytes'] for i,row in enumerate(doc['modules244'])
+    # Extra scratch and peak transfer space, beyond the file itself.
+    return sum(row['bytes']+((96<<20) if row['tap']=='clsm' else 0) for i,row in enumerate(doc['modules244'])
                if bits[i] and (row['kind']=='lora' or values['--spec-type']=='draft-dflash2'))
 
 
@@ -87,8 +93,13 @@ def confirm_tap244(doc,stats):
     row,n=selected[0]
     mode=('off','auto','attn_mix','hc_mean')[n]
     source=row['tap'] if mode=='auto' else mode
-    require(source in ('attn_mix','hc_mean'),'unresolved DFlash2 input')
     info=dict(id=row['id'],mode=mode,source=source,origin=row['tap_origin'],causal=row['causal'])
+    if row['tap']=='clsm':
+        require(n==1 and doc.get('runningTap244')==info and
+                lines==[f"dsp244 sha={row['id']} engine=tencent-b8 mode=match"],
+                'DSpine2 engine not armed')
+        return info
+    require(source in ('attn_mix','hc_mean'),'unresolved DFlash2 input')
     mask='mix_mask=31 mean_mask=0' if source=='attn_mix' else 'mix_mask=0 mean_mask=31'
     expected=(f"tap244 sha={row['id']} mode={mode} source={source} "
               f"origin={row['tap_origin']} causal_meta={row['causal']} {mask}")

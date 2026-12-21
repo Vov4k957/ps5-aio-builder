@@ -20,7 +20,7 @@ struct Module {
     std::string tap,origin,causal;
     uint64_t bytes=0;
     int pairs=0;
-    bool draft=false,split=false,control=false;
+    bool draft=false,split=false,control=false,spine=false;
 };
 inline std::vector<Module> modules;
 inline std::string catalog,defaults;
@@ -48,7 +48,7 @@ inline bool valid(const std::string &s){
     for(size_t i=0;i<modules.size();++i){
         const auto &m=modules[i];const int n=get(s,i);
         if(!n)continue;
-        if(!m.reason.empty()||n>100||(m.draft&&(n>3||++drafts>1)))return false;
+        if((m.spine&&n!=1)||!m.reason.empty()||n>100||(m.draft&&(n>3||++drafts>1)))return false;
         // A deliberate mismatch with a declared tap is diagnostic-only.
         if(m.draft&&n>1&&m.origin!="default"&&m.tap!=mode(n)&&s[0]<'2')return false;
     }
@@ -65,12 +65,14 @@ template<class Map> bool compatible(const std::string &s,const Map &m){
     bool custom=s[0]!='0';
     for(size_t i=0;i<modules.size();++i)if(get(s,i)){
         const auto &row=modules[i];
+        if(row.spine&&m.at("--spec-type")=="draft-dflash2"&&(m.at("-fa")=="off"||
+           m.at("PS5LM_KPOOL")!="on"))return false;
         custom|=!row.draft||((!row.control||get(s,i)!=1)&&m.at("--spec-type")=="draft-dflash2");
     }
     return !custom || (m.at("-np")=="1" && m.at("PS5LM_PAIR_FINAL")!="index244");
 }
 struct Trial {
-    bool test=false,separate=false,mean=false;
+    bool test=false,separate=false,mean=false,spine=false;
     std::string draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;
@@ -84,7 +86,7 @@ struct Trial {
             if(!n||(m.draft&&!enabled))continue;
             id+=":"+m.sha+"="+std::to_string(n);
             if(m.draft){
-                draft_sha=m.sha;tap_mode=mode(n);origin=m.origin;causal=m.causal;
+                spine=m.spine;draft_sha=m.sha;tap_mode=mode(n);origin=m.origin;causal=m.causal;
                 mean=n==3||(n==1&&m.tap=="hc_mean");
                 test=!m.control||n!=1||mean;
                 id+=":tap="+std::string(source(m,n))+":causal="+causal;
@@ -120,6 +122,13 @@ struct Trial {
     }
 };
 inline Trial trial;
+// One active sequence on the decode worker. No prompt content in the evidence.
+struct SpineStats {
+    unsigned rounds=0,offered=0,commits=0,kept=0,skips=0,failed=0,first=0,partial=0,full=0;
+    unsigned long long us=0;
+    int pending=0;
+};
+inline SpineStats spine_stats;
 // Record the source assigned to each target input during speculative init.
 inline std::atomic<uint32_t> captured_mix{0},captured_mean{0};
 inline void capture(uint32_t layer,bool mix){

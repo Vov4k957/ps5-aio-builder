@@ -88,7 +88,16 @@ struct Inventory {
         for(auto &c:m.label)if(static_cast<unsigned char>(c)<32)c=' ';
         identify(m);
         if(!g||info.pkg_index||info.pkg_count>1)m.reason="GGUF";
-        else if(draft){
+        else if(draft&&info.arch=="dspine2"){
+            m.spine=true;
+            m.label="Tencent b8 Q8_0";
+            m.tap="clsm";m.origin="gguf";m.causal="true";
+            if(str("general.architecture")!="dspine2"||str("dspine2.layout")!="ps5lm-dspine2-v1"||
+               str("dspine2.source_sha256")!="4ff56fbd6f3076f0ba9ff1545118d53203c0a74bd312d20f7cb6a0aa4e1abe9c"||
+               info.n_layer!=5||info.n_embd!=2048||gguf_get_n_tensors(g)!=244||
+               m.bytes!=662293536||m.sha!="d7f67b592062cc00a8c719f8c5874698687c652ccf0bbc426c92f80147de9862")
+                m.reason="неподдерживаемая ревизия DSpine2";
+        }else if(draft){
             if(!info.ok||info.n_layer!=5||info.n_embd!=2048||
                gguf_find_tensor(g,"selector_hidden.weight")<0||gguf_find_tensor(g,"markov_w1.weight")>=0)
                 m.reason="не DFlash2 35B";
@@ -167,7 +176,7 @@ struct Inventory {
             if(!swift)m.reason="база";
             manifest+=(m.draft?"D":"L")+m.sha+(m.reason.empty()?"+":"-")+(m.split?"s":"n")+
                       ":"+m.tap+":"+m.origin+":"+m.causal+"\n";
-            if(m.draft&&m.reason.empty()){
+            if(m.draft&&!m.spine&&m.reason.empty()){
                 ++count;only=int(i);
                 if(m.control)preferred=int(i);
             }

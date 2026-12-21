@@ -2,6 +2,7 @@
 from pathlib import Path
 import difflib,json,os,re,shutil,sys,tempfile,zipfile
 import engine,paired
+from dspine import overlay as ds
 from lora import overlay as lt
 from profile import profile,main,page,modules
 from update_s24 import install as client_patch
@@ -13,15 +14,20 @@ def engine_patch(root):
     if 'PS5V24.3 run=' not in (ll/'ggml/include/ps5lm-v13.h').read_text():
         raise ValueError('expected pinned post-0138 protocol')
     transforms={
-        'src/models/qwen4exp.cpp':[lt.graph],
-        'src/llama-graph.cpp':[lt.experts,engine.graph],
+        'src/models/qwen4exp.cpp':[lt.graph,ds.graph],
+        'src/llama-graph.cpp':[lt.experts,engine.graph,ds.reset],
         'src/llama-moe-cache.cpp':[engine.moe],
         'src/llama-model.cpp':[engine.model],
-        'src/llama-context.cpp':[lt.capture,engine.context],
+        'src/llama-context.cpp':[lt.capture,engine.context,ds.context],
+        'src/llama-context.h':[ds.context_h],
+        'src/llama-kv-cache.h':[ds.kv],
+        'src/llama-graph.h':[ds.result],
+        'include/llama.h':[ds.api],
+        'common/speculative.cpp':[ds.spec],
         'ggml/include/ps5lm-block2.h':[engine.block],
         'ggml/include/ps5lm-block236.h':[engine.phase],
         'tools/server/ps5lm-identity232.hpp':[lt.identity],
-        'tools/server/server-context.cpp':[lt.server,paired.server,engine.server,engine.slot],
+        'tools/server/server-context.cpp':[lt.server,paired.server,engine.server,engine.slot,ds.server],
         'tools/server/ps5lm-view233.hpp':[lt.view],
         'tools/server/ps5lm-ssd.hpp':[paired.ssd],
         'tools/server/server-slot-sched.cpp':[paired.scheduler],
@@ -39,6 +45,11 @@ def engine_patch(root):
         f='ggml/include/'+name
         if (ll/f).exists():raise ValueError(f+' already exists')
         emit(f,'',(here/'lora'/src).read_text())
+    for name in ('engine','api','layout'):
+        f='src/dsp244-'+name+'.inc'
+        if (ll/f).exists():raise ValueError(f+' already exists')
+        inc=here.parent/'gguf244/dspine-layout.inc' if name=='layout' else here/('dspine/'+name+'.inc')
+        emit(f,'',inc.read_text())
     return ''.join(patch)
 
 def apply_app(root):
@@ -55,7 +66,7 @@ def apply_app(root):
     out={'profile11.hpp':page(h),'profile11.inc':modules(profile((app/'profile11.inc').read_text())),
          'package.hpp':lt.package((app/'package.hpp').read_text()),
          'dashboard.hpp':lt.dash_header((app/'dashboard.hpp').read_text()),
-         'groups.inc':(app/'groups.inc').read_text().replace('Генерация и DFlash2','Генерация, DFlash2 и LoRA').replace('Использовать черновую модель для предложения токенов.','X   Выбор DFlash2 и процентов LoRA из PKG.'),
+         'groups.inc':(app/'groups.inc').read_text().replace('Генерация и DFlash2','Генерация и модули').replace('Использовать черновую модель для предложения токенов.','X   Черновик DFlash2 или DSpine2 и доли LoRA.'),
          'dashboard.cpp':lt.dashboard((app/'dashboard.cpp').read_text()),
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
          'sweep15.hpp':lt.sweep((app/'sweep15.hpp').read_text())}
@@ -83,7 +94,7 @@ def package(path,original):
             old=k+'\t'+original[k]
             s=lt.sub(s,old,old+' '+v)
         schema.write_text(s)
-        for name in ['trial244.py','slot244.py','request244.mjs','observe244.py','MODELS.md']:
+        for name in ['trial244.py','slot244.py','request244.mjs','observe244.py','MODELS.md','DSPINE2.md']:
             shutil.copyfile(here/name,folder/name)
         report=folder/'report24.py'
         body=report.read_text()

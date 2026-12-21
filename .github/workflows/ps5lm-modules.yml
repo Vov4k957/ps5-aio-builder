@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        module: ${{ fromJSON(inputs.modules || (contains(github.event.head_commit.message, '[df2p]') && '["SuperLogic"]') || '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense","SuperLogic"]') }}
+        module: ${{ fromJSON(inputs.modules || (contains(github.event.head_commit.message, '[dsp244]') && '["DSpine2"]') || (contains(github.event.head_commit.message, '[df2p]') && '["SuperLogic"]') || '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense","SuperLogic"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

@@ -7,6 +7,7 @@ from huggingface_hub import HfApi, hf_hub_download
 out=Path('output')
 out.mkdir(exist_ok=True)
 SOURCES={
+    'DSpine2':'tencent/Qwen4-35B-A3B-DSpine2-b8',
     'SuperLogic':'SuperLogic/Swift-Qwen4-35B-A3B-Dflash2-GGUF',
     'SwiftAgent':'quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent',
     'OmkarV1':'omkardamame/Qwen4-35B-A3B-DFlash2-v1',
@@ -16,6 +17,7 @@ SOURCES={
 }
 # Public revisions used for the 21 Dec package. Record the actual LFS digests as well.
 PINS={
+    'tencent/Qwen4-35B-A3B-DSpine2-b8':'52c91fbb36fb9e9e6de6300869b931fd9b18c97e',
     "quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent": "5dcb183664c91f07c2ceeab8190d1a47d80e19f3",
     "Qwen/Qwen4-35B-A3B": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
     "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF": "bc7cb792152134294667bfa476e4144360b59ab1",
@@ -88,7 +90,12 @@ def export_draft(src,target):
         file.replace(out/file.name)
 
 src=Source(SOURCES[name],'source')
-if name=='SuperLogic':
+if name=='DSpine2':
+    from dspine import export
+    a=export(src)
+    record(a,layout='ps5lm-dspine2-v1',draft='b8',quantization='Q8_0')
+    a.replace(out/a.name)
+elif name=='SuperLogic':
     from df2p import unpack
     a,config=unpack(src,Source)
     record(a,df2p=config)

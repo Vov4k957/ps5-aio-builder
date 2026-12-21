@@ -62,6 +62,14 @@ def task_report(t,c,linked):
     pool=[x for x in t.get('pool23',[]) if x.get('complete')==x.get('valid')==1 and
           x.get('rc')==0 and 0<=x.get('largest_B',-1)<=x.get('free_B',-1)<=x.get('pool_B',-1)]
     issues=[]
+    sp=once('spine244')
+    if t.get('spine244'):
+        fields=('rounds','offered','commits','kept','first','partial','full','skips','failed','draft_us')
+        if (not all(type(sp.get(k)) is int and sp[k]>=0 for k in fields) or sp['failed'] or
+            sp['rounds']==0 or sp['draft_us']==0 or sp['commits']!=sp['rounds'] or
+            sp['first']+sp['partial']+sp['full']!=sp['rounds'] or
+            not sp['rounds']<=sp['offered']<=7*sp['rounds'] or sp['kept']>sp['offered']):
+            issues.append('dspine2_unconfirmed')
     if not counts['consistent']:issues.append('token_accounting')
     if not counts['timed']:issues.append('timing')
     if t.get('moe') and not legacy:issues.append('moe_accounting')
@@ -113,7 +121,7 @@ def task_report(t,c,linked):
                  T7=counts['timed'] and not observed['T7'])
     return dict(issues=issues,observed=observed,partial=partial,usable=ok,counts=counts,boundaries=bounds,
                 legacy_moe=legacy,apr_intervals=t.get('apr',[]),routes=t.get('route24',[]),
-                fresh=fresh,coverage=cov,wall=wall,bank=bank,moe=moe,
+                fresh=fresh,spine=sp,coverage=cov,wall=wall,bank=bank,moe=moe,
                 expert_waits=stamped,actual_ubatches=micro,price=price,shadow=shadow,restores=verified,
                 sampled_min_free_B=min((x['free_B'] for x in pool),default=None),
                 sampled_largest_floor_B=min((x['largest_B'] for x in pool),default=None),

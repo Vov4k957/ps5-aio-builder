@@ -17,7 +17,8 @@ DRAFTS={
     7:('omkar-v3-q8','bb4f3dca9eb4046969259c534c09188c0ac728c0ba0f286d1de0e7671e865f48'),
     8:('incoai-q8','3e70d2780128a34add6a43692abc4e9dd2bf40bccfdd60b9d603cdd7b23eb21a'),
     9:('gufo-q4km','a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac'),
-    10:('superlogic-q4','09f24bef58f8f4d2ff0cd05c576ff717e1cbede775f1bd6b04a7784f16ec2f72')}
+    10:('superlogic-q4','09f24bef58f8f4d2ff0cd05c576ff717e1cbede775f1bd6b04a7784f16ec2f72'),
+    11:('tencent-dspine2-b8-q8','d7f67b592062cc00a8c719f8c5874698687c652ccf0bbc426c92f80147de9862')}
 LORA={1:(),2:(),3:(0,),4:(0,),5:(0,),6:(1,),7:(1,),8:(1,),
       9:(2,),10:(2,),11:(2,),12:(0,1),13:(0,2),14:(1,2),15:(0,1,2)}
 PAIRS=(1,250,2)
