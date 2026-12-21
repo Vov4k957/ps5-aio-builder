@@ -1,0 +1,55 @@
+name: PS5LM packaged GGUF export
+on:
+  push:
+    branches: ['ci/ps5lm-convert-244a']
+    paths: ['.github/ci/gguf244/**', '.github/workflows/ps5lm-modules.yml']
+  workflow_dispatch:
+    inputs:
+      modules:
+        description: 'JSON array of module ids'
+        default: '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense","SuperLogic"]'
+        required: true
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        module: ${{ fromJSON(inputs.modules || (contains(github.event.head_commit.message, '[df2p]') && '["SuperLogic"]') || '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense","SuperLogic"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/gguf244
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: e24105dc935c74598eb405540d3b7b37a68df1c3
+          path: llama
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare CPU converter
+        run: |
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+          python -m pip install --quiet ./llama/gguf-py 'transformers==4.57.6' 'protobuf>=4.21,<5' 'sentencepiece>=0.1.98,<0.3' numpy==2.2.6 'safetensors>=0.5,<1' 'huggingface_hub>=0.34,<1'
+      - name: Export weights and record exact provenance
+        env:
+          MODULE: ${{ matrix.module }}
+          OMP_NUM_THREADS: '3'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '180'
+          HF_HUB_ETAG_TIMEOUT: '45'
+        run: python -u .github/ci/gguf244/export.py "$MODULE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS5LM-${{ matrix.module }}-GGUF
+          path: output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

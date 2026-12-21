@@ -73,6 +73,15 @@ def app(s):
             std::snprintf(text+used,sizeof text-used,"\nСкорость — %.1f ток/с",rate);
         }''')
 
+def capture(s):
+    # Patch the 0112 paired target only. Other models retain their upstream path.
+    key='''    const bool mix = variant == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                     llama_model_is_qwen4_35b_a3b(&ctx->get_model());'''
+    return sub(include(s),key,'''    const bool paired244 = variant == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                     llama_model_is_qwen4_35b_a3b(&ctx->get_model());
+    const bool mix = paired244 && !ltrial::trial.mean;
+    if(paired244)ltrial::capture(lid,mix);''')
+
 def graph(s):
     return sub(include(s),'if (!(flags & TENSOR_SKIP) && enable_merge) {\n            layer.ffn_gate_up_shexp',
         'if (!(flags & TENSOR_SKIP) && enable_merge && !ltrial::split()) {\n            layer.ffn_gate_up_shexp')
@@ -86,6 +95,8 @@ def server(s):
     s=sub(s,'slot.output22.token(result.tok);','''slot.output22.token(result.tok);
         ltrial::speed.token(slot.task->id,ps5lm13::us());''')
     s=sub(s,'params_base = params;', '''params_base = params;
+        ltrial::captured_mix.store(0);
+        ltrial::captured_mean.store(0);
         if(ltrial::trial.test){
             if(is_resume || !ltrial::trial.prepare(params_base))return false;
             view233::store.clear();
@@ -95,6 +106,17 @@ def server(s):
     a='common_params params_dft = common_base_params_to_speculative(params_base);'
     s=sub(s,a,a+'''
                 params_dft.lora_adapters.clear();''')
+    a='SRV_TRC("%s", "speculative decoding context initialized\\n");'
+    s=sub(s,a,a+'''
+            if(!ltrial::trial.draft_sha.empty()){
+                const auto &d=ltrial::trial;
+                const auto mix=ltrial::captured_mix.load(),mean=ltrial::captured_mean.load();
+                ps5lm13::log("tap244 sha=%s mode=%s source=%s origin=%s causal_meta=%s mix_mask=%u mean_mask=%u",
+                    d.draft_sha.c_str(),d.tap_mode.c_str(),d.mean?"hc_mean":"attn_mix",
+                    d.origin.c_str(),d.causal.c_str(),unsigned(mix),unsigned(mean));
+                // Five configured layer inputs. Reject partial or cross-wired capture.
+                if((mix||mean)&&(d.mean?(mix||mean!=31):(mean||mix!=31)))return false;
+            }''')
     a='identity22(&early2312);'
     s=sub(s,a,'''if(ltrial::trial.test){
             if(!ctx_tgt || (params_base.speculative.has_dft() && (!ctx_dft ||
@@ -233,6 +255,7 @@ def dashboard(s):
                 title=std::string(m.draft?"DFlash2    ":"LoRA    ")+m.label;
                 const auto file=m.path.substr(m.path.find_last_of('/')+1);
                 note=m.sha.substr(0,12)+"    "+std::to_string((m.bytes+1023)/1024)+" КиБ    "+file;
+                if(m.draft)note=std::string(n>1?"S24 ":"Авто ")+ltrial::source(m,n?n:1)+"    "+note;
                 if(!m.reason.empty())value="Недоступно · "+m.reason;
                 else if(m.draft)value=enabled244_&&n?"Выбрано":"";
                 else value=n?std::to_string(n)+" %":"Выкл.";
@@ -274,6 +297,16 @@ def client(folder):
     s=sub(s,'            require(stats[\'free_mib\']>extra+a.reserve', '''            delta=weight_bytes244(target,doc)-weight_bytes244(values(doc),doc)
             extra+=max(0,(delta+1048575)//1048576)
             require(stats['free_mib']>extra+a.reserve''')
+    s=sub(s,'stats,_=evidence(log,s.run,s.step,restoring=recovery)', '''stats,events244=evidence(log,s.run,s.step,restoring=recovery)
+            stats['tap_log244']=[line for line in events244 if line.startswith('tap244 ')]''')
+    s=sub(s,'            s,d,result,before=row','''            s,d,result,before=row
+            tap_info244=confirm_tap244(d,result)''')
+    s=sub(s,"            rec['results'].append(result)",'''            result['tap244']=tap_info244
+            rec['results'].append(result)''')
+    s=sub(s,"    require(not a.save or len(rows)==1,'use one explicit profile to save')",
+        '''    require(not a.save or len(rows)==1,'use one explicit profile to save')
+    if a.save:
+        require(target244(rec['base'],rows[0],doc)['#weights'][0]<'2','a mismatched tap is temporary only')''')
     s=s.replace('returned 70/70','returned 70/70 + PKG modules')
     path.write_text(s)
 

@@ -6,6 +6,26 @@
 
 Ссылки собраны по спискам файлов и карточкам авторов, для первых трёх LoRA указаны ревизии набора r1. У остальных ссылки на текущую ветку main могут меняться. Если автор переместил файл, откройте его список файлов в последнем столбце. Веса не входят в исходники. Новые варианты требуют приёмки на PS5.
 
+## Конвертации PS5LM от 21 декабря 2026
+
+**Скачайте шесть ZIP до 20 января 2027 года.** Для загрузки из GitHub Actions войдите в GitHub. Внутри девять GGUF общим объёмом 4,132 ГБ. Извлеките только файлы с расширением `.gguf`. Полные контрольные суммы есть в SHA256SUMS каждого архива. Исходные версии и состав указаны в manifest.json. Экспорт завершён, приёмка на PS5 ещё впереди.
+
+| Скачать ZIP | GGUF и первые 12 знаков SHA-256 | МБ весов | Ревизия источника |
+|---|---|---:|---|
+| [Swift Agent](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50820259438/artifacts/17444793836) | `DFlash2-Q8_0.gguf` · `b361a8ea4df5`<br>`DFlash2-BF16.gguf` · `cc86fd8e54e0` | 1232,6 | [5dcb1836](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent/tree/5dcb183664c91f07c2ceeab8190d1a47d80e19f3) |
+| [Fable-5](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50820259438/artifacts/17445777067) | `LoRA-F16.gguf` · `52713f1f176c` | 100,3 | [bc7cb792](https://huggingface.co/banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF/tree/bc7cb792152134294667bfa476e4144360b59ab1) |
+| [omkardamame v1](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50820259438/artifacts/17446840044) | `DFlash2-Q8_0.gguf` · `70c26f37db6e`<br>`DFlash2-BF16.gguf` · `24713fd93fce` | 1232,6 | [f5d4c480](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v1/tree/f5d4c4809f8dd1afffdd0db4c2d8cf56771888f7) |
+| [omkardamame v3](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50820259438/artifacts/17445564751) | `DFlash2-Q8_0.gguf` · `bb4f3dca9eb4`<br>`DFlash2-BF16.gguf` · `644708e0a3eb` | 1232,6 | [4c7e1c7a](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v3/tree/4c7e1c7a86dfa934d8f7b74081807740d4adf964) |
+| [Swift Max v3 dense](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50820259438/artifacts/17445688133) | `LoRA-F16.gguf` · `a3c0311e68a1` | 100,3 | [de691d2f](https://huggingface.co/jadaspecialist/Qwen4-35B-A3B-Swift-DeepSeekV4.1-FLASH-1214-Distill-Uncensored-Q8_0-BF16PLE/tree/de691d2fb8ccf0af95b69162cb1acb23b4c04309) |
+| [SuperLogic / RadixArk](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50821853881/artifacts/17446023252) | `DFlash2-Q4_0.gguf` · `09f24bef58f8` | 233,6 | [64cb1214](https://huggingface.co/SuperLogic/Swift-Qwen4-35B-A3B-Dflash2-GGUF/tree/64cb1214972738ae2c7e7bbd0cb9d23dc94334f4) |
+
+- **Swift Agent, omkardamame v1 / v3**. Каждый ZIP содержит Q8_0 и BF16 одного черновика. Оба файла можно положить в PKG. Включайте один. Для первой серии используйте Q8_0, для сопоставления качества — BF16. Оба выпущены из исходных Safetensors со словарём Qwen4.
+- **Fable-5**. Отдельная LoRA из adapter_bf16.safetensors. Все 250 пар сведены к 220 парам Swift с учётом объединённой матрицы QKV и Z. При исходном ранге 32 использован коэффициент 1,0. Автор не указывает alpha в карточке. Влияние нужно подобрать на PS5. Другие GGUF в исходном репозитории содержат полные модели.
+- **Swift Max v3 dense**. Экспериментальная часть rsLoRA. Оставлены 220 пар для внимания, GDN и общего эксперта. 160 тензоров маршрутизируемых экспертов исключены из этого экспорта. При 100 % учтено 64 / √32, второй раз поправку не применяйте. Полная версия и [другие выпуски автора](https://huggingface.co/jadaspecialist/Qwen4-35B-A3B-Swift-DeepSeekV4.1-FLASH-1214-Distill-Uncensored-Q8_0-BF16PLE/tree/main/adapters) остаются отдельным направлением.
+- **SuperLogic**. В исходном пакете указан RadixArk. 81 тензор из DF2P перенесён в GGUF с исходными блоками Q4_0 и данными F32. Структура и параметры сопоставлены с экспортом incoai, от него взяты поля GGUF и словарь. Веса взяты только из SuperLogic. Отдельно проверить словарь и маску на PS5. Движок Flash2, суффиксный поиск и его основная модель в файл не входят.
+
+[Пять заданий](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50820259438) · [DF2P](https://github.com/Vov4k957/ps5-aio-builder/actions/runs/50821853881) · [исходники конвертации](../gguf244/) · [отдельный процесс экспорта](../../workflows/ps5lm-modules.yml)
+
 ## LoRA
 
 | Модуль | Скачать GGUF | Автор |
@@ -20,6 +40,21 @@
 | Harness fused Q4_0 | [adapter_model_fused_q4_0.gguf](https://huggingface.co/krisclarkdev/qwen4-35b-a3b-harness-lora/resolve/main/adapter_model_fused_q4_0.gguf?download=true) | [Файлы](https://huggingface.co/krisclarkdev/qwen4-35b-a3b-harness-lora/tree/main) |
 | Pi-Agent v5 | [Qwen4-35B-A3B-Pi-Agent-v5-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-v5-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
 | AntiSlop v2 | [Qwen4-35B-A3B-AntiSlop-v2.gguf](https://huggingface.co/Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA/resolve/main/Qwen4-35B-A3B-AntiSlop-v2.gguf?download=true) | [Файлы](https://huggingface.co/Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA/tree/main) |
+
+### Адаптеры для агентов
+
+| Модуль | Скачать GGUF | Автор |
+|---|---|---|
+| Hermes XHigh F16 | [qwen4-35b-a3b-hermes-xhigh-f16.gguf](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/resolve/main/qwen4-35b-a3b-hermes-xhigh-f16.gguf?download=true) | [Файлы](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/tree/main) |
+| Hermes XHigh F32 | [Qwen4-35B-A3B-hermes-adapted-xhigh-LoRA.gguf](https://huggingface.co/ponzles/Qwen4-35B-A3B-hermes-adapted-xhigh-LoRA-GGUF-preview/resolve/main/Qwen4-35B-A3B-hermes-adapted-xhigh-LoRA.gguf?download=true) | [Файлы](https://huggingface.co/ponzles/Qwen4-35B-A3B-hermes-adapted-xhigh-LoRA-GGUF-preview/tree/main) |
+| Codex XHigh F16 | [qwen4-35b-a3b-codex-xhigh-f16.gguf](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/resolve/main/qwen4-35b-a3b-codex-xhigh-f16.gguf?download=true) | [Файлы](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/tree/main) |
+| OpenCode XHigh F16 | [qwen4-35b-a3b-opencode-xhigh-f16.gguf](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/resolve/main/qwen4-35b-a3b-opencode-xhigh-f16.gguf?download=true) | [Файлы](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/tree/main) |
+| Pi All Efforts F16 | [qwen4-35b-a3b-pi-all-efforts-f16.gguf](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/resolve/main/qwen4-35b-a3b-pi-all-efforts-f16.gguf?download=true) | [Файлы](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/tree/main) |
+| Pi XHigh F16 | [qwen4-35b-a3b-pi-xhigh-f16.gguf](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/resolve/main/qwen4-35b-a3b-pi-xhigh-f16.gguf?download=true) | [Файлы](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/tree/main) |
+| OMP XHigh F16 | [qwen4-35b-a3b-omp-xhigh-f16.gguf](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/resolve/main/qwen4-35b-a3b-omp-xhigh-f16.gguf?download=true) | [Файлы](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/tree/main) |
+| DSH XHigh F16 | [qwen4-35b-a3b-dsh-xhigh-f16.gguf](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/resolve/main/qwen4-35b-a3b-dsh-xhigh-f16.gguf?download=true) | [Файлы](https://huggingface.co/verycoololiver/Qwen4-35B-A3B-Agent-LoRA-GGUF/tree/main) |
+
+Hermes XHigh F16 и F32 сравнивайте по отдельности. Выигрыш автора в другом клиенте не переносится автоматически на Qwen Code.
 
 ### Дополнительные выпуски Pi-Agent для сравнения
 
@@ -51,25 +86,21 @@
 | gufo BF16 | [Qwen4-35B-A3B-DFlash2-BF16.gguf](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf?download=true) | [Файлы](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
 | mxxm-t Q8_0 | [Qwen4-35B-A3B-DFlash2-Q8_0.gguf](https://huggingface.co/mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q8_0.gguf?download=true) | [Файлы](https://huggingface.co/mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
 | mxxm-t BF16 | [Qwen4-35B-A3B-DFlash2-BF16.gguf](https://huggingface.co/mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf?download=true) | [Файлы](https://huggingface.co/mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
-
-[Карточка Agent-Merge с контрольными суммами](https://github.com/vmfu/DFlash2-Qwen4-35B-A3B-Agent-Merge/blob/c6c04ade7aae5fc05bce4f48b429e72717395eaf/hf/README.md). [Описание двух источников признаков dymoo](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2).
-
-## Резерв
-
-Эти два GGUF требуют hc_mean. В A они заблокированы для пути attn_mix. Для будущих опытов их можно хранить в PKG.
-
-| Модуль | Скачать GGUF | Автор |
-|---|---|---|
+| dymoo Track A BF16 | [Qwen4-35B-A3B-DFlash2-attn_mix-BF16.gguf](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/resolve/main/gguf/Qwen4-35B-A3B-DFlash2-attn_mix-BF16.gguf?download=true) | [Файлы](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/tree/main/gguf) |
+| incoai Q4_K_M | [incoai-dflash2-Qwen4-35B-A3B-Q4_K_M.gguf](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/resolve/7e270957d5d36ccf73e4fce9814a2575bc881e23/incoai-dflash2-Qwen4-35B-A3B-Q4_K_M.gguf?download=true) | [Файлы](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/tree/7e270957d5d36ccf73e4fce9814a2575bc881e23) |
+| incoai Q6_K | [incoai-dflash2-Qwen4-35B-A3B-Q6_K.gguf](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/resolve/7e270957d5d36ccf73e4fce9814a2575bc881e23/incoai-dflash2-Qwen4-35B-A3B-Q6_K.gguf?download=true) | [Файлы](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/tree/7e270957d5d36ccf73e4fce9814a2575bc881e23) |
+| incoai Q8_0 | [incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/resolve/7e270957d5d36ccf73e4fce9814a2575bc881e23/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf?download=true) | [Файлы](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/tree/7e270957d5d36ccf73e4fce9814a2575bc881e23) |
+| incoai BF16 | [incoai-dflash2-Qwen4-35B-A3B-BF16.gguf](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/resolve/7e270957d5d36ccf73e4fce9814a2575bc881e23/incoai-dflash2-Qwen4-35B-A3B-BF16.gguf?download=true) | [Файлы](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF/tree/7e270957d5d36ccf73e4fce9814a2575bc881e23) |
+| avran-ai Q4_K_M | [Qwen4-35B-A3B-abliterated-DFlash2-Q4_K_M.gguf](https://huggingface.co/avran-ai/Qwen4-35B-A3B-abliterated-DFlash2/resolve/main/Qwen4-35B-A3B-abliterated-DFlash2-Q4_K_M.gguf?download=true) | [Файлы](https://huggingface.co/avran-ai/Qwen4-35B-A3B-abliterated-DFlash2/tree/main) |
+| avran-ai BF16 | [Qwen4-35B-A3B-abliterated-DFlash2-BF16.gguf](https://huggingface.co/avran-ai/Qwen4-35B-A3B-abliterated-DFlash2/resolve/main/Qwen4-35B-A3B-abliterated-DFlash2-BF16.gguf?download=true) | [Файлы](https://huggingface.co/avran-ai/Qwen4-35B-A3B-abliterated-DFlash2/tree/main) |
 | dymoo Track B Q8_0 | [Qwen4-35B-A3B-DFlash2-hc_mean-Q8_0.gguf](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/resolve/main/gguf/Qwen4-35B-A3B-DFlash2-hc_mean-Q8_0.gguf?download=true) | [Файлы](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/tree/main/gguf) |
 | dymoo Track B BF16 | [Qwen4-35B-A3B-DFlash2-hc_mean-BF16.gguf](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/resolve/main/gguf/Qwen4-35B-A3B-DFlash2-hc_mean-BF16.gguf?download=true) | [Файлы](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/tree/main/gguf) |
 
-### Другие форматы или неподтверждённые экспорты
+[Карточка Agent-Merge с контрольными суммами](https://github.com/vmfu/DFlash2-Qwen4-35B-A3B-Agent-Merge/blob/c6c04ade7aae5fc05bce4f48b429e72717395eaf/hf/README.md). [Описание двух источников признаков dymoo](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2).
 
-В models их пока не добавляйте. Смена расширения не меняет формат. Полные кванты другой модели могут помешать выбору Swift.
+### Источник признаков DFlash2
 
-- [Fable-5](https://huggingface.co/banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF/tree/main) — адаптер adapter_bf16.safetensors, GGUF в том же каталоге содержат основную модель.
-- [Hermes XHigh](https://huggingface.co/harness-hub/Qwen4-35B-A3B-hermes-adapted-xhigh-preview/tree/main) — адаптер Safetensors.
-- [Swift Max v3](https://huggingface.co/jadaspecialist/Qwen4-35B-A3B-Swift-DeepSeekV4.1-FLASH-1214-Distill-Uncensored-Q8_0-BF16PLE/tree/main/adapters/qwen4_lora_v3) и [другие выпуски](https://huggingface.co/jadaspecialist/Qwen4-35B-A3B-Swift-DeepSeekV4.1-FLASH-1214-Distill-Uncensored-Q8_0-BF16PLE/tree/main/adapters) требуют проверки rsLoRA и памяти.
-- [Swift DFlash2 Agent](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent), [incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2), [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) — нужен подходящий GGUF.
-- [SuperLogic](https://huggingface.co/SuperLogic/Swift-Qwen4-35B-A3B-Dflash2-GGUF) использует собственный .pack для черновика.
-- [avran-ai](https://huggingface.co/avran-ai/Qwen4-35B-A3B-abliterated-DFlash2), [omkardamame](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v1) — отдельный совместимый файл для этой сборки пока не подтверждён.
+- Для dymoo Track B нужен `hc_mean`. Для Track A и контрольного AtomicChat используется `attn_mix`. Метка gufo `hc_mixed` соответствует смешанному входу внимания. Причинная маска берётся из метаданных отдельно.
+- Автовыбор использует явные поля GGUF и известные SHA-256. Если подсказок нет, применяется прежний `attn_mix` с отметкой `default`. Неверный источник может снизить долю принятых токенов. Режим меняется через [S24](README.md).
+- [gufo](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF) и наш SuperLogic — варианты [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Для avran-ai автор использовал другую целевую модель Huihui. Испытать отдельно на Swift v2. [Описание и исходные ссылки avran-ai](https://abliteration.org/models/avran-ai/Qwen4-35B-A3B-abliterated-DFlash2). Прямую загрузку этих двух файлов подтвердить не удалось.
+- Полные модели, ZIP, Safetensors, исходный .pack и файлы из папок с другими движками в models не кладите. Оставьте единственную базу Swift v2 с её PLE.

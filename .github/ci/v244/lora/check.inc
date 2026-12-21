@@ -86,14 +86,43 @@ struct Inventory {
         m.label=str("general.name");
         if(m.label.empty()||m.label.size()>160)m.label=path.substr(path.find_last_of('/')+1);
         for(auto &c:m.label)if(static_cast<unsigned char>(c)<32)c=' ';
+        identify(m);
         if(!g||info.pkg_index||info.pkg_count>1)m.reason="GGUF";
         else if(draft){
             if(!info.ok||info.n_layer!=5||info.n_embd!=2048||
                gguf_find_tensor(g,"selector_hidden.weight")<0||gguf_find_tensor(g,"markov_w1.weight")>=0)
                 m.reason="не DFlash2 35B";
-            for(int64_t i=0;i<gguf_get_n_kv(g);++i)
-                if(gguf_get_kv_type(g,i)==GGUF_TYPE_STRING &&
-                   std::string(gguf_get_val_str(g,i)).find("hc_mean")!=std::string::npos)m.reason="hc_mean";
+            // Only structured metadata or an exact pinned digest can change the tap.
+            // General names, comments, paths and unrelated fields are not selectors.
+            for(auto key:{"dflash.target_feature","dflash.target_feature_type","dflash.feature_type",
+                          "dflash.target_feature_source","dflash.target_tap"}){
+                if(gguf_find_key(g,key)<0)continue;
+                const auto raw=str(key);
+                std::string tap;
+                if(raw=="hc_mean"||raw=="hc_stream_mean")tap="hc_mean";
+                else if(raw=="attn_mix"||raw=="hc_mixed")tap="attn_mix";
+                if(tap.empty()||(!m.tap.empty()&&m.tap!=tap)){m.reason="источник";break;}
+                m.tap=tap;m.origin="gguf";
+            }
+            if(m.tap.empty()){m.tap="attn_mix";m.origin="default";}
+            const auto k=gguf_find_key(g,"dflash.target_layers");
+            if(k<0||gguf_get_kv_type(g,k)!=GGUF_TYPE_ARRAY||gguf_get_arr_n(g,k)!=5||
+               (gguf_get_arr_type(g,k)!=GGUF_TYPE_INT32&&gguf_get_arr_type(g,k)!=GGUF_TYPE_UINT32)){
+                m.reason="слои";
+            }else{
+                uint32_t lids[5];
+                std::memcpy(lids,gguf_get_arr_data(g,k),sizeof lids);
+                for(unsigned i=0;i<5;++i)if(lids[i]!=20+4*i)m.reason="слои";
+            }
+            const auto window=gguf_find_key(g,"dflash.attention.sliding_window");
+            if(window<0||gguf_get_kv_type(g,window)!=GGUF_TYPE_UINT32||gguf_get_val_u32(g,window)!=2048)
+                m.reason="окно";
+            const auto mask=gguf_find_key(g,"dflash.attention.causal");
+            m.causal="unspecified";
+            if(mask>=0){
+                if(gguf_get_kv_type(g,mask)!=GGUF_TYPE_BOOL)m.reason="маска";
+                else m.causal=gguf_get_val_bool(g,mask)?"true":"false";
+            }
         }else if(str("general.type")!="adapter"||str("adapter.type")!="lora"||
                  str("general.architecture")!="qwen4exp")m.reason="тип или база";
         else{
@@ -112,7 +141,6 @@ struct Inventory {
             if(a.empty()||a!=b||2*a.size()!=size_t(gguf_get_n_tensors(g)))m.reason="пары A/B";
             m.pairs=int(a.size());
         }
-        identify(m);
         modules.push_back(std::move(m));
     }
     bool overflow=false;
@@ -132,12 +160,13 @@ struct Inventory {
             return a.draft!=b.draft?a.draft>b.draft:a.sha<b.sha;
         });
         defaults.assign(1+modules.size()*2,'0');
-        std::string manifest="A2\n";
+        std::string manifest="A3\n";
         int count=0,only=-1,preferred=-1;
         for(size_t i=0;i<modules.size();++i){
             auto &m=modules[i];
             if(!swift)m.reason="база";
-            manifest+=(m.draft?"D":"L")+m.sha+(m.reason.empty()?"+":"-")+(m.split?"s":"n")+"\n";
+            manifest+=(m.draft?"D":"L")+m.sha+(m.reason.empty()?"+":"-")+(m.split?"s":"n")+
+                      ":"+m.tap+":"+m.origin+":"+m.causal+"\n";
             if(m.draft&&m.reason.empty()){
                 ++count;only=int(i);
                 if(m.control)preferred=int(i);

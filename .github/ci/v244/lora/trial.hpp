@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -15,6 +16,8 @@ namespace ltrial {
 // profile nor a request can supply one. Freeze the inventory before startup.
 struct Module {
     std::string sha,path,label,reason;
+    // Draft source selection is independent of speculative depth and masking.
+    std::string tap,origin,causal;
     uint64_t bytes=0;
     int pairs=0;
     bool draft=false,split=false,control=false;
@@ -30,6 +33,14 @@ inline int get(const std::string &s,size_t i){
 inline void set(std::string &s,size_t i,int n){
     s.at(2*i+1)=hex[n/16];s.at(2*i+2)=hex[n%16];
 }
+// Per-module byte. Draft: 0 off, 1 automatic, 2 attn_mix, 3 hc_mean.
+// Adapter: 0 off, 1..100 percent. Existing automatic profiles keep code 1.
+inline const char *mode(int code){
+    return code==3?"hc_mean":code==2?"attn_mix":code==1?"auto":"off";
+}
+inline const char *source(const Module &m,int code){
+    return code==1?m.tap.c_str():mode(code);
+}
 inline bool valid(const std::string &s){
     if(s.size()!=1+2*modules.size() || (s[0]<'0'||s[0]>'3') ||
        s.find_first_not_of(hex)!=std::string::npos)return false;
@@ -37,7 +48,9 @@ inline bool valid(const std::string &s){
     for(size_t i=0;i<modules.size();++i){
         const auto &m=modules[i];const int n=get(s,i);
         if(!n)continue;
-        if(!m.reason.empty()||n>100||(m.draft&&(n!=1||++drafts>1)))return false;
+        if(!m.reason.empty()||n>100||(m.draft&&(n>3||++drafts>1)))return false;
+        // A deliberate mismatch with a declared tap is diagnostic-only.
+        if(m.draft&&n>1&&m.origin!="default"&&m.tap!=mode(n)&&s[0]<'2')return false;
     }
     return true;
 }
@@ -52,12 +65,13 @@ template<class Map> bool compatible(const std::string &s,const Map &m){
     bool custom=s[0]!='0';
     for(size_t i=0;i<modules.size();++i)if(get(s,i)){
         const auto &row=modules[i];
-        custom|=!row.draft||(!row.control&&m.at("--spec-type")=="draft-dflash2");
+        custom|=!row.draft||((!row.control||get(s,i)!=1)&&m.at("--spec-type")=="draft-dflash2");
     }
     return !custom || (m.at("-np")=="1" && m.at("PS5LM_PAIR_FINAL")!="index244");
 }
 struct Trial {
-    bool test=false,separate=false;
+    bool test=false,separate=false,mean=false;
+    std::string draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;
     std::vector<std::pair<std::string,float>> adapters;
@@ -69,7 +83,13 @@ struct Trial {
             const auto &m=modules[i];const int n=get(s,i);
             if(!n||(m.draft&&!enabled))continue;
             id+=":"+m.sha+"="+std::to_string(n);
-            if(m.draft){test=!m.control;continue;}
+            if(m.draft){
+                draft_sha=m.sha;tap_mode=mode(n);origin=m.origin;causal=m.causal;
+                mean=n==3||(n==1&&m.tap=="hc_mean");
+                test=!m.control||n!=1||mean;
+                id+=":tap="+std::string(source(m,n))+":causal="+causal;
+                continue;
+            }
             separate|=m.split;
             adapters.emplace_back(m.path,float(n)/100.0f);
             pairs+=m.pairs;
@@ -100,6 +120,13 @@ struct Trial {
     }
 };
 inline Trial trial;
+// Record the source assigned to each target input during speculative init.
+inline std::atomic<uint32_t> captured_mix{0},captured_mean{0};
+inline void capture(uint32_t layer,bool mix){
+    if(layer>=20&&layer<=36&&(layer-20)%4==0)
+        (mix?captured_mix:captured_mean).fetch_or(1u<<((layer-20)/4),std::memory_order_relaxed);
+}
+
 inline bool split(){return trial.separate;}
 inline std::string selected;
 #include "draft.inc"

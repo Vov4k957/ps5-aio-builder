@@ -10,7 +10,14 @@ DRAFTS={
     0:('atomic-q4','0dab01d64653007f5ad8be7b30953dc4b76f47a9042be11cebf2398a68fe36c5'),
     1:('agent-merge-iq4nl','96ba1d58a15300b1afc61ae077dbf3c1cf9b922a06f9a9fd6e5e356d20b81aa9'),
     2:('dymoo-a-q8','89282031f49476e02d004559fad160a18e222f79d3306cf66e3f1818ba25ac7e'),
-    3:('agentionai-q4km','a7df57cf2a5a7ff681dc2fe4570edca4e9ad020470d90f56a9088f7d1ef4eb2d')}
+    3:('agentionai-q4km','a7df57cf2a5a7ff681dc2fe4570edca4e9ad020470d90f56a9088f7d1ef4eb2d'),
+    4:('dymoo-b-q8','61d0cf4f264877d999c2963fc27a428859efa9906ffe0530d4a76c7d27219155'),
+    5:('swift-agent-q8','b361a8ea4df5234a3b541c0a8bfb1d06d3eaa841a3626636dd01457a91859971'),
+    6:('omkar-v1-q8','70c26f37db6e2a805cb5bb157fd9be3991ca9b552079c6b06c427f247031d1ba'),
+    7:('omkar-v3-q8','bb4f3dca9eb4046969259c534c09188c0ac728c0ba0f286d1de0e7671e865f48'),
+    8:('incoai-q8','3e70d2780128a34add6a43692abc4e9dd2bf40bccfdd60b9d603cdd7b23eb21a'),
+    9:('gufo-q4km','a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac'),
+    10:('superlogic-q4','09f24bef58f8f4d2ff0cd05c576ff717e1cbede775f1bd6b04a7784f16ec2f72')}
 LORA={1:(),2:(),3:(0,),4:(0,),5:(0,),6:(1,),7:(1,),8:(1,),
       9:(2,),10:(2,),11:(2,),12:(0,1),13:(0,2),14:(1,2),15:(0,1,2)}
 PAIRS=(1,250,2)
@@ -36,6 +43,7 @@ def confirm(console,row,case,draft):
         log=io.read_run(f,state.run,state.step)
         _,rows=io.evidence(log,state.run,state.step)
         s.require(s.snapshot(f)==doc,'menu changed')
+    s.confirm_tap244(doc,stats)
     label=f"mix244 active={doc['weights244']} target={len(LORA[case])} draft_lora=0 split={int(case in SPLIT)} pairs={sum(PAIRS[i] for i in LORA[case])}"
     s.require([m for m in rows if m.startswith('mix244 ')]==[label],'wrong trial')
     s.require(counts==(0,0) and console.idle(doc['menu'])==counts,'activity before trial')

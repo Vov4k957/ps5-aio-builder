@@ -58,11 +58,21 @@ def modules(s):
     }catch(...){return true;}
     return false;
 }
+static Json tap244(const std::string &weights,bool enabled){
+    if(enabled&&ltrial::valid(weights))for(size_t i=0;i<ltrial::modules.size();++i){
+        const auto &m=ltrial::modules[i];
+        const int n=ltrial::get(weights,i);
+        if(m.draft&&n)return Json{{"id",m.sha},{"mode",ltrial::mode(n)},{"source",ltrial::source(m,n)},
+                                  {"origin",m.origin},{"causal",m.causal}};
+    }
+    return nullptr;
+}
 static Json inventory244(){
     Json list=Json::array();
     for(const auto &m:ltrial::modules)list.push_back({
         {"id",m.sha},{"kind",m.draft?"draft":"lora"},{"label",m.label},
         {"file",m.path.substr(m.path.find_last_of('/')+1)},{"bytes",m.bytes},
+        {"tap",m.tap},{"tap_origin",m.origin},{"causal",m.causal},
         {"pairs",m.pairs},{"split",m.split},{"blocked",m.reason}});
     return list;
 }
@@ -116,4 +126,6 @@ static bool state(''')
     s=sub(s,'confirmed=startup244;\n    has_confirmed=true;', 'confirmed=startup244;confirmed244=active244;\n    has_confirmed=true;')
     s=sub(s,'confirmed=active;temporary15=false;', 'confirmed=active;confirmed244=active244;temporary15=false;')
     return sub(s,'{"build244","A"}','''{"build244","A"},{"catalog244",ltrial::catalog},{"modules244",inventory244()},
+                      {"tap244",tap244(selected244,selected.at("--spec-type")=="draft-dflash2")},
+                      {"runningTap244",tap244(active244,active.at("--spec-type")=="draft-dflash2")},
                       {"weights244",selected244},{"running244",active244},{"saved244",confirmed244}''')

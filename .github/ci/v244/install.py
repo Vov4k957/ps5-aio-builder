@@ -17,7 +17,7 @@ def engine_patch(root):
         'src/llama-graph.cpp':[lt.experts,engine.graph],
         'src/llama-moe-cache.cpp':[engine.moe],
         'src/llama-model.cpp':[engine.model],
-        'src/llama-context.cpp':[engine.context],
+        'src/llama-context.cpp':[lt.capture,engine.context],
         'ggml/include/ps5lm-block2.h':[engine.block],
         'ggml/include/ps5lm-block236.h':[engine.phase],
         'tools/server/ps5lm-identity232.hpp':[lt.identity],
