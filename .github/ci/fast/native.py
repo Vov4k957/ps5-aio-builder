@@ -1,8 +1,4 @@
-"""Adapt only host and download steps after computing the RADV fingerprint.
-
-The original script contains all pins, checks and target commands. Require
-each insertion point to match uniquely, including on the legacy FTP path.
-"""
+"""Use pinned downloads and parallel fetches for the production cross-build."""
 from pathlib import Path
 
 script = Path("scripts/test-native-build.sh")
@@ -16,20 +12,11 @@ def insert(anchor, before="", after=""):
     text = text.replace(anchor, before + anchor + after)
 
 
-insert('# Host checks, no console or server required.\n', after='''\
+insert('vk="$PS5LM_NATIVE_SOURCES/PS5_Vulkan"\n', before='''\
 ci="$GITHUB_WORKSPACE/.github/ci/fast"
 source "$ci/parallel.sh"
 downloads="$GITHUB_WORKSPACE/.ci-cache/downloads"
 mkdir -p "$downloads"
-native_path="$PATH"
-source "$ci/host-env.sh"
-''')
-insert('vk="$PS5LM_NATIVE_SOURCES/PS5_Vulkan"\n', before='''\
-if [[ ${PS5LM_COLD:-false} != true ]]; then
-    ccache --show-stats
-    export PATH="$native_path"
-    unset CCACHE_DIR CCACHE_MAXSIZE CCACHE_COMPILERCHECK CCACHE_NODIRECT
-fi
 ''')
 
 vk = 'fetch_pinned https://github.com/mihawk-99/PS5_Vulkan.git "$vk" "$vk_revision"\n'

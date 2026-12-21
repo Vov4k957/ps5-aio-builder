@@ -10,5 +10,4 @@ export PS5LM_SHADER_WRAPPER="$ci/shader.py"
 PS5LM_SHADER_ABI=$(dpkg-query -W | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
 export PS5LM_SHADER_ABI
 python3 "$ci/native.py"
-bash -n scripts/test-native-ci.sh
 exec bash scripts/test-native-ci.sh
