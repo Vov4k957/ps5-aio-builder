@@ -1,5 +1,21 @@
-inline constexpr Weight weights[]={
- {"qwen4-anti-loop.gguf",1001824,"a96e264fec5e5b47e30bacad9d23f49928f331a79b7c0f51b221424b11a8288cfe59e6526512302acaa0ce1199ce27c4baadd1efd65d276ecde94fa3d8bd04b9"},
- {"Qwen4-35B-A3B-FreeHand-LoRA-F16.gguf",108416896,"f51bef6a6cc0bae7fcb4993f66ee44c4ca4f6d9b5a09c514da9fd86a7408688548db9bf2c5c7022baac99943c6ba9def18b3bdf8bb0af0aec73a990c85aa53f6"},
- {"adapter.gguf",205792,"bce5aa8968dd19728ea2c07650d425e49645223c6f2c7f80e0b3cb3671a9286b79077a6965875ab8a5160db2c0d2740089f5fe3382f050e86ccbb93f63f024ff"},
-};
+// Optional labels and feature-source guards, never a filename allowlist.
+inline void identify(Module &m){
+    static const std::map<std::string,std::string> known={
+        {"ae9cbf090cf87d4f43ff785626710b5197baea2167ae5554963cc84ec8d54f7d","Anti-Loop"},
+        {"ef65ec7e1c07e13704793b5284ae9a2ba6ac1ab7cf436dcf58757be3d206b439","FreeHand F16"},
+        {"135fa675f82ff8399207c94bcb3a746ab24ae8f6b3cc8e1de078b9d8031179f7","Pi Step 070"},
+        {"0dab01d64653007f5ad8be7b30953dc4b76f47a9042be11cebf2398a68fe36c5","AtomicChat Q4-K-Mixed"},
+        {"96ba1d58a15300b1afc61ae077dbf3c1cf9b922a06f9a9fd6e5e356d20b81aa9","Agent-Merge IQ4_NL"},
+        {"18db7074ff30abf8fb570951147e35c1d0729f440940ed18184817b2edc03871","Agent-Merge Q2_KX"},
+        {"df2d819aee92d0d92019915e726a922d5c150e88b95cd524b43fc7df08538c9e","Agent-Merge BF16"},
+        {"89282031f49476e02d004559fad160a18e222f79d3306cf66e3f1818ba25ac7e","dymoo A Q8_0"},
+        {"a7df57cf2a5a7ff681dc2fe4570edca4e9ad020470d90f56a9088f7d1ef4eb2d","AgentionAI Agent Q4_K_M"},
+        {"61d0cf4f264877d999c2963fc27a428859efa9906ffe0530d4a76c7d27219155","dymoo B Q8_0"},
+        {"f4ac4e9746960dbdbd56f9b82ef8a1cd71014499ce3c40c82c3a526e00e89892","dymoo B BF16"}
+    };
+    const auto it=known.find(m.sha);
+    if(it==known.end())return;
+    m.label=it->second;
+    m.control=m.draft&&m.label=="AtomicChat Q4-K-Mixed";
+    if(m.label.rfind("dymoo B ",0)==0)m.reason="hc_mean";
+}

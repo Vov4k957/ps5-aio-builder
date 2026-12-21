@@ -15,7 +15,7 @@ struct Work {
     s='#include "ps5lm-lora1.hpp"\n'+s
     return after(s,'w.v24.report(task);','''    w.obs.report(task);
     if(ltrial::trial.test)
-        log("coverage244 task=%d code=%d expected=%d observed=%d",task,ltrial::trial.test->code,
+        log("coverage244 task=%d profile=%s expected=%d observed=%d",task,ltrial::selected.c_str(),
             ltrial::coverage.expected(),ltrial::coverage.count());''')
 
 def context(s):

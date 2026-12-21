@@ -1,41 +1,173 @@
-inline bool verify_lora1(std::FILE*f,const ltrial::Weight&w){
- if(!f||std::fseek(f,0,SEEK_SET)!=0)return false;
- crypto_sha512_ctx ctx;crypto_sha512_init(&ctx);
- std::vector<uint8_t> block(65536);
- uint64_t left=w.bytes;
- while(left){
-  size_t n=size_t(left>block.size()?block.size():left);
-  if(std::fread(block.data(),1,n,f)!=n)return false;
-  crypto_sha512_update(&ctx,block.data(),n);left-=n;
- }
- if(std::fgetc(f)!=EOF||std::ferror(f)||std::fseek(f,0,SEEK_SET)!=0)return false;
- uint8_t bytes[64];crypto_sha512_final(&ctx,bytes);
- const char*d="0123456789abcdef";
- for(int i=0;i<64;i++)if(w.sha512[i*2]!=d[bytes[i]>>4]||w.sha512[i*2+1]!=d[bytes[i]&15])return false;
- return true;
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ps5lm-lora1.hpp"
+#include "gguf.h"
+#include <memory>
+#include <cstring>
+#include <cerrno>
+#include <fstream>
+#include <sys/stat.h>
+#include "../../third_party/llama.cpp/vendor/hash/sha256/sha256.h"
+namespace ltrial {
+#include "weights.inc"
+inline std::string finish(sha256_t &h){
+    unsigned char out[32];sha256_final(&h,out);
+    std::string result;
+    for(auto c:out){result+=hex[c>>4];result+=hex[c&15];}
+    return result;
 }
-inline bool start_lora1(unsigned test,const std::string& owner,const std::string& run){
- if(!test)return true;
- if(!ltrial::trial.bind(test,owner,run,verify_lora1))return false;
- const auto base=ltrial::trial.root;
- // No reuse, even if a stale directory survived a power failure.
- for(auto path:{base,base+"/kv",base+"/sys",base+"/slots"})
-  if(::mkdir(path.c_str(),0700)!=0)return false;
- return true;
+inline std::string hash(const std::string &value){
+    sha256_t h;sha256_init(&h);
+    sha256_update(&h,reinterpret_cast<const unsigned char*>(value.data()),value.size());
+    return finish(h);
 }
-
-inline bool bind244(const ltrial::Extra &x){
- if(x.draft){
-    auto path=x.path();
-    auto *f=std::fopen(path.c_str(),"rb");
-    if(!f)return false;
-    char magic[4]{};
-    const bool valid=std::fread(magic,1,4,f)==4 && std::memcmp(magic,"GGUF",4)==0 &&
-        verify_lora1(f,{path.c_str(),x.bytes,x.sha.c_str()});
-    std::fclose(f);
-    if(!valid)return false;
- }
- ltrial::extra=x;
- ltrial::trial.id+=":a="+std::to_string(x.mode)+":d="+std::to_string(x.draft)+":"+x.sha;
- return true;
+struct Inventory {
+    std::string seal,cache;
+    bool full_scan=false;
+    std::map<std::string,std::string> before,after;
+    void begin(const std::string &dir,const std::string &root,bool full){
+        full_scan=full;
+        cache=root+"/module-hashes244.idx";
+        std::ifstream f(dir.substr(0,dir.find_last_of('/'))+"/ps5lm-pack.id",std::ios::binary);
+        char marker[41];
+        if(!f.read(marker,41)||f.peek()!=EOF||std::memcmp(marker,"PS5LM13\n",8)||marker[40]!='\n')return;
+        seal.assign(marker+8,32);
+        if(seal.find_first_not_of(hex)!=std::string::npos){seal.clear();return;}
+        if(full)return;
+        std::ifstream in(cache);
+        std::string key,value,check;
+        while(before.size()<max_modules && std::getline(in,key)&&std::getline(in,value)&&std::getline(in,check)){
+            if(key.size()!=64||value.size()!=64||value.find_first_not_of(hex)!=std::string::npos||
+               check!=hash(seal+key+value)){before.clear();break;}
+            before[key]=value;
+        }
+    }
+    std::string fingerprint(const std::string &path,const struct stat &st){
+        std::unique_ptr<std::FILE,decltype(&std::fclose)> f(std::fopen(path.c_str(),"rb"),std::fclose);
+        if(!f)return {};
+        // Fast mode is restricted to sealed /app0, with additional head and
+        // tail samples in case a folder was repacked with its previous marker.
+        std::string samples;
+        const size_t n=std::min<uint64_t>(65536,st.st_size);
+        samples.resize(n*2);
+        if(std::fread(samples.data(),1,n,f.get())!=n||std::fseek(f.get(),-long(n),SEEK_END)||
+           std::fread(samples.data()+n,1,n,f.get())!=n||std::fseek(f.get(),0,SEEK_SET))return {};
+        const auto key=hash(seal+":"+std::to_string(st.st_size)+":"+std::to_string(st.st_mtime)+":"+
+                            hash(path)+hash(samples));
+        if(auto it=before.find(key);it!=before.end())return after[key]=it->second;
+        sha256_t h;sha256_init(&h);
+        std::vector<unsigned char> block(1<<20);
+        uint64_t left=st.st_size;
+        while(left){
+            const size_t want=std::min<uint64_t>(left,block.size());
+            if(std::fread(block.data(),1,want,f.get())!=want)return {};
+            sha256_update(&h,block.data(),want);
+            left-=want;
+        }
+        if(std::fgetc(f.get())!=EOF||std::ferror(f.get()))return {};
+        return after[key]=finish(h);
+    }
+    void add(const std::string &path,const ps5lm::ModelInfo &info,bool draft){
+        struct stat st{};
+        if(::stat(path.c_str(),&st)||!S_ISREG(st.st_mode)||st.st_size<24)return;
+        Module m;
+        m.path=path;m.bytes=st.st_size;m.draft=draft;
+        m.sha=fingerprint(path,st);
+        if(m.sha.empty())return;
+        for(const auto &other:modules)if(other.sha==m.sha)return;
+        if(modules.size()>=max_modules){overflow=true;return;}
+        std::unique_ptr<gguf_context,decltype(&gguf_free)> header(
+            gguf_init_from_file(path.c_str(),{true,nullptr}),gguf_free);
+        auto *g=header.get();
+        auto str=[&](const char *key)->std::string{
+            const auto k=g?gguf_find_key(g,key):-1;
+            if(k<0||gguf_get_kv_type(g,k)!=GGUF_TYPE_STRING)return {};
+            return gguf_get_val_str(g,k);
+        };
+        m.label=str("general.name");
+        if(m.label.empty()||m.label.size()>160)m.label=path.substr(path.find_last_of('/')+1);
+        for(auto &c:m.label)if(static_cast<unsigned char>(c)<32)c=' ';
+        if(!g||info.pkg_index||info.pkg_count>1)m.reason="GGUF";
+        else if(draft){
+            if(!info.ok||info.n_layer!=5||info.n_embd!=2048||
+               gguf_find_tensor(g,"selector_hidden.weight")<0||gguf_find_tensor(g,"markov_w1.weight")>=0)
+                m.reason="не DFlash2 35B";
+            for(int64_t i=0;i<gguf_get_n_kv(g);++i)
+                if(gguf_get_kv_type(g,i)==GGUF_TYPE_STRING &&
+                   std::string(gguf_get_val_str(g,i)).find("hc_mean")!=std::string::npos)m.reason="hc_mean";
+        }else if(str("general.type")!="adapter"||str("adapter.type")!="lora"||
+                 str("general.architecture")!="qwen4exp")m.reason="тип или база";
+        else{
+            std::set<std::string> a,b;
+            for(int64_t i=0;i<gguf_get_n_tensors(g);++i){
+                std::string t=gguf_get_tensor_name(g,i);
+                if(t.size()<=7){m.reason="тензор";break;}
+                const auto suffix=t.substr(t.size()-7);
+                t.resize(t.size()-7);
+                if(suffix==".lora_a")a.insert(t);
+                else if(suffix==".lora_b")b.insert(t);
+                else {m.reason="тензор";break;}
+                if(t.find(".ffn_gate_shexp.")!=std::string::npos||
+                   t.find(".ffn_up_shexp.")!=std::string::npos)m.split=true;
+            }
+            if(a.empty()||a!=b||2*a.size()!=size_t(gguf_get_n_tensors(g)))m.reason="пары A/B";
+            m.pairs=int(a.size());
+        }
+        identify(m);
+        modules.push_back(std::move(m));
+    }
+    bool overflow=false;
+    void complete(bool swift){
+        if(!seal.empty()&&before!=after){
+            const std::string tmp=cache+".new";
+            std::remove(tmp.c_str());
+            if(auto *out=std::fopen(tmp.c_str(),"wx")){
+                for(const auto &[key,value]:after)
+                    std::fprintf(out,"%s\n%s\n%s\n",key.c_str(),value.c_str(),hash(seal+key+value).c_str());
+                const bool ok=!std::ferror(out);
+                if(!std::fclose(out)&&ok)std::rename(tmp.c_str(),cache.c_str());
+                else std::remove(tmp.c_str());
+            }
+        }
+        std::sort(modules.begin(),modules.end(),[](auto &a,auto &b){
+            return a.draft!=b.draft?a.draft>b.draft:a.sha<b.sha;
+        });
+        defaults.assign(1+modules.size()*2,'0');
+        std::string manifest="A2\n";
+        int count=0,only=-1,preferred=-1;
+        for(size_t i=0;i<modules.size();++i){
+            auto &m=modules[i];
+            if(!swift)m.reason="база";
+            manifest+=(m.draft?"D":"L")+m.sha+(m.reason.empty()?"+":"-")+(m.split?"s":"n")+"\n";
+            if(m.draft&&m.reason.empty()){
+                ++count;only=int(i);
+                if(m.control)preferred=int(i);
+            }
+        }
+        if(preferred>=0)set(defaults,preferred,1);
+        else if(count==1)set(defaults,only,1);
+        catalog=hash(manifest);
+    }
+};
+inline Inventory inventory;
+inline bool bind(const std::string &s,bool on,const std::string &base,const std::string &session,bool full){
+    if(full&&!inventory.full_scan){
+        // A signed temporary full check can override a fast saved profile.
+        Inventory fresh;
+        for(const auto &m:modules){
+            struct stat st{};
+            if(::stat(m.path.c_str(),&st)||st.st_size<24||fresh.fingerprint(m.path,st)!=m.sha)return false;
+        }
+    }
+    selected=s;
+    if(!trial.select(s,on))return false;
+    if(!trial.test)return true;
+    if(!session.empty())trial.id+="/"+session;
+    trial.root=base+"/mix244-"+hash(trial.id);
+    for(auto path:{trial.root,trial.root+"/kv",trial.root+"/sys",trial.root+"/slots"}){
+        struct stat st{};
+        if(::mkdir(path.c_str(),0700)&&errno!=EEXIST)return false;
+        if(::lstat(path.c_str(),&st)||!S_ISDIR(st.st_mode))return false;
+    }
+    return true;
+}
 }

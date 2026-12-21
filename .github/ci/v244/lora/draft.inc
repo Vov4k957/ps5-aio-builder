@@ -1,18 +1,3 @@
-// Optional signed extension to the one-shot .L ticket. No arbitrary paths.
-// 1 = Agent-Merge IQ4_NL, 2 = dymoo A, 3 = AgentionAI Q4_K_M.
-// No Track B (hc_mean) or mixed draft on the attn_mix path.
-struct Extra {
-    unsigned mode=0,draft=0;
-    uint64_t bytes=0;
-    std::string sha;
-    bool operator==(const Extra& other)const{
-        return mode==other.mode&&draft==other.draft&&bytes==other.bytes&&sha==other.sha;
-    }
-    std::string path()const{
-        return "/data/PS5LM/drafts244/d"+std::to_string(draft)+"-"+sha.substr(0,32)+".gguf";
-    }
-};
-inline Extra extra;
 struct Coverage {
     std::mutex mutex;
     std::set<std::pair<const void *,std::string>> tensors;
@@ -26,10 +11,37 @@ struct Coverage {
         std::lock_guard<std::mutex> lock(mutex);
         return invalid?-1:int(tensors.size());
     }
-    int expected()const{
-        if(!trial.test)return 0;
-        const auto *q=trial.test->quarters;
-        return int(bool(q[0]))+250*int(bool(q[1]))+2*int(bool(q[2]));
-    }
+    int expected()const{return trial.pairs;}
 };
 inline Coverage coverage;
+// One sample per accepted token. The UI samples only on short X, with no
+// periodic logger, no prefill count and no speculative proposals.
+struct RecentRate {
+    std::mutex lock;
+    struct Bucket { uint64_t time=0;unsigned count=0; };
+    std::array<Bucket,21> buckets{};
+    int task=-1;
+    uint64_t first=0;
+    void reset(int id){
+        std::lock_guard<std::mutex> g(lock);task=id;first=0;buckets={};
+    }
+    void token(int id,uint64_t now){
+        std::lock_guard<std::mutex> g(lock);
+        if(task!=id)return;
+        if(!first){first=now;return;}
+        const auto t=now/100000;
+        auto &b=buckets[t%buckets.size()];
+        if(b.time!=t)b={t,0};
+        ++b.count;
+    }
+    double rate(int id,uint64_t now){
+        std::lock_guard<std::mutex> g(lock);
+        if(id!=task||id<0||!first||now<=first)return 0;
+        const auto t=now/100000;
+        const uint64_t start=std::max<uint64_t>(first,(t>19?t-19:0)*100000);
+        unsigned n=0;
+        for(const auto &b:buckets)if(b.time<=t&&t-b.time<20)n+=b.count;
+        return n*1000000.0/std::max<uint64_t>(250000,now-start);
+    }
+};
+inline RecentRate speed;

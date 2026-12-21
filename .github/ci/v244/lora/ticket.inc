@@ -1,28 +1,11 @@
-    unsigned trial1=0;
-    ltrial::Extra extra244;
-    const auto extra1=slots.find(".L");
-    if(extra1!=std::string::npos){
-        if(extra1!=140 || (op!='t' && op!='r'))return false;
-        auto suffix=slots.substr(extra1+2);
-        slots.resize(extra1);
-        auto take244=[&](U& v){
-            auto at=suffix.find('.');
-            auto value=suffix.substr(0,at);
-            suffix=at==std::string::npos?std::string{}:suffix.substr(at+1);
-            return !value.empty() && number(value,v) && std::to_string(v)==value;
-        };
-        U code=0,mode=0,draft=0,bytes=0;
-        if(suffix.empty() || suffix.back()=='.' || !take244(code) || code>15 ||
-           !ltrial::find(unsigned(code)))return false;
-        trial1=unsigned(code);
-        if(!suffix.empty()){
-            if(!take244(mode)||mode!=0)return false;
-            extra244.mode=unsigned(mode);
-            if(!suffix.empty()){
-                if(mode || !take244(draft)||draft<1||draft>3||!take244(bytes)||
-                   bytes<1024*1024||bytes>1024ULL*1024*1024||!hex(suffix,128))return false;
-                extra244.draft=unsigned(draft);extra244.bytes=bytes;extra244.sha=suffix;
-            }
-        }
+    // W carries a split flag and one byte per content ID in catalog order.
+    // The signed base includes the catalog digest, not a filesystem path.
+    std::string weights=original;
+    if(op!='b'){
+        const size_t at=profile11::choices24().size()*2;
+        if(slots.size()<at+3||slots.compare(at,2,".W")!=0)return false;
+        weights=slots.substr(at+2);
+        if(!ltrial::valid(weights)||(op=='c'&&weights[0]>='2'))return false;
+        slots.resize(at);
     }
     Map m,u;
