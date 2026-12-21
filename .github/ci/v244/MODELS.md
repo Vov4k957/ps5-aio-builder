@@ -58,12 +58,14 @@ Hermes XHigh F16 и F32 сравнивайте по отдельности. Вы
 
 ### Дополнительные выпуски Pi-Agent для сравнения
 
+Файл без номера версии указывает на v5. Загружайте один экземпляр v5. Для проверки отдельной v1 понадобится подтверждённая ревизия с другими весами.
+
 | Модуль | Скачать GGUF | Автор |
 |---|---|---|
 | Pi-Agent v4 | [Qwen4-35B-A3B-Pi-Agent-v4-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-v4-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
 | Pi-Agent v3 | [Qwen4-35B-A3B-Pi-Agent-v3-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-v3-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
 | Pi-Agent v2 | [Qwen4-35B-A3B-Pi-Agent-v2-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-v2-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
-| Pi-Agent v1 | [Qwen4-35B-A3B-Pi-Agent-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
+| Pi-Agent без номера · дубль v5 | [Qwen4-35B-A3B-Pi-Agent-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
 | Pi-Agent KL-DPOP | [Qwen4-35B-A3B-Pi-Agent-KL-DPOP-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-KL-DPOP-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
 
 Варианты точности одной LoRA лучше сравнивать по очереди. В меню у каждого адаптера собственный множитель от 0 до 100 %. 100 % даёт коэффициент 1 поверх масштаба адаптера. 0 % исключает загрузку. Сумма не нормируется. Начните с одного адаптера, затем проверьте сочетания.
@@ -81,7 +83,7 @@ Hermes XHigh F16 и F32 сравнивайте по отдельности. Вы
 | Agent-Merge bf16 | [DFlash2-Qwen4-35B-A3B-Agent-Merge-bf16.gguf](https://huggingface.co/ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge/resolve/main/DFlash2-Qwen4-35B-A3B-Agent-Merge-bf16.gguf?download=true) | [Файлы](https://huggingface.co/ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge/tree/main) |
 | dymoo Track A | [Qwen4-35B-A3B-DFlash2-attn_mix-Q8_0.gguf](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/resolve/main/gguf/Qwen4-35B-A3B-DFlash2-attn_mix-Q8_0.gguf?download=true) | [Файлы](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2/tree/main/gguf) |
 | AgentionAI Agent-Q4_K_M | [Qwen4-35B-A3B-DFlash2-Agent-Q4_K_M.gguf](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Agent-Q4_K_M.gguf?download=true) | [Файлы](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
-| AgentionAI Q8_0 | [Qwen4-35B-A3B-DFlash2-Q8_0.gguf](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q8_0.gguf?download=true) | [Файлы](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
+| AgentionAI Q8_0 · RadixArk, базовый вариант | [Qwen4-35B-A3B-DFlash2-Q8_0.gguf](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q8_0.gguf?download=true) | [Файлы](https://huggingface.co/agentionai/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
 | gufo Q4_K_M | [Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf?download=true) | [Файлы](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
 | gufo BF16 | [Qwen4-35B-A3B-DFlash2-BF16.gguf](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf?download=true) | [Файлы](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |
 | mxxm-t Q8_0 | [Qwen4-35B-A3B-DFlash2-Q8_0.gguf](https://huggingface.co/mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q8_0.gguf?download=true) | [Файлы](https://huggingface.co/mxxm-t/Qwen4-35B-A3B-DFlash2-GGUF/tree/main) |

@@ -124,6 +124,60 @@ def phase(s):
                     s.sent,s.hits,s.busy,s.skipped,s.duplicate);''')
 
 def slot(s):
+    # An empty prompt does not imply that a previous task exists. Publish only
+    # counts, even on the first GET /slots after a restore. Recheck the guard
+    # on the scheduler thread, after any deferral, before discarding trial KV.
+    a='    json to_json(bool only_metrics = false) const {'
+    s=sub(s,a,'''    uint64_t slot_change244 = 0;
+    std::string slot_guard244() const {
+        return std::to_string(ps5lm13::stats().run) + ":" +
+               std::to_string(task_prev ? int64_t(task_prev->id) : int64_t(-1)) + ":" +
+               std::to_string(prompt.tokens.size()) + ":" +
+               std::to_string(prompt.checkpoints.size()) + ":" +
+               std::to_string(slot_change244);
+    }
+
+'''+a)
+    s=after(s,'const auto & ptask = task ? task : task_prev;','''        if (!is_processing()) {
+            res["guard244"] = slot_guard244();
+            res["n_prompt_tokens"] = int32_t(prompt.tokens.size());
+            res["ps5lm_chat_tokens"] = view17.chat;
+        }''')
+    s=after(s,'server_task task(SERVER_TASK_TYPE_SLOT_ERASE);','''        if (!req.body.empty()) {
+            const auto args244 = json::parse(req.body);
+            if (args244.contains("guard244")) {
+                const auto & g = args244.at("guard244");
+                if (!g.is_string() || g.get<std::string>().empty()) {
+                    res->error(format_error_response("Missing slot guard", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                task.slot_action.filename = g.get<std::string>();
+            }
+        }''')
+    a='const size_t n_erased = slot->prompt.tokens.size();'
+    s=sub(s,a,'''if (!task.slot_action.filename.empty() &&
+                            task.slot_action.filename != slot->slot_guard244()) {
+                        send_error(task, "Slot changed since inspection", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    ++slot->slot_change244;
+                    '''+a)
+    a='case SERVER_TASK_TYPE_SLOT_RESTORE:'
+    i=s.index(a)
+    j=s.index('case SERVER_TASK_TYPE_SLOT_ERASE:',i)
+    restore=after(s[i:j],'std::string filepath = task.slot_action.filepath;',
+                   '''                    ++slot->slot_change244;
+                    slot->view17 = {};''')
+    restore=after(restore,'res->n_tokens = slot->prompt.tokens.size();','''                    slot->view17.chat = uint32_t(slot->prompt.tokens.size());
+                    slot->task_prev.reset();''')
+    k=s.index('auto res = std::make_unique<server_task_result_slot_erase>();',j)
+    erase=after(s[j:k],'if (slot->is_processing()) {','''                        if (!task.slot_action.filename.empty()) {
+                            send_error(task, "Busy slot", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }''')
+    erase=after(erase,'slot->prompt_clear();','''                    slot->view17 = {};
+                    slot->task_prev.reset();''')
+    s=s[:i]+restore+erase+s[k:]
     for op,stem in [('save','nwrite'),('restore','nread')]:
         a='res->n_bytes  = '+stem+' + '+stem+'_ckpt + '+stem+'_dft;'
         s=after(s,a,'''                    ps5lm13::log("slot244 op='''+op+''' tokens=%zu bytes=%zu points=%zu draft_B=%zu",

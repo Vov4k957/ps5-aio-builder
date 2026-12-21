@@ -87,6 +87,11 @@ def package(path,original):
             shutil.copyfile(here/name,folder/name)
         report=folder/'report24.py'
         body=report.read_text()
+        body=lt.sub(body,'    return tasks,marks','''        for field in ("phase","reason","result","src"):
+            v=fields.get(field)
+            if ev in ("moe","boundary","read","disk") and v and re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*",v):
+                tasks[k][ev][-1][field]=v
+    return tasks,marks''')
         body=lt.sub(body,'    return dict(seq=c.get(','''    from observe244 import task_report
     extra=task_report(t,c,valid)
     valid=valid and not extra['issues']
