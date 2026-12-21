@@ -7,7 +7,7 @@ on:
     inputs:
       modules:
         description: 'JSON array of module ids'
-        default: '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense"]'
+        default: '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense","SuperLogic"]'
         required: true
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        module: ${{ fromJSON(inputs.modules || '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense"]') }}
+        module: ${{ fromJSON(inputs.modules || (contains(github.event.head_commit.message, '[df2p]') && '["SuperLogic"]') || '["SwiftAgent","OmkarV1","OmkarV3","Fable5","SwiftMaxDense","SuperLogic"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

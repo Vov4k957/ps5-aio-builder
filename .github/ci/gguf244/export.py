@@ -7,6 +7,7 @@ from huggingface_hub import HfApi, hf_hub_download
 out=Path('output')
 out.mkdir(exist_ok=True)
 SOURCES={
+    'SuperLogic':'SuperLogic/Swift-Qwen4-35B-A3B-Dflash2-GGUF',
     'SwiftAgent':'quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent',
     'OmkarV1':'omkardamame/Qwen4-35B-A3B-DFlash2-v1',
     'OmkarV3':'omkardamame/Qwen4-35B-A3B-DFlash2-v3',
@@ -75,18 +76,24 @@ def export_draft(src,target):
         file.replace(out/file.name)
 
 src=Source(SOURCES[name],'source')
-target=Source('Qwen/Qwen4-35B-A3B','target')
-tc=json_file(target.get('config.json'))
-if name in ('Fable5','SwiftMaxDense'):
-    from adapters import export_lora
-    a=export_lora(name,src,tc.get('text_config',tc))
-    record(a)
+if name=='SuperLogic':
+    from df2p import unpack
+    a,config=unpack(src,Source)
+    record(a,df2p=config)
     a.replace(out/a.name)
 else:
-    for path in ('','tokenizer-compat/'):
-        for asset in ['tokenizer.json','tokenizer_config.json','special_tokens_map.json','merges.txt','vocab.json']:
-            if path+asset in target.files:target.get(path+asset,128<<20)
-    export_draft(src,target)
+    target=Source('Qwen/Qwen4-35B-A3B','target')
+    tc=json_file(target.get('config.json'))
+    if name in ('Fable5','SwiftMaxDense'):
+        from adapters import export_lora
+        a=export_lora(name,src,tc.get('text_config',tc))
+        record(a)
+        a.replace(out/a.name)
+    else:
+        for path in ('','tokenizer-compat/'):
+            for asset in ['tokenizer.json','tokenizer_config.json','special_tokens_map.json','merges.txt','vocab.json']:
+                if path+asset in target.files:target.get(path+asset,128<<20)
+        export_draft(src,target)
 for item in ('LICENSE','LICENSE.md','LICENSE.txt','NOTICE','NOTICE.txt','README.md'):
     if item in src.files:shutil.copyfile(src.get(item),out/('source-'+item))
 (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
