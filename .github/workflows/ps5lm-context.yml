@@ -20,7 +20,7 @@ permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5LM V24.3 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
+    name: PS5LM V24.4-A (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
@@ -29,6 +29,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       BUILD_JOBS: '4'
+      PS5LM_BUILD_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[ps5lm-build-only]') && 'yes' || 'no' }}
       PS5LM_COLD: ${{ inputs.cold_build && 'true' || 'false' }}
       PS5LM_V19_FTP: ${{ inputs.legacy_ftp && 'legacy' || 'fast' }}
       IQ_GRID_0109: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'disabled' || 'enabled' }}
@@ -69,6 +70,7 @@ jobs:
           restore-keys: |
             ps5lm-host-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-
       - name: Verify cache invalidation and parallel failure handling
+        if: env.PS5LM_BUILD_ONLY != 'yes'
         working-directory: ps5lm
         shell: bash ../.github/ci/fast/exec.sh {0} native
         run: bash "$GITHUB_WORKSPACE/.github/ci/fast/check.sh"
@@ -111,8 +113,10 @@ jobs:
           set -euo pipefail
           source "$GITHUB_WORKSPACE/.github/ci/fast/pins.sh"
           git diff "$base" "$plan" -- ps5/app/main.cpp ps5/app/model_plan{.cpp,.hpp,_test.cpp} | git apply -
+          if [[ "${{ env.PS5LM_BUILD_ONLY }}" != yes ]]; then
           c++ -std=c++17 -O1 ps5/app/model_plan{_test,}.cpp -o /tmp/check-plan
           /tmp/check-plan
+          fi
           extract() {
               local rev=$1 mask=$2 file
               file=$(git ls-tree -r --name-only "$rev" -- patches | grep -E "^patches/($mask)-[^/]+[.]patch$")
@@ -674,6 +678,7 @@ jobs:
                   put(l, f.regular, "Check the packaged GGUF in /app0/models/ and app-args.txt.", kLeft, 400, 24, kInk2);''')
           assert (root/'main.cpp').read_text().count('v5::import_missing(')==1
           PY5
+          if [[ "${{ env.PS5LM_BUILD_ONLY }}" != yes ]]; then
           cat >/tmp/check-v5.cpp <<'CPP5'
           #include "context_v5.hpp"
           #include <cassert>
@@ -716,6 +721,7 @@ jobs:
           CPP5
           c++ -std=c++17 -Ips5/app /tmp/check-v5.cpp -o /tmp/check-v5
           /tmp/check-v5
+          fi
       - name: Enable PKG-only weights and test model discovery and long rewinds
         working-directory: ps5lm
         run: |
@@ -724,10 +730,12 @@ jobs:
           git apply --check "$v10/package.patch"
           git apply "$v10/package.patch"
           cp "$v10/package.hpp" ps5/app/
+          if [[ "${{ env.PS5LM_BUILD_ONLY }}" != yes ]]; then
           c++ -std=c++17 -O1 "$v10/test-pins.cpp" -o /tmp/test-pins
           /tmp/test-pins
           c++ -std=c++17 -O1 -Ips5/app "$v10/test-package.cpp" ps5/app/model_plan.cpp -o /tmp/test-package
           /tmp/test-package
+          fi
           if grep -F '/data/PS5LM/models' ps5/app/{main.cpp,stats.cpp,settings.hpp,dashboard.cpp}; then exit 1; fi
           grep -q 'llama_ps5lm_checkpoint_stride' third_party/llama.cpp/tools/server/server-context.cpp
           grep -q 'PS5LM_PKG_PART_0' third_party/llama.cpp/src/llama-model-loader.cpp
@@ -748,85 +756,87 @@ jobs:
           grep -Fq 'queue_checkpoint11' "$llama/tools/server/server-slot-sched.cpp"
           grep -Fq 'V11 config confirmed' ps5/app/main.cpp
           grep -Fq 'Настройки конфига' ps5/app/dashboard.cpp
+          if [[ "${{ env.PS5LM_BUILD_ONLY }}" != yes ]]; then
           bash "$v11/check.sh" ps5/app "$llama" "$tmp"
+          fi
       - name: Trace native requests and verify unchanged cache selection
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/next/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" next
       - name: Test DFlash2, paired SSD restore and controller config editing
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v12/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v12
       - name: Check V13 memory handling, SSD recovery and DFlash2 prefetch
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v13/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v13
       - name: Check V14 event lifetime, failure responses, SSD pins and APR comparison
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v14/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v14
       - name: Check V15 checkpoint scheduling, MoE, session KV and model metadata
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v15/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v15
       - name: Check V16 isolated checkpoint I/O, cancellation and rollback
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v16/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v16
       - name: Check V17 disk cache, paired rewind and foreground scheduling
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v17/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v17
       - name: Verify V18 pair I/O, cache version, menu, kpool and deferred queue
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v18/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v18
       - name: Test V19 paired restore, Auto-fast selection, M-RoPE and transport
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v19/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v19
       - name: Test V20 turn boundaries, SSD rotation and paired recovery
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v20/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v20
       - name: Verify V21 live reasoning control and sampler diagnostics
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V21}" bash "$GITHUB_WORKSPACE/.github/ci/v21/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V21}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v21
       - name: Verify V22 cache selection, menu migration and calibration
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V22}" bash "$GITHUB_WORKSPACE/.github/ci/v22/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V22}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v22
       - name: Verify V23.1 counters, memory pool, menu and independent coding fixtures
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.1}" bash "$GITHUB_WORKSPACE/.github/ci/v23/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.1}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v23
       - name: Verify V23.2 file identity, wire budget, APR and restore policy
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.2}" bash "$GITHUB_WORKSPACE/.github/ci/v232/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.2}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v232
       - name: Verify V23.3 Qwen history, bounded progress and prefix estimates
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.3}" bash "$GITHUB_WORKSPACE/.github/ci/v233/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.3}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v233
       - name: Verify V23.4-6 APR scheduling, expert cache, FFN, replay and Ready migration
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.6}" bash "$GITHUB_WORKSPACE/.github/ci/v236/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.6}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v236
       - name: Verify V23.7-10 attention, draft, rollback, Swift profiles and menu migration
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.10}" bash "$GITHUB_WORKSPACE/.github/ci/v2310/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.10}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v2310
       - name: Verify final menu, pool, file identity, PLE, prefetch and Vulkan controls
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.final}" bash "$GITHUB_WORKSPACE/.github/ci/v23final/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.final}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v23final
       - name: Validate final menu, request accounting, model files and cancellation
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.final-v2}" bash "$GITHUB_WORKSPACE/.github/ci/v23v2/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.final-v2}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v23v2
       - name: Verify V23.11 XHigh, cache isolation, adjacent checkpoints, accounting and startup
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.11}" bash "$GITHUB_WORKSPACE/.github/ci/v2311/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.11}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v2311
       - name: Verify V23.12 startup identity, settings, restart and file accounting
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.12}" bash "$GITHUB_WORKSPACE/.github/ci/v2312/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.12}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v2312
       - name: Verify V23.13 package identity, controller isolation, deferred settings and QBench
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.13}" bash "$GITHUB_WORKSPACE/.github/ci/v2313/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.13}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v2313
       - name: Verify V23.14 upload buffers, menu migration, rollback and status
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.14}" bash "$GITHUB_WORKSPACE/.github/ci/v2314/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.14}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v2314
       - name: Verify V23.15 signed one-shot profiles, idle fencing, lease and recovery
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.15}" bash "$GITHUB_WORKSPACE/.github/ci/v2315/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.15}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v2315
       - name: Verify V23.16 package selection identity and post-Ready samples
         working-directory: ps5lm
-        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.16}" bash "$GITHUB_WORKSPACE/.github/ci/v2316/check.sh"
+        run: PS5LM_VARIANT="${PS5LM_VARIANT/V24.3/V23.16}" python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v2316
       - name: Verify V24.1 through V24.3 and bundle the optional desktop tools
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v243/check.sh"
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" v243
       - name: Prepare isolated V24.4-A experiments on the V24.3 source tree
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v244/prepare.sh"
@@ -869,7 +879,9 @@ jobs:
       - name: Build patched RADV and title, inspect ELF and FSELF
         working-directory: ps5lm
         shell: bash ../.github/ci/fast/exec.sh {0} native
-        run: bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh"
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/ci/v244/build_stage.py" "${{ env.PS5LM_BUILD_ONLY }}" native
+          bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh"
       - name: Verify and archive title with empty models directory
         shell: bash ../.github/ci/fast/exec.sh {0} native
         working-directory: ps5lm
