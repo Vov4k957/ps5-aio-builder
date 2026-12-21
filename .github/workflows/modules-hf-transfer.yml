@@ -17,10 +17,11 @@ concurrency:
 jobs:
   transfer:
     if: github.repository == 'Vov4k957/ps5-aio-builder' && github.ref == 'refs/heads/ci/ps5lm-hf-modules-244a'
-    name: Private delivery of nine GGUFs
+    name: Private delivery of Tencent DSpine2 b8
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      DRAFT_TENCENT_B8: '1'
       HF_HUB_DISABLE_TELEMETRY: '1'
       HF_HUB_DISABLE_PROGRESS_BARS: '1'
       HF_XET_CHUNK_CACHE_SIZE_BYTES: '0'
@@ -39,30 +40,20 @@ jobs:
           HF_HOME: ${{ runner.temp }}/hf-transfer
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: '"$RUNNER_TEMP/hub/bin/python" -I .github/modules-transfer/publish.py check'
-      - name: Retrieve weights from 50820259438
+      - name: Retrieve weights from 50848902191
         if: steps.access.outputs.needed == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
-          run-id: '50820259438'
-          artifact-ids: '17446840044,17445777067,17445688133,17445564751,17444793836'
-          path: incoming/50820259438
-          merge-multiple: false
-          digest-mismatch: error
-      - name: Retrieve weights from 50821853881
-        if: steps.access.outputs.needed == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          github-token: ${{ github.token }}
-          run-id: '50821853881'
-          artifact-ids: '17446023252'
-          path: incoming/50821853881
+          run-id: '50848902191'
+          artifact-ids: '17456834901'
+          path: incoming/50848902191
           merge-multiple: false
           digest-mismatch: error
       - name: Confirm GGUF source sizes and checksums without credentials
         if: steps.access.outputs.needed == 'true'
         run: '"$RUNNER_TEMP/hub/bin/python" -I .github/modules-transfer/publish.py local'
-      - name: Publish missing weights and verify all nine private files
+      - name: Publish missing weights and verify the private DSpine2 file
         env:
           HF_HOME: ${{ runner.temp }}/hf-transfer
           HF_TOKEN: ${{ secrets.HF_TOKEN }}

@@ -1,4 +1,4 @@
-"""Deliver the nine existing 24.4-A GGUFs only. Never create or change repository visibility."""
+"""Deliver the pinned 24.4-A GGUFs. Never create or change repository visibility."""
 import hashlib
 import os
 from pathlib import Path
@@ -19,6 +19,12 @@ FILES = {
     "PS5LM-SwiftMaxDense-LoRA-F16.gguf": (100302272, "a3c0311e68a1a957204fee56809eab4423f57744d6b03d39e3a0b4c2a3823452"),
     "PS5LM-SuperLogic-DFlash2-Q4_0.gguf": (233587520, "09f24bef58f8f4d2ff0cd05c576ff717e1cbede775f1bd6b04a7784f16ec2f72"),
 }
+
+
+if os.getenv("DRAFT_TENCENT_B8") == "1":
+    FILES = {
+        "PS5LM-Tencent-DSpine2-b8-Q8_0.gguf": (662293536,"d7f67b592062cc00a8c719f8c5874698687c652ccf0bbc426c92f80147de9862"),
+    }
 
 
 class Refused(Exception):
