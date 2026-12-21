@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <fstream>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "../../third_party/llama.cpp/vendor/hash/sha256/sha256.h"
 namespace ltrial {
 #include "weights.inc"
@@ -187,7 +189,39 @@ struct Inventory {
     }
 };
 inline Inventory inventory;
-inline bool bind(const std::string &s,bool on,const std::string &base,const std::string &session,bool full){
+// Keep trial paths private. The title runtime supports mkdir, stat, open and
+// fstat. Do not use lstat in this PS5 startup path. A signed Link trial
+// always owns a new root. A saved local selection can reuse a real directory.
+using DirLog244 = void (*)(unsigned, const char *, int);
+inline bool module_dir244(const std::string &path, bool fresh, unsigned part, DirLog244 report){
+    struct stat st{};
+    report(part,"mkdir",0);
+    if(::mkdir(path.c_str(),0700)==0){
+        // We created this entry below the app's root. stat is the same
+        // supported metadata call used by the GGUF discovery code.
+        report(part,"created",0);
+        if(::stat(path.c_str(),&st)!=0){report(part,"stat_failed",errno);return false;}
+    }else{
+        const int err=errno;
+        if(err!=EEXIST||fresh){report(part,"mkdir_failed",err);return false;}
+#if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+        report(part,"reopen",0);
+        const int fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+        if(fd<0){report(part,"open_failed",errno);return false;}
+        const int rc=::fstat(fd,&st);
+        const int saved=rc ? errno : 0;
+        const int closed=::close(fd);
+        if(rc){report(part,"fstat_failed",saved);return false;}
+        if(closed){report(part,"close_failed",errno);return false;}
+#else
+        report(part,"no_safe_reopen",err);return false;
+#endif
+    }
+    if(!S_ISDIR(st.st_mode)){report(part,"not_directory",0);return false;}
+    report(part,"ok",0);
+    return true;
+}
+inline bool bind(const std::string &s,bool on,const std::string &base,const std::string &session,bool full,DirLog244 report){
     if(full&&!inventory.full_scan){
         // A signed temporary full check can override a fast saved profile.
         Inventory fresh;
@@ -201,10 +235,9 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
     if(!trial.test)return true;
     if(!session.empty())trial.id+="/"+session;
     trial.root=base+"/mix244-"+hash(trial.id);
-    for(auto path:{trial.root,trial.root+"/kv",trial.root+"/sys",trial.root+"/slots"}){
-        struct stat st{};
-        if(::mkdir(path.c_str(),0700)&&errno!=EEXIST)return false;
-        if(::lstat(path.c_str(),&st)||!S_ISDIR(st.st_mode))return false;
+    unsigned part=0;
+    for(const auto &path:{trial.root,trial.root+"/kv",trial.root+"/sys",trial.root+"/slots"}){
+        if(!module_dir244(path,!session.empty(),part++,report))return false;
     }
     return true;
 }

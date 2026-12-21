@@ -33,7 +33,10 @@ def app(s):
     profile11::Profile profile;''')
     s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
                      data_root(),linkSettings.active()?linkSettings.owner+"-"+linkSettings.run:std::string{},
-                     profile.active.at("PS5LM_FILE_CHECK")!="Быстрый")){
+                     profile.active.at("PS5LM_FILE_CHECK")!="Быстрый",
+                     [](unsigned part,const char *stage,int err){
+                         ps5lm13::log("dir244 part=%u stage=%s errno=%d",part,stage,err);
+                     })){
         notify("PS5LM · Не удалось открыть профиль модулей");
         return 1;
     }
