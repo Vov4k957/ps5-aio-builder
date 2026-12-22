@@ -4,6 +4,10 @@ on:
     branches: ['ci/ps5lm-fast']
   workflow_dispatch:
     inputs:
+      without_clion:
+        description: Skip optional encrypted IDE snapshot
+        type: boolean
+        default: false
       cold_build:
         description: Rebuild the title from pinned inputs without restored caches
         type: boolean
@@ -800,10 +804,24 @@ jobs:
           restore-keys: |
             ps5lm-shaders-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-
 
+      - name: Prepare optional CLion capture
+        id: ide_prepare
+        if: vars.PS5LM_CLION_RECIPIENT != '' && !inputs.without_clion
+        continue-on-error: true
+        shell: bash
+        env:
+          IMAGE_ABI: ${{ steps.image.outputs.abi }}
+        run: bash .github/ci/clion/prepare.sh
       - name: Build patched RADV and title, inspect ELF and FSELF
         working-directory: ps5lm
         shell: bash ../.github/ci/fast/exec.sh {0} native
-        run: bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh"
+        run: |
+          ide="$GITHUB_WORKSPACE/.ps5ide"
+          if [[ -f "$ide/ready" && -x "$ide/bin/ccache" ]] && real=$(command -v ccache); then
+            export PS5IDE_CCACHE="$real" CMAKE_EXPORT_COMPILE_COMMANDS=ON
+            export PATH="$ide/bin:$PATH"
+          fi
+          bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh"
       - name: Verify and archive title with empty models directory
         shell: bash ../.github/ci/fast/exec.sh {0} native
         working-directory: ps5lm
@@ -839,6 +857,31 @@ jobs:
             ps5lm/build/native-ci/result.json
             ps5lm/PS5LM-Link-interface.zip
           if-no-files-found: error
+      - name: Seal CLion input separately from the release
+        id: ide_seal
+        if: steps.ide_prepare.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          IDE_RECIPIENT: ${{ vars.PS5LM_CLION_RECIPIENT }}
+        run: bash .github/ci/clion/publish.sh
+      - name: Upload encrypted IDE data only
+        id: ide_upload
+        if: steps.ide_seal.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS5LM-CLion-${{ github.run_id }}-${{ github.run_attempt }}
+          path: PS5LM-CLion.sealed
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+      - name: Report optional CLion export independently
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo 'CLion capture / seal / upload = ${{ steps.ide_prepare.outcome }} / ${{ steps.ide_seal.outcome }} / ${{ steps.ide_upload.outcome }}' >> "$GITHUB_STEP_SUMMARY"
       - name: Stop the disposable compiler container
         if: always() && steps.image.outcome == 'success'
         shell: bash
