@@ -109,7 +109,7 @@ struct Engine {
     std::unordered_map<S,I> ids;
     std::deque<Row> history;
     int pending=-1;
-    unsigned rounds=0,skips=0;
+    unsigned rounds=0,skips=0,prefill_logs=0;
     bool disabled=false;
     const F &w(const S &s)const{return vec.at(s);}
     explicit Engine(llama_context *t,const char *path):target(t),model(t->get_model()){
@@ -118,12 +118,45 @@ struct Engine {
             need(m->ne[0]==H&&m->ne[1]==V&&m->buffer,"target vocab");
         auto sched=t->get_sched();
         need(sched,"no target scheduler");
-        for(int i=0;i<ggml_backend_sched_get_n_backends(sched);++i){
+        // PS5 is an APU. Match the device classes used by the title, but keep
+        // the first compatible dedicated GPU ahead of an integrated one.
+        auto output_type=ggml_backend_buffer_get_type(model.output->buffer);
+        auto embed_type=ggml_backend_buffer_get_type(model.tok_embd->buffer);
+        need(output_type&&embed_type,"target buffer type");
+        const bool embed_host=ggml_backend_buffer_is_host(model.tok_embd->buffer);
+        const int count=ggml_backend_sched_get_n_backends(sched);
+        LLAMA_LOG_INFO("DSpine2 target backends=%d output=%s embedding=%s embedding_host=%d\n",
+            count,ggml_backend_buft_name(output_type),ggml_backend_buft_name(embed_type),int(embed_host));
+        int best=0;
+        bool found_gpu=false,found_output=false;
+        for(int i=0;i<count;++i){
             auto b=ggml_backend_sched_get_backend(sched,i);
-            if(ggml_backend_dev_type(ggml_backend_get_device(b))==GGML_BACKEND_DEVICE_TYPE_GPU&&
-               ggml_backend_supports_buft(b,ggml_backend_buffer_get_type(model.output->buffer))){gpu=b;break;}
+            auto dev=b?ggml_backend_get_device(b):nullptr;
+            if(!dev){
+                LLAMA_LOG_INFO("DSpine2 backend[%d] missing device\n",i);
+                continue;
+            }
+            const auto type=ggml_backend_dev_type(dev);
+            const bool discrete=type==GGML_BACKEND_DEVICE_TYPE_GPU;
+            const bool integrated=type==GGML_BACKEND_DEVICE_TYPE_IGPU;
+            auto default_type=ggml_backend_get_default_buffer_type(b);
+            const bool output_ok=ggml_backend_supports_buft(b,output_type);
+            const bool embed_ok=ggml_backend_supports_buft(b,embed_type);
+            LLAMA_LOG_INFO("DSpine2 backend[%d]=%s type=%s(%d) default=%s output_ok=%d embedding_ok=%d\n",
+                i,ggml_backend_name(b),discrete?"GPU":integrated?"IGPU":"other",int(type),
+                default_type?ggml_backend_buft_name(default_type):"none",int(output_ok),int(embed_ok));
+            if((!discrete&&!integrated)||!default_type)continue;
+            found_gpu=true;
+            if(!output_ok)continue; // mm() always projects through the target output on this backend.
+            found_output=true;
+            if(!embed_host&&!embed_ok)continue; // rows() also supports host-resident embeddings.
+            const int rank=discrete?2:1;
+            if(rank>best){gpu=b;best=rank;}
         }
-        need(gpu,"target GPU");
+        need(found_gpu,"target GPU or IGPU with default buffer missing");
+        need(found_output,"target output buffer unsupported");
+        need(gpu,"target embedding buffer unsupported");
+        LLAMA_LOG_INFO("DSpine2 selected backend=%s\n",ggml_backend_name(gpu));
         need(model.hparams.indexer_kpool>0&&model.hparams.indexer_head_size>0,"target has no QSA index");
         ggml_context *ctx=nullptr;
         std::unique_ptr<gguf_context,decltype(&gguf_free)> gg(gguf_init_from_file(path,{true,&ctx}),gguf_free);
@@ -260,16 +293,40 @@ struct Engine {
                 ggml_backend_tensor_get(pool,map->data(),0,4*map->size());
             }
             int n=int(u.n_tokens),out=0;
+            const int start=std::max(0,n-10);
+            // Only the two GDN taps are consumed from preceding rows. For a
+            // large prefill, read each contiguous GDN tail in a single transfer.
+            F tail[2];
+            int transfers=0;
+            const auto before=n>10&&prefill_logs<3?ggml_time_us():0;
+            if(n>10)for(int j=0;j<2;++j){
+                auto *x=res->dsp_mix[5+j];
+                if(!x||!x->data||x->type!=GGML_TYPE_F32||x->ne[0]!=H||x->ne[1]<n||
+                   x->nb[0]!=sizeof(float)||x->nb[1]!=H*sizeof(float))continue;
+                tail[j].resize((n-start)*H);
+                ggml_backend_tensor_get(x,tail[j].data(),start*x->nb[1],tail[j].size()*sizeof(float));
+                ++transfers;
+            }
             if(n>10){history.clear();}
             for(int i=0;i<n;++i){
                 bool output=u.output&&u.output[i];
                 int k=out;out+=output;
-                if(i<n-10)continue;
+                if(i<start)continue;
                 need(u.n_seq_id[i]==1&&u.seq_id[i][0]==0,"sequence");
                 Row r;r.pos=u.pos[i];
                 prune(r.pos);
                 if(!history.empty()&&history.back().pos+1!=r.pos)history.clear();
-                for(int j=0;j<7;++j)r.taps[j]=read(res->dsp_mix[j],i,H);
+                // draft() checks head before using taps 0..4. A row without
+                // output can only supply a GDN boundary, including on rollback.
+                for(int j=output?0:5;j<7;++j){
+                    if(j>=5&&!tail[j-5].empty()){
+                        auto begin=tail[j-5].begin()+(i-start)*H;
+                        r.taps[j].assign(begin,begin+H);
+                    }else{
+                        r.taps[j]=read(res->dsp_mix[j],i,H);
+                        ++transfers;
+                    }
+                }
                 if(output){
                     auto *head=res->get_embd();
                     r.head=read(head,head&&head->ne[1]==n?i:k,H);
@@ -280,6 +337,11 @@ struct Engine {
                     }
                 }
                 history.emplace_back(std::move(r));if(history.size()>10)history.pop_front();
+            }
+            if(before){
+                ++prefill_logs;
+                LLAMA_LOG_INFO("DSpine2 capture n=%d outputs=%d mix_reads=%d capture_us=%lld\n",
+                    n,out,transfers,(long long)(ggml_time_us()-before));
             }
         }catch(const std::exception &e){
             if(skips++<3)LLAMA_LOG_WARN("DSpine2 capture: %s\n",e.what());

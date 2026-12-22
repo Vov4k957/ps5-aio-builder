@@ -19,6 +19,24 @@ def ssd(s):
     return sub(s,'if ((*i)->n_tokens==early ||','if ((*i)->n_tokens==stable244 || (*i)->n_tokens==early ||')
 
 def server(s):
+    # Opt-in guard244 only. Use the ordinary system save on a real chat at
+    # an earlier aligned boundary. Never submit a synthetic prompt or
+    # treat a matching length as proof of token identity.
+    original='const int64_t sys13=allow13 ? ps5lm13::boundary(user13,total9,sys_ckpt_min_tokens,origin10,stride10):0;'
+    s=sub(s,original,original.replace('sys13=', 'full244=')+'''
+                    int64_t sys13=full244;
+                    if(full244>0 && !ltrial::trial.test && params_base.n_parallel==1 &&
+                       slot.task->role17==ps5lm17::Role::chat && paired12() &&
+                       final23::mode("PS5LM_PAIR_FINAL","guard244")){
+                        const int64_t gap244=params_base.checkpoint_min_step;
+                        if(gap244>0 && stride10>0 && gap244%stride10==0){
+                            const int64_t aligned244=full244-(full244-origin10)%gap244;
+                            const auto shorter244=ps5lm13::boundary(aligned244,total9,sys_ckpt_min_tokens,origin10,stride10);
+                            if(shorter244>0 && shorter244<=full244 && shorter244<user13)sys13=shorter244;
+                        }
+                        if(!slot.checked13)ps5lm13::log("prefix244 task=%d full=%lld planned=%lld gap=%lld",
+                            slot.task->id,(long long)full244,(long long)sys13,(long long)gap244);
+                    }''')
     # Do not change the legacy disk namespace or allow a trial to publish into it.
     a='params_base = params;'
     return '#include <filesystem>\n#include "ps5lm-final.h"\n'+sub(s,a,a+'''
