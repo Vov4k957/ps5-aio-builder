@@ -82,6 +82,26 @@ def external_dirs(row):
                     yield str(p)
                 break
 
+def anchors(index, label, content):
+    # Candidate provenance only. A matching literal does not prove execution.
+    patch = label.endswith((".patch",".diff"))
+    for number,line in enumerate(content.splitlines(),1):
+        if patch:
+            if not line.startswith(b"+") or line.startswith(b"+++"):
+                continue
+            line=line[1:]
+        text=line.strip()
+        if 28<=len(text)<=1536 and (len(index)<180000 or text in index):
+            loc=index.setdefault(text,[])
+            if len(loc)<4:
+                loc.append([label,number])
+
+def matches(index, source):
+    for number,line in enumerate(source.splitlines(),1):
+        possible=index.get(line.strip())
+        if possible and len(possible)<=3:
+            yield [number,possible]
+
 def export():
     rows, skipped, files, missing, case = [], set(), {}, set(), set()
     for p in (stage/"rows").iterdir():
@@ -105,13 +125,18 @@ def export():
             declared.add(str(absolute(Path(row["directory"])/row["file"])))
     else:
         missing.add("no_cmake_reference")
-    inputs = {}
+    inputs, candidates, origins = {}, {}, {}
     for folder in (ws/".github/ci", root/"patches", root/"scripts"):
         for p in folder.rglob("*"):
             if p.suffix in {".patch",".py",".sh",".diff",".hpp",".cpp",".h",".c",".cmake"} and p.is_file() and p.resolve()==p:
-                inputs[str(p.relative_to(ws))] = sha(p.read_bytes())
+                path = str(p.relative_to(ws))
+                payload = p.read_bytes()
+                inputs[path] = sha(payload)
+                if len(payload)<=4194304:
+                    anchors(candidates,path,payload)
     # Hash the actual workflow from sparse checkout. Do not copy workflow or SDK.
     wf = (stage/"workflow").read_bytes()
+    anchors(candidates,".github/workflows/ps5lm-context.yml",wf)
     steps = re.findall(r'\.github/ci/(v[0-9a-z]+/prepare\.sh)', wf.decode())
     deps = sorted({v for r in rows for v in external_dirs(r)})
     fingerprints = {}
@@ -147,6 +172,10 @@ def export():
                 raise ValueError("CLion export budget")
             case.add(rel.casefold())
             files[rel]=sha(b)
+            if rel.startswith(("ps5/app/","third_party/llama.cpp/")) and len(b)<=4194304:
+                hints=list(matches(candidates,b))
+                if hints:
+                    origins[rel]=hints
             z.writestr("source/"+rel,b)
         unfetched=sorted(n for n in built if str(Path(n).relative_to(root)) not in files)
         vk = root/".deps/src/PS5_Vulkan"
@@ -161,6 +190,11 @@ def export():
                                 skipped=sorted(skipped), outside_snapshot=unfetched,
                                 cmake_declared_only=sorted(declared-built),
                                 scope="PS5 title only, no host tools or Mesa build, external headers unverified"))
+        hints=encode(origins)
+        if len(hints)<=8388608:
+            meta["origin_candidates"]=origins
+        else:
+            meta["coverage"]["missing"].append("origin_index_over_budget")
         z.writestr("compile_commands.json",db)
         z.writestr("snapshot.json",encode(meta))
 
