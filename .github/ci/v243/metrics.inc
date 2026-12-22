@@ -1,3 +1,9 @@
+#if defined(__PROSPERO__)
+// Driver-wide snapshots since process start, including warm-up and prefill.
+// The driver never prints from the submission path.
+extern "C" void ps5lm_fw700_read(unsigned long long *out);
+#endif
+
 // Amounts below are logical graph writes. No bandwidth or GPU time is inferred.
 struct Boundary24 {
     U kept, rejected;
@@ -35,6 +41,12 @@ struct Verify24 {
     }
     void report(int task)const{
         using ps5lm13::log;
+#if defined(__PROSPERO__)
+        unsigned long long totals[6]{};
+        ps5lm_fw700_read(totals);
+        log("fw700 task=%d mode=direct scope=process calls=%llu submit_us=%llu suspend_us=%llu suspend_ge8ms=%llu errors=%llu last_rc=0x%08x",
+            task,totals[0],totals[1],totals[2],totals[3],totals[4],static_cast<unsigned>(totals[5]));
+#endif
         for(int i=1;i<=8;++i){
             const auto &v=by[i];
             if(v.rounds||v.tail)

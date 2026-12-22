@@ -1,7 +1,7 @@
-name: PS5LM PPSA99575 V24.3 - Qwen task timing, joint auto and DFlash2 accounting
+name: PS5LM PPSA99575 V24.3 FW700 - direct AGC suspend
 on:
   push:
-    branches: ['ci/ps5lm-fast']
+    branches: ['ci/ps5lm-v243-fw700']
   workflow_dispatch:
     inputs:
       cold_build:
@@ -20,7 +20,7 @@ permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5LM V24.3 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
+    name: PS5LM V24.3 FW700 (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
@@ -827,6 +827,11 @@ jobs:
       - name: Verify V24.1 through V24.3 and bundle the optional desktop tools
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v243/check.sh"
+      - name: Prepare isolated FW700 driver and title
+        working-directory: ps5lm
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/ci/v243-fw700/prepare.py"
+          bash -n scripts/test-native-build.sh
       - name: Fingerprint the driver build inputs
         id: toolchain
         shell: bash
@@ -871,9 +876,10 @@ jobs:
           set -euo pipefail
           dest=build/app-ps5/title/PPSA99575
           test -s "$dest/eboot.bin"
-          python3 "$GITHUB_WORKSPACE/.github/ci/v2313/archive.py" "${{ env.PS5LM_VARIANT }}"
-          stat --format='%n %s bytes' PS5LM-${{ env.PS5LM_VARIANT }}.zip
-          sha256sum PS5LM-${{ env.PS5LM_VARIANT }}.zip
+          grep -aFq 'fw700 task=' build/app-ps5/llvm-pie.elf
+          python3 "$GITHUB_WORKSPACE/.github/ci/v2313/archive.py" "${{ env.PS5LM_VARIANT }}-FW700"
+          stat --format='%n %s bytes' PS5LM-${{ env.PS5LM_VARIANT }}-FW700.zip
+          sha256sum PS5LM-${{ env.PS5LM_VARIANT }}-FW700.zip
 
       - name: Check optional V24 desktop archive
         shell: bash
@@ -883,9 +889,9 @@ jobs:
       - name: Upload compiled title and build report
         uses: actions/upload-artifact@v4
         with:
-          name: PS5LM-PPSA99575-${{ env.PS5LM_VARIANT }}
+          name: PS5LM-PPSA99575-${{ env.PS5LM_VARIANT }}-FW700
           path: |
-            ps5lm/PS5LM-${{ env.PS5LM_VARIANT }}.zip
+            ps5lm/PS5LM-${{ env.PS5LM_VARIANT }}-FW700.zip
             ps5lm/build/native-ci/result.json
             ps5lm/PS5LM-V24-client.zip
           if-no-files-found: error
