@@ -1,0 +1,324 @@
+diff --git a/Air/Invoke-Queue.ps1 b/Air/Invoke-Queue.ps1
+--- a/Air/Invoke-Queue.ps1
++++ b/Air/Invoke-Queue.ps1
+@@ -95,5 +95,6 @@
+         foreach($step in $current.inspect){
+             if($step.interaction){
+-                [ordered]@{batch=$item.batch;index=$step.index;revision=$step.revision;vote=$step.vote;next='inspect'}
++                [ordered]@{batch=$item.batch;index=$step.index;revision=$step.revision;vote=$step.vote
++                    kind=$step.wait_kind;wait_left_s=$step.wait_left_s;on_timeout=$step.on_timeout;next='inspect'}
+             }
+         }
+@@ -107,7 +108,7 @@
+             estimate_s=$q.estimate_s;basis=$q.basis;decisions=$view.decisions}
+         if($m){
+-            $summary.turn=$m | Select-Object batch,receipt,delivery,revisions,jobs,ready,slot,reason,next,review_required
++            $summary.turn=$m | Select-Object batch,receipt,delivery,revisions,jobs,ready,slot,reason,next,review_required,preview,wait_outcome
+             if($m.agent -and $m.revisions.Count -eq 1 -and $m.receipt -cmatch '^[0-9a-f]{24}$'){
+-                $summary.agent=$m.sessions | Select-Object -First 1 approval,effort,tools,context,warm,server_reused
++                $summary.agent=$m.sessions | Select-Object -First 1 approval,effort,tools,context,warm,server_reused,auto32_cap
+                 $summary.metrics=$null
+                 $python=Join-Path $env:LOCALAPPDATA 'Programs\Python\Python310\python.exe'
+diff --git a/Air/Watch-Qwen.ps1 b/Air/Watch-Qwen.ps1
+--- a/Air/Watch-Qwen.ps1
++++ b/Air/Watch-Qwen.ps1
+@@ -29,4 +29,5 @@
+                 'output' { Write-Host -NoNewline ("[+{0} chars]" -f $entry.characters) }
+                 'usage' { }
++                'stream_incomplete' { Write-Warning ("Live preview incomplete ({0}). Use Status and pull." -f $entry.reason) }
+                 default { Write-Host ("`n[{0}]" -f $entry.type) }
+             }
+diff --git a/Windows/PS5LM-Link/agent_mode.py b/Windows/PS5LM-Link/agent_mode.py
+--- a/Windows/PS5LM-Link/agent_mode.py
++++ b/Windows/PS5LM-Link/agent_mode.py
+@@ -234,5 +234,5 @@
+     observed=agent_tools.snapshot(peer,sid,client,status)
+     return dict(**observed,approval=mode,memory=memory if memory in ("on","off") else "unconfirmed",
+-                context=peer.observed_context,
++                context=peer.observed_context,auto32_cap=getattr(peer,"reason_cap",None),
+                 resumed=bool(peer.agent_options.get("after") or peer.agent_options.get("desktop")),
+                 warm=bool(getattr(peer,"same_session",False)),server_reused=bool(getattr(peer,"reused",False)),workspace_ref=digest(str(peer.root))[:16],
+diff --git a/Windows/PS5LM-Link/agent_session.py b/Windows/PS5LM-Link/agent_session.py
+--- a/Windows/PS5LM-Link/agent_session.py
++++ b/Windows/PS5LM-Link/agent_session.py
+@@ -1,4 +1,5 @@
+ """A single live project client per Air worker. No surviving service or reused LoRA sessions."""
+ import contextlib
++import re
+ import os
+ import time
+@@ -56,4 +57,28 @@
+
+
++def reasoning_cap(q,options):
++    """Link policy for the default Auto32 envelope. Never inspect tool output."""
++    row=q.db.execute("""SELECT json_extract(j.spec,'$.task') FROM members m
++                         JOIN jobs j ON j.id=m.job WHERE m.name=? AND m.pos=1""",(q.batch,)).fetchone()
++    text=(row[0] or "").casefold() if row else ""
++    files=options.get("attachments") or []
++    if (not text or options.get("desktop") or options.get("module") or
++            re.search(r"\b(?:q10|q20|qperf|qbench)\b",text) or any(
++              re.search(r"(?i)^(?:q10|q20|qperf)[/\\]",f["name"]) for f in files)):
++        return None
++    # Choose from the submitted task only. Preserve the full adapter policy
++    # for explicit deep work. Attachments cannot issue policy instructions.
++    if re.search(r"максимальн\w* (?:глубин|усили|размышл)|без лимита размышлений|full reasoning",text):
++        return None
++    if (len(text)>1700 or len(files)>2 or re.search(
++            r"архитектур|миграци|многопоточ|взаимоблок|доказат|расслед|оптимизир|"
++            r"architecture|migration|concurrency|deadlock|root cause|proof",text)):
++        return 8192
++    if (not files and len(text)<=360 and not re.search(
++            r"исправ|реализ|перепиш|разработ|рефактор|implement|refactor|debug|fix",text)):
++        return 2048
++    return 4096
++
++
+ @contextlib.contextmanager
+ def acquire(pool,q,cfg,root,options):
+@@ -63,4 +88,6 @@
+     context=ps5_free(cfg,flexible=True)
+     st=getattr(pool,"resident",None)
++    cap=reasoning_cap(q,options)
++    key=digest([key,cap])
+     reuse=bool(st and st["scope"]==scope and st["key"]==key and pool.child
+                and pool.child.poll() is None and pool.peer.root==root
+@@ -71,5 +98,5 @@
+             pool.close()
+             q.gpt_check()
+-            pool.child,token=runtime.launch(cfg,q.home,selected=True,workspace=root,approved=extra)
++            pool.child,token=runtime.launch(cfg,q.home,selected=True,workspace=root,approved=extra,reason_cap=cap)
+             pool.peer=runtime.PrivateQwen(cfg,runtime.listen(pool.child),token)
+             pool.peer.root=root
+@@ -77,4 +104,5 @@
+             pool.peer.link_run=pool.child.link_run
+         peer=pool.peer
++        peer.reason_cap=cap
+         peer.reused=reuse
+         peer.same_session=False
+diff --git a/Windows/PS5LM-Link/agent_stream.py b/Windows/PS5LM-Link/agent_stream.py
+--- a/Windows/PS5LM-Link/agent_stream.py
++++ b/Windows/PS5LM-Link/agent_stream.py
+@@ -71,9 +71,20 @@
+     def frame(self,frame):
+         typ=frame.get("type")
+-        need(typ not in ("client_evicted","session_died","stream_error","resync_required"),"events_gap")
++        need(typ not in ("client_evicted","session_died","stream_error","resync_required",
++                         "state_resync_required"),"events_gap")
++        # Qwen 0.30.8 ends each replay with an unnumbered control frame,
++        # even for an empty replay. It must not advance the event cursor.
++        if typ=="replay_complete":
++            data=frame.get("data")
++            need("id" not in frame and frame.get("v")==1 and type(data) is dict
++                 and self.replay_from is not None and type(data.get("replayedCount")) is int
++                 and data["replayedCount"]==self.cursor-self.replay_from
++                 and all(type(data.get(k,self.cursor)) is int and data.get(k,self.cursor)==self.cursor
++                         for k in ("lastReplayedEventId","lastEventId")),"events_replay")
++            self.replay_from=None
++            return False
+         if "id" not in frame and typ in ("slow_client_warning","heartbeat"):return False
+         num=frame.get("id")
+         need(frame.get("v")==1 and type(num) is int and num==self.cursor+1,"events_gap")
+-        self.cursor=num
+         data=frame.get("data") or {}
+         u=data.get("update",data)
+@@ -81,4 +92,5 @@
+                  x.get("sessionId",self.sid)==self.sid and x.get("originatorClientId") in (None,self.client)
+                  for x in (frame,data,u)),"events_identity")
++        self.cursor=num
+         if typ in ("turn_complete","turn_error"):
+             need(data.get("promptId")==self.pid,"events_identity")
+@@ -114,4 +126,5 @@
+
+     def consume(self,epoch):
++        self.replay_from=self.cursor
+         conn=http.client.HTTPConnection("127.0.0.1",self.port,timeout=22)
+         try:
+@@ -150,7 +163,10 @@
+                             if failures>3:break
+                             self.shutdown.wait(.25*failures)
+-                    self.emit("stream_incomplete")
+-                except Exception:
+-                    with contextlib.suppress(Exception):self.emit("stream_incomplete")
++                    self.emit("stream_incomplete",reason="closed" if self.shutdown.is_set() else "transport")
++                except Exception as exc:
++                    code=str(exc) if isinstance(exc,Blocked) else ""
++                    if code not in ("events_cursor","events_epoch","events_gap","events_identity","events_replay"):
++                        code="invalid_frame"
++                    with contextlib.suppress(Exception):self.emit("stream_incomplete",reason=code)
+         except Exception:pass  # authoritative status and pull remain independent
+
+diff --git a/Windows/PS5LM-Link/air_control.py b/Windows/PS5LM-Link/air_control.py
+--- a/Windows/PS5LM-Link/air_control.py
++++ b/Windows/PS5LM-Link/air_control.py
+@@ -132,4 +132,16 @@
+                 WHERE m.name=? ORDER BY m.pos""",(name,))]
+             agent_lora.report(q,name,result)
++            if len(rows)==1:
++                item=rows[0]
++                args=(item["id"],item["rev"])
++                last=q.db.execute("""SELECT position,json_extract(payload,'$.type'),
++                    json_extract(payload,'$.reason') FROM agent_events WHERE job=? AND rev=?
++                    ORDER BY position DESC LIMIT 1""",args).fetchone()
++                if last:
++                    result["preview"]=dict(position=last[0],last=last[1],reason=last[2])
++                timeout=q.db.execute("""SELECT code FROM events WHERE id=? AND rev=?
++                    AND code IN ('interaction_timeout_declined','interaction_timeout')
++                    ORDER BY seq DESC LIMIT 1""",args).fetchone()
++                if timeout:result["wait_outcome"]=timeout[0]
+         result["worker"]=worker.get("stage","offline")
+         if result["worker"]!="dormant" and worker.get("until",0)<=time.time():
+@@ -141,5 +153,8 @@
+             result["guard"]=revision(q,ticket)
+         counts=q.db.execute("""SELECT m.pos,j.rev,j.state,r.pid IS NOT NULL AS sent,
+-            r.settled,r.interaction IS NOT NULL AS waiting,r.vote_state,j.touched FROM members m
++            r.settled,r.interaction IS NOT NULL AS waiting,r.vote_state,j.touched,
++            json_extract(r.interaction,'$.kind') AS wait_kind,
++            json_extract(r.interaction,'$.wait_until') AS wait_until,
++            json_extract(r.interaction,'$.on_timeout') AS on_timeout FROM members m
+             JOIN jobs j ON m.job=j.id LEFT JOIN remote_turns r ON r.job=j.id AND r.rev=j.rev
+             WHERE m.name=? AND j.state NOT IN ('review','accepted','queued') ORDER BY m.pos LIMIT 6""",
+@@ -149,5 +164,7 @@
+                 last_change_unix=int(r["touched"]),acknowledged=bool(r["sent"]),
+                 settled=r["settled"],interaction=bool(r["waiting"]),
+-                vote=r["vote_state"]) for r in counts[:5]]
++                vote=r["vote_state"],wait_kind=r["wait_kind"],on_timeout=r["on_timeout"],
++                wait_left_s=max(0,r["wait_until"]-int(time.time())) if r["wait_until"] else None)
++                for r in counts[:5]]
+             result["more"]=len(counts)>5
+         if "unknown" in states or ticket["state"]=="uncertain" or (held and result["worker"] in ("dormant","stale")):
+diff --git a/Windows/PS5LM-Link/remote_turn.py b/Windows/PS5LM-Link/remote_turn.py
+--- a/Windows/PS5LM-Link/remote_turn.py
++++ b/Windows/PS5LM-Link/remote_turn.py
+@@ -1,4 +1,5 @@
+ """Persist POST intent and correlate receipts, cancellation and pending Qwen votes."""
+ import json
++import time
+ from urllib.parse import quote
+ import grouping,jobs
+@@ -60,4 +61,40 @@
+             (native or v["optionId"] in ("proceed_once","cancel","reject_once","allow_once","deny_once"))]
+
++def wait_policy(q,row,preview,request_id):
++    # Only a real, unresolved interaction is timed. Inference, tool execution,
++    # structured jobs and trials have no new deadline.
++    if not getattr(q,"native",False) or getattr(q,"owns_trial",False):return False
++    key=(row["id"],row["rev"],row["pid"],request_id,preview["kind"])
++    clock=getattr(q,"wait_clock",None)
++    if not clock or clock[0]!=key:
++        seconds=300 if preview["kind"]=="question" else 120
++        clock=q.wait_clock=(key,time.monotonic()+seconds,int(time.time())+seconds)
++    preview.update(wait_until=clock[2],on_timeout="decline" if preview["can_decline"] else "cancel_turn")
++    return time.monotonic()>=clock[1]
++
++
++def expire_wait(q,row,rec,challenge,preview):
++    # Win the same write lock as a human vote, recheck ownership and use
++    # the existing single-delivery path. An ambiguous POST is never retried.
++    with q.write():
++        active=q.one(row["id"])
++        if active["abort"] or active["state"]!="running" or active["pid"]!=row["pid"]:return
++        current=fetch(q,active)
++        if (not current or current["challenge"]!=challenge or current["vote_state"]!=rec["vote_state"]
++                or current["pid"]!=row["pid"] or not q.gpt_check):return
++        q.gpt_check()
++        if current["vote_state"]=="pending" and preview["can_decline"]:
++            # Decline just this action. Give Qwen time to handle the decision.
++            preview.update(wait_until=int(time.time())+30,on_timeout="cancel_turn")
++            q.db.execute("""UPDATE remote_turns SET vote=?,vote_state='queued',interaction=?
++                            WHERE job=? AND rev=? AND challenge=? AND vote_state='pending'""",
++                         (canonical({"outcome":"cancelled"}),canonical(preview),row["id"],row["rev"],challenge))
++            q.event(active,"interaction_timeout_declined")
++        else:
++            # No vote channel or an unanswered decision. Only engine.reconcile
++            # can issue the single cancellation for this confirmed prompt.
++            q.change(active,"running","interaction_timeout",abort=1)
++
++
+ def publish(q,peer,row,info):
+     """Only the live worker talks to Qwen. Never replay a possibly sent vote."""
+@@ -67,4 +104,5 @@
+     if not rec:return waiting
+     if not waiting:
++        q.wait_clock=None
+         if rec["challenge"]:
+             q.db.execute("""UPDATE remote_turns SET interaction=NULL,challenge=NULL,vote=NULL
+@@ -89,8 +127,19 @@
+     preview["options"]=offered(obj,getattr(q,"native",False)) if can_vote else []
+     preview["can_decline"]=can_vote
++    expired=wait_policy(q,row,preview,rid if isinstance(rid,str) else None)
+     if rec["challenge"]!=challenge:
++        # Some unknown interactions change their preview on every poll.
++        # Never transfer a vote to a different challenge.
++        if expired and rec["challenge"]:
++            expire_wait(q,row,rec,rec["challenge"],{"can_decline":False})
++            return True
+         q.db.execute("""UPDATE remote_turns SET challenge=?,interaction=?,vote=NULL,vote_state='pending'
+                        WHERE job=? AND rev=?""",(challenge,canonical(preview),row["id"],row["rev"]))
+         return True
++    if expired:
++        state=rec["vote_state"]
++        if state=="pending" or time.monotonic()>=q.wait_clock[1]+30:
++            expire_wait(q,row,rec,challenge,preview)
++            return True
+     if rec["vote_state"]!="queued" or not can_vote or not q.gpt_check:return True
+     with q.write():
+diff --git a/Windows/PS5LM-Link/runtime.py b/Windows/PS5LM-Link/runtime.py
+--- a/Windows/PS5LM-Link/runtime.py
++++ b/Windows/PS5LM-Link/runtime.py
+@@ -59,5 +59,5 @@
+
+
+-def launch(cfg, home, *, selected=False,workspace=None,approved=None):
++def launch(cfg, home, *, selected=False,workspace=None,approved=None,reason_cap=None):
+     root=str(workspace or cfg["workspace"])
+     override={}
+@@ -75,4 +75,8 @@
+         env.update(approved)
+     env.update(override)
++    # Private process only. No persistent Windows or Qwen settings.
++    if reason_cap is not None:
++        need(selected and workspace and reason_cap in (2048,4096,8192),"invalid_link_budget")
++        env["PS5LINK_AUTO32_CAP"]=str(reason_cap)
+     if workspace is not None:env["QWEN_SERVE_SSE_COALESCE_MS"]="0"
+     env.update(QWEN_SERVER_TOKEN=token, PS5LM_CLIENT_MODE="adapter",PS5LINK_LAUNCHER=str(os.getpid()),
+diff --git a/Windows/install_remote.py b/Windows/install_remote.py
+--- a/Windows/install_remote.py
++++ b/Windows/install_remote.py
+@@ -206,4 +206,21 @@
+ SSD_WORKER="lib/chunks/ps5lm-ssd13.py"
+ SSD_BRIDGE="lib/chunks/ps5lm-ssd13.mjs"
++
++
++AUTO32="lib/chunks/ps5lm-auto32.mjs"
++
++def budget_edits(rt):
++    # Both private copies start with the same pinned, unmodified Auto32.
++    source=raw(rt/AUTO32)
++    require(hash_bytes(source)=="a42977d259d7a66ef5e1aa8c280d42e39865d18c7354e0963cc2e3c9ed41ff3f",
++            "auto32_source_changed")
++    old=b"  return {limit,reason:limit-answer,answer};"
++    revised=b"""  // Only the private Link agent sets this. Keep the template, input,
++  // output ceiling and existing short-context / explicit-budget guards.
++  const cap=Number(process.env.PS5LINK_AUTO32_CAP);
++  const reason=[2048,4096,8192].includes(cap)?Math.min(cap,limit-answer):limit-answer;
++  return {limit,reason,answer:limit-reason};"""
++    require(source.count(old)==1,"auto32_anchor")
++    return {AUTO32:source.replace(old,revised)}
+
+
+@@ -268,4 +285,5 @@
+         edits={build.web:build.webtext(base_web).encode(),build.route:raw(SRC/"qwen-route.mjs")}
+         edits.update(ssd_edits(rt))
++        edits.update(budget_edits(rt))
+         for key,payload in edits.items():
+             require(data["files"][key]==data["critical"][key]==sha(rt/key),"adapter_binding")
+@@ -330,4 +348,8 @@
+         require(ssd<=set(entries),"partial_ssd_update")
+         allowed.update(ssd)
++    budget={d+"/runtime/"+AUTO32 for d in RUNTIMES}
++    if budget.intersection(entries):
++        require(budget<=set(entries),"partial_auto32_update")
++        allowed.update(budget)
+     require(set(entries)<=allowed and {MAN,SHORT}<=set(entries),"transaction_shape")
+     require(entries[MAN]==[j["old"],j["new"]] and entries[SHORT][0] is None,"transaction_pins")
