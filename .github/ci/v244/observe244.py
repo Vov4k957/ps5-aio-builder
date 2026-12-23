@@ -119,9 +119,55 @@ def writer_report(rows,task):
 
 def trace_fields(name,m):
     d={k:int(v) for k,v in re.findall(r'\b(\w+)=(-?\d+)(?= |$)',m)}
+    if name in ('reads244','traffic244'):
+        source=re.search(r'\bsource=(moe|ple|other)(?= |$)',m)
+        if source:d['source']=source[1]
     if name in ('read','disk','boundary','moe','prefix','publish','cache244','restore','capture','idle_failed','writer_wait','coalesce244'):
         for k,v in re.findall(r'\b(reason|result|src|phase|save|role|warm)=([a-zA-Z_][a-zA-Z0-9_-]*)(?= |$)',m):d[k]=v
     return d
+
+def expert_tail(t):
+    """Keep synchronous stalls, split fence bounds and missing coverage distinct."""
+    def keyed(name,fields):
+        found={}
+        for r in t.get(name,[]):
+            key=r.get('phase'),r.get('split')
+            if (key in found or key[0] not in (1,2,3,4) or key[1] not in (0,1)
+                    or any(type(r.get(k)) is not int or r[k]<0 for k in fields.split())):
+                raise ValueError('bad readiness frame')
+            found[key]=r
+        return found
+    ready=keyed('last244','layers partial hot need ready need_B ready_B')
+    gaps=keyed('gap244','measured unknown failed covered lo_us hi_us peak_hi_us span_us')
+    mix=keyed('partial244','measured lo_us hi_us')
+    if ready.keys()!=gaps.keys() or mix.keys()!={k for k,r in ready.items() if r['partial']}:
+        raise ValueError('missing readiness frame')
+    rows=[]
+    for (phase,split),r in sorted(ready.items()):
+        g=gaps[phase,split]
+        m=mix.get((phase,split),dict(measured=0,lo_us=0,hi_us=0))
+        count=g['measured']
+        if (not r['layers'] or not r['need'] or not r['need_B'] or
+                r['ready']>r['need'] or r['ready_B']>r['need_B'] or
+                r['hot']+r['partial']>r['layers'] or
+                r['hot']+count+g['unknown']+g['failed']!=r['layers'] or
+                not g['covered']<=count or not g['lo_us']<=g['hi_us']<=g['span_us'] or
+                g['peak_hi_us']>g['hi_us'] or (not count and g['span_us']) or
+                (not split and (g['lo_us']!=g['hi_us'] or g['unknown'])) or
+                m['measured']>min(count,r['partial']) or
+                not m['lo_us']<=m['hi_us']<=g['hi_us'] or m['lo_us']>g['lo_us'] or
+                (not m['measured'] and m['hi_us'])):
+            raise ValueError('inconsistent readiness counters')
+        rows.append(dict(phase=phase,split=bool(split),layers=r['layers'],hot=r['hot'],
+                         ready_fraction=r['ready']/r['need'],ready_bytes_fraction=r['ready_B']/r['need_B'],
+                         measured=count,unknown=g['unknown'],failed=g['failed'],covered=g['covered'],
+                         mean_us=[g[k]/count for k in ('lo_us','hi_us')] if count else None,
+                         bounds_us=[g['lo_us'],g['hi_us']] if count else None,
+                         peak_upper_us=g['peak_hi_us'] if count else None,
+                         partial=r['partial'],partial_measured=m['measured'],
+                         partial_bounds_us=[m['lo_us'],m['hi_us']] if m['measured'] else None))
+    return rows
+
 
 def task_report(t,c,linked):
     def once(key):
@@ -143,6 +189,12 @@ def task_report(t,c,linked):
     pool=[x for x in t.get('pool23',[]) if x.get('complete')==x.get('valid')==1 and
           x.get('rc')==0 and 0<=x.get('largest_B',-1)<=x.get('free_B',-1)<=x.get('pool_B',-1)]
     issues=[]
+    try:
+        readiness=expert_tail(t)
+        if any(row['failed'] for row in readiness):issues.append('expert_copy_incomplete')
+    except ValueError:
+        readiness=[]
+        issues.append('expert_tail_inconsistent')
     sp=once('spine244')
     if t.get('spine244'):
         fields=('rounds','offered','commits','kept','first','partial','full','skips','failed','draft_us')
@@ -203,6 +255,7 @@ def task_report(t,c,linked):
     return dict(issues=issues,observed=observed,partial=partial,usable=ok,counts=counts,boundaries=bounds,
                 legacy_moe=legacy,apr_intervals=t.get('apr',[]),routes=t.get('route24',[]),
                 fresh=fresh,spine=sp,coverage=cov,wall=wall,bank=bank,moe=moe,
+                expert_readiness=readiness,apr_reads=t.get('reads244',[]),apr_traffic=t.get('traffic244',[]),
                 expert_waits=stamped,actual_ubatches=micro,price=price,shadow=shadow,restores=t.get('read',[]),cache=storage,
                 sampled_min_free_B=min((x['free_B'] for x in pool),default=None),
                 sampled_largest_floor_B=min((x['largest_B'] for x in pool),default=None),

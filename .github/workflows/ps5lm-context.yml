@@ -24,7 +24,7 @@ permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5LM V24.4-A (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
+    name: PS5LM V24.4-A.${{ github.run_number }} (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
@@ -777,14 +777,19 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/ci/v243/prepare.sh"
       - name: Prepare isolated V24.4-A experiments on the V24.3 source tree
         working-directory: ps5lm
-        run: bash "$GITHUB_WORKSPACE/.github/ci/v244/prepare.sh"
+        run: |
+          export PS5LM_BUILD_NUMBER=${{ github.run_number }} PS5LM_BUILD_ATTEMPT=${{ github.run_attempt }}
+          bash "$GITHUB_WORKSPACE/.github/ci/v244/prepare.sh"
       - name: Compare patches with a clean replay in the original order
         if: env.PS5LM_COLD != 'true'
         working-directory: ps5lm
         run: python3 "$GITHUB_WORKSPACE/.github/ci/fast/series.py" verify "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
       - name: Select final title for the archive
         shell: bash
-        run: echo "PS5LM_VARIANT=${PS5LM_VARIANT/V24.3/V24.4-A}" >> "$GITHUB_ENV"
+        run: |
+          release="V24.4-A.${{ github.run_number }}"
+          if (( ${{ github.run_attempt }} > 1 )); then release+=".r${{ github.run_attempt }}"; fi
+          echo "PS5LM_VARIANT=${PS5LM_VARIANT/V24.3/$release}" >> "$GITHUB_ENV"
       - name: Fingerprint the driver build inputs
         id: toolchain
         shell: bash
@@ -866,6 +871,7 @@ jobs:
           set -euo pipefail
           dest=build/app-ps5/title/PPSA99575
           test -s "$dest/eboot.bin"
+          export PS5LM_BUILD_NUMBER=${{ github.run_number }} PS5LM_BUILD_ATTEMPT=${{ github.run_attempt }}
           python3 "$GITHUB_WORKSPACE/.github/ci/v2313/archive.py" "${{ env.PS5LM_VARIANT }}"
           stat --format='%n %s bytes' PS5LM-${{ env.PS5LM_VARIANT }}.zip
           sha256sum PS5LM-${{ env.PS5LM_VARIANT }}.zip

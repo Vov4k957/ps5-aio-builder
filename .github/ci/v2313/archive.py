@@ -19,6 +19,14 @@ def archive(root, output, variant):
     if root.name != TITLE or param['titleId'] != TITLE or param['contentId'] != CONTENT:
         raise ValueError('Unexpected PS5LM package identity, refusing to publish')
     identity = {key: param[key] for key in ('titleId', 'contentId', 'contentVersion', 'masterVersion')}
+    if 'PS5LM_BUILD_NUMBER' in os.environ:
+        number = int(os.environ['PS5LM_BUILD_NUMBER'])
+        attempt = int(os.environ['PS5LM_BUILD_ATTEMPT'])
+        expected = f'01.{11+number-60:03d}.{attempt-1:03d}'
+        if (param['contentVersion'] != expected or param['masterVersion'] != '01.00'
+                or not re.fullmatch(r'01\.[0-9]{3}\.[0-9]{3}', expected)):
+            raise ValueError('packaged version differs from the Actions build')
+        print('Archive', variant, expected)
     assert param['localizedParameters']['en-US']['titleName'] == 'PS5LM ' + variant
     models = root / 'models'
     models.mkdir(exist_ok=True)

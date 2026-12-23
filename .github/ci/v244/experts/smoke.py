@@ -12,6 +12,50 @@ program = r'''
 #include <cstring>
 #include <vector>
 
+namespace ps5lm13 {
+    using U=unsigned long long;
+    U tick=0;
+    U us(){return tick;}
+    void log(const char *,...){}
+}
+namespace b2310 {
+    using ps5lm13::U;
+    using ps5lm13::us;
+    @TAIL@
+    void check_tail(){
+        using ps5lm13::tick;
+        Tail244 t;
+        int fence=0;
+        auto open=[&](){
+            t.start(1,7,3,true,&fence,8,7,1024);
+            tick=10;t.demand(7);
+            t.graph(&fence,&fence);
+        };
+        auto submit=[&](){
+            tick=15;
+            t.submit(&fence,+[](void *p){return *static_cast<int *>(p);});
+        };
+        auto &split=t.by[3][1];
+        open();submit();tick=20;t.sample();tick=25;fence=1;t.sample();
+        tick=35;t.copied(512);tick=40;t.copied(512);t.finish(7,1,true);
+        assert(split.measured==1 && split.lo==15 && split.hi==20 && split.ready_B==7168);
+        assert(split.partial_measured==1 && split.partial_hi==20);
+        open();submit();tick=30;fence=0;t.copied(1024);t.finish(7,1,true);
+        assert(split.covered==1 && split.measured==2 && split.lo==15 && split.hi==20);
+        open();tick=25;t.copied(1024);t.finish(7,1,true);
+        assert(split.unknown==1 && split.measured==2);
+        open();submit();tick=30;t.copied(512);t.finish(7,1,true);
+        assert(split.failed==1);
+        open();submit();tick=30;t.copied(1024);t.finish(7,2,true);
+        assert(split.layers==4);
+        t.start(2,8,1,false,&fence,8,0,512);
+        tick=50;t.demand(8);tick=80;t.copied(4096);t.finish(8,2,true);
+        assert(t.by[1][0].lo==30 && t.by[1][0].hi==30);
+        t.start(2,8,1,false,&fence,8,8,512);t.finish(8,2,true);
+        assert(t.by[1][0].hot==1 && t.by[1][0].measured==1);
+    }
+}
+
 namespace ps5lm22 {
     std::string text;
     unsigned dropped=0;
@@ -26,6 +70,7 @@ namespace ps5lm22 {
 struct Source { unsigned file; uint64_t offs,step244; };
 struct Tensor { int ne[4]; uint64_t nb[3]; };
 int main(){
+    b2310::check_tail();
     @DUMP@
     for(int n:{0,1,255,256,257,2048,4096}){
         std::vector<int32_t> v(n,175);
@@ -66,4 +111,8 @@ int main(){
 }
 '''
 with Path("smoke.cpp").open("x") as f:
-    f.write(program.replace("@DUMP@", block[start:end]))
+    installed = (include / "ps5lm-block2.h").read_text()
+    tail = Path(__file__).with_name("tail.inc").read_text()
+    if installed.count(tail) != 1:
+        raise ValueError("unexpected readiness instrumentation")
+    f.write(program.replace("@DUMP@", block[start:end]).replace("@TAIL@", tail))

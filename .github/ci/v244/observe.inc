@@ -1,6 +1,7 @@
 // Single-slot, same-epoch counters only. No token ids and no per-row logging.
 struct Obs244 {
     bool on=false;
+    Tail244 tail;
     struct IO244 {
         U waves=0,ranges=0,commands=0,bytes=0,prefetch=0,pf_commands=0;
         U requests=0,hits=0,fallback=0,wait=0,pf_wait=0,copy=0;
@@ -46,6 +47,7 @@ struct Obs244 {
     }
     void report(int task)const{
         if(!on)return;
+        tail.report(task);
         using ps5lm13::log;
         for(unsigned p=0;p<5;++p)for(unsigned k=0;k<3;++k){
             const auto &s=io[p][k];

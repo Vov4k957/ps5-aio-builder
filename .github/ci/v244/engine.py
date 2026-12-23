@@ -6,7 +6,7 @@ here=Path(__file__).resolve().parent
 def after(s,a,b):return sub(s,a,a+'\n'+b)
 
 def block(s):
-    s=sub(s,'struct Work {',(here/'observe.inc').read_text()+'''
+    s=sub(s,'struct Work {',(here/'experts/tail.inc').read_text()+(here/'observe.inc').read_text()+'''
 struct Work {
     Obs244 obs;
 ''')

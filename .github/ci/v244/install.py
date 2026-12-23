@@ -5,6 +5,7 @@ import engine,paired,reliability,streaming,latency
 from dspine import overlay as ds
 from lora import overlay as lt
 from experts import overlay as ex
+from experts import timing
 from profile import profile,main,page,modules
 here=Path(__file__).resolve().parent
 options={'PS5LM_CACHE236':'lrfu','PS5LM_APR236':'budget1 budget2 packed','PS5LM_PAIR_FINAL':'guard244 index244'}
@@ -16,9 +17,9 @@ def engine_patch(root):
     transforms={
         'src/models/qwen4exp.cpp':[lt.graph,ds.graph],
         'src/llama-graph.cpp':[lt.experts,engine.graph,ds.reset],
-        'src/llama-moe-cache.cpp':[engine.moe,ex.moe],
-        'ggml/src/ggml-vulkan/ggml-vulkan.cpp':[engine.vulkan],
-        'src/llama-model.cpp':[engine.model,ex.model],
+        'src/llama-moe-cache.cpp':[engine.moe,ex.moe,timing.moe],
+        'ggml/src/ggml-vulkan/ggml-vulkan.cpp':[engine.vulkan,timing.vulkan],
+        'src/llama-model.cpp':[engine.model,ex.model,timing.model],
         'src/llama-context.cpp':[lt.capture,engine.context,ds.context],
         'src/llama-context.h':[ds.context_h],
         'src/llama-kv-cache.h':[ds.kv],
@@ -120,7 +121,19 @@ def apply_app(root):
     title=data['localizedParameters']['en-US']
     suffix='' if os.environ['IQ_GRID_0109']=='enabled' else '-control'
     if title['titleName']!='PS5LM V24.3'+suffix:raise ValueError('unexpected release title')
-    title['titleName']='PS5LM V24.4-A'+suffix
+    # Keep the application and Link protocol identities stable. The last
+    # unnumbered title was Actions #60, contentVersion 01.011.000.
+    number=int(os.environ['PS5LM_BUILD_NUMBER'])
+    attempt=int(os.environ['PS5LM_BUILD_ATTEMPT'])
+    if not (61<=number<=1048 and 1<=attempt<=1000):
+        raise ValueError('review PS5LM build number range')
+    version=f'01.{number-49:03d}.{attempt-1:03d}'
+    if data['contentVersion']!='01.011.000' or data['masterVersion']!='01.00':
+        raise ValueError('review upstream package version')
+    data['contentVersion']=version
+    retry=f'.r{attempt}' if attempt>1 else ''
+    title['titleName']=f'PS5LM V24.4-A.{number}'+retry+suffix
+    print('Title',title['titleName'],'contentVersion',version)
     out['sce_sys/param.json']=json.dumps(data,indent=2)+'\n'
     # settings.cpp and dashboard.cpp do not inherit main.cpp's GGML include path.
     # Forward to the shared header so draft.inc is resolved alongside it.
