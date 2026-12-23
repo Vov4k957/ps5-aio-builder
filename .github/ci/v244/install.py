@@ -4,9 +4,10 @@ import difflib,json,os,re,sys
 import engine,paired,reliability,streaming,latency
 from dspine import overlay as ds
 from lora import overlay as lt
+from experts import overlay as ex
 from profile import profile,main,page,modules
 here=Path(__file__).resolve().parent
-options={'PS5LM_CACHE236':'lrfu','PS5LM_APR236':'budget1 budget2','PS5LM_PAIR_FINAL':'guard244 index244'}
+options={'PS5LM_CACHE236':'lrfu','PS5LM_APR236':'budget1 budget2 packed','PS5LM_PAIR_FINAL':'guard244 index244'}
 
 def engine_patch(root):
     ll=root/'third_party/llama.cpp'
@@ -15,9 +16,9 @@ def engine_patch(root):
     transforms={
         'src/models/qwen4exp.cpp':[lt.graph,ds.graph],
         'src/llama-graph.cpp':[lt.experts,engine.graph,ds.reset],
-        'src/llama-moe-cache.cpp':[engine.moe],
+        'src/llama-moe-cache.cpp':[engine.moe,ex.moe],
         'ggml/src/ggml-vulkan/ggml-vulkan.cpp':[engine.vulkan],
-        'src/llama-model.cpp':[engine.model],
+        'src/llama-model.cpp':[engine.model,ex.model],
         'src/llama-context.cpp':[lt.capture,engine.context,ds.context],
         'src/llama-context.h':[ds.context_h],
         'src/llama-kv-cache.h':[ds.kv],
@@ -25,7 +26,7 @@ def engine_patch(root):
         'include/llama.h':[ds.api],
         'common/speculative.cpp':[ds.spec],
         'ggml/include/ps5lm-block2.h':[engine.block],
-        'ggml/include/ps5lm-block236.h':[engine.phase],
+        'ggml/include/ps5lm-block236.h':[engine.phase,ex.phase],
         'tools/server/ps5lm-identity232.hpp':[lt.identity],
         'tools/server/server-context.cpp':[lt.server,paired.server,engine.server,engine.slot,ds.server,reliability.server,streaming.server,streaming.restore,streaming.timing,latency.server],
         'tools/server/server-task.h':[reliability.header],
@@ -46,6 +47,9 @@ def engine_patch(root):
         old=new=(ll/f).read_text()
         for op in ops:new=op(new)
         emit(f,old,new)
+    f='ggml/include/ps5lm-expert244.hpp'
+    if (ll/f).exists():raise ValueError('unexpected expert layout header')
+    emit(f,'',ex.header())
     f='ggml/include/ps5lm-idle244.h'
     if (ll/f).exists():raise ValueError('unexpected presave header')
     emit(f,'',(here/'ps5lm-idle244.h').read_text())
@@ -109,6 +113,9 @@ def apply_app(root):
          'cache-writer244.hpp':(here/'cache-writer244.hpp').read_text(),
          'prompt_cache_writer.cpp':latency.writer(reliability.writer(cache_writer((app/'prompt_cache_writer.cpp').read_text()))),
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
+    out['package.hpp']=ex.package(out['package.hpp'])
+    out['profile11.inc']=ex.profile(out['profile11.inc'])
+    out['main.cpp']=ex.app(out['main.cpp'])
     data=json.loads((app/'sce_sys/param.json').read_text())
     title=data['localizedParameters']['en-US']
     suffix='' if os.environ['IQ_GRID_0109']=='enabled' else '-control'

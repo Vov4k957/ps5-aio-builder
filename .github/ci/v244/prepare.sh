@@ -10,6 +10,10 @@ llama="$PWD/third_party/llama.cpp"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
+# Exercise the exact R6 writer and address map emitted by this build.
+python3 "$ci/experts/smoke.py" "$llama/ggml/include"
+g++ -std=c++20 -O1 -I"$llama/ggml/include" smoke.cpp -o check-experts
+./check-experts
 # Export the choices used by the final title. Link refuses unrecognised layouts.
 g++ -std=c++20 -O1 -I"$app" -I"$llama/vendor" "$ci/../v243/export-schema.cpp" -o export-schema
 ./export-schema
@@ -18,7 +22,7 @@ python3 - "$GITHUB_WORKSPACE/PS5LM-Link-interface.zip" <<'PYTHON'
 import hashlib,json,pathlib,sys,zipfile
 schema=pathlib.Path('schema.tsv').read_bytes()
 sha=hashlib.sha256(schema).hexdigest()
-if sha!='e3130a8c15673c90c2ca1fb65f88a27e49bd2c4c2f4285f1c1ca2c175439a8c3':raise SystemExit("Link menu differs from the paired Windows build")
+if sha!='7d48d057bf544039e242630db7aa3cf54a7bd494b868fe7c5aca7fd7ed4fd167':raise SystemExit("Link menu differs from the paired Windows build")
 with zipfile.ZipFile(sys.argv[1],"x",zipfile.ZIP_DEFLATED) as z:
     z.write("schema.tsv")
     z.write("owner.pub")

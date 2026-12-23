@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "ps5lm-expert244.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>

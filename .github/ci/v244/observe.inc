@@ -1,6 +1,15 @@
 // Single-slot, same-epoch counters only. No token ids and no per-row logging.
 struct Obs244 {
     bool on=false;
+    struct IO244 {
+        U waves=0,ranges=0,commands=0,bytes=0,prefetch=0,pf_commands=0;
+        U requests=0,hits=0,fallback=0,wait=0,pf_wait=0,copy=0;
+    } io[5][3]{};
+    IO244 &io244(int p,unsigned file,size_t size){
+        // Swift submits separate batches for routed matrices, PLE and token rows.
+        const unsigned kind=file==1?1:(size==335872 || size==401408 || size==450560)?0:2;
+        return io[p>=1&&p<=4?p:0][kind];
+    }
     U waitBytes=0,readyBytes=0,busy=0,skip=0,issued=0,bankPeak=0,banks=0,failed=0,released=0;
     U sync=0,syncs=0,target=0,decode=0,replay=0,verify=0,peak=0;
     U seen[9]{},kept[9]{},cost[9]{},predicted[9]{},predN[9]{},actual[9]{};
@@ -38,6 +47,14 @@ struct Obs244 {
     void report(int task)const{
         if(!on)return;
         using ps5lm13::log;
+        for(unsigned p=0;p<5;++p)for(unsigned k=0;k<3;++k){
+            const auto &s=io[p][k];
+            if(!s.waves&&!s.prefetch&&!s.requests)continue;
+            log("reads244 task=%d phase=%u source=%s waves=%llu ranges=%llu commands=%llu sync_B=%llu pf_B=%llu pf_commands=%llu",
+                task,p,k==0?"moe":k==1?"ple":"other",s.waves,s.ranges,s.commands,s.bytes,s.prefetch,s.pf_commands);
+            log("traffic244 task=%d phase=%u source=%s requests=%llu hits=%llu fallback=%llu wait_us=%llu pf_wait_us=%llu copy_us=%llu",
+                task,p,k==0?"moe":k==1?"ple":"other",s.requests,s.hits,s.fallback,s.wait,s.pf_wait,s.copy);
+        }
         log("wall244 task=%d decode_us=%llu verify_us=%llu replay_us=%llu sync_us=%llu syncs=%llu peak_rows=%llu calls=%llu",
             task,decode,verify,replay,sync,syncs,peak,target);
         log("bank244 task=%d busy=%llu skipped=%llu issued_B=%llu ready_B=%llu waiting_B=%llu max_B=%llu taken=%llu released=%llu failed=%llu",

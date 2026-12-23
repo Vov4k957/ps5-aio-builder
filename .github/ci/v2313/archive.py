@@ -22,6 +22,10 @@ def archive(root, output, variant):
     assert param['localizedParameters']['en-US']['titleName'] == 'PS5LM ' + variant
     models = root / 'models'
     models.mkdir(exist_ok=True)
+    experts = root / 'experts'
+    experts.mkdir(exist_ok=True)
+    if experts.is_symlink() or any(experts.iterdir()):
+        raise ValueError('The release archive must not contain expert weights')
     config = root / 'config'
     assert not config.exists() or (config.is_dir() and not any(config.iterdir()))
     assert not any(models.iterdir())
@@ -40,7 +44,7 @@ def archive(root, output, variant):
         z.write(README, README.name)
         for path in sorted(root.rglob('*')):
             assert path.name.lower() not in ('app-args.txt', 'env.txt', 'ps5lm-pack.id')
-            assert path.suffix.lower() not in ('.cmd', '.bat', '.ps1', '.py')
+            assert path.suffix.lower() not in ('.cmd', '.bat', '.ps1', '.py', '.gguf')
             if path != config:
                 z.write(path, path.relative_to(root.parent))
         z.writestr(info, marker)
@@ -59,6 +63,7 @@ def archive(root, output, variant):
             assert e.create_system == 3 and (e.external_attr >> 16) & 0o777 == 0o755
             assert e.file_size > 0
         assert z.getinfo(TITLE + '/models/').is_dir()
+        assert z.getinfo(TITLE + '/experts/').is_dir()
         assert not any(n.startswith(TITLE + '/config/') for n in names)
     return identity
 
