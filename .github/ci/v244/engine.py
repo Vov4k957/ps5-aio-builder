@@ -189,3 +189,46 @@ def slot(s):
                         size_t(slot->prompt.tokens.size()),size_t(res->n_bytes),
                         size_t(slot->prompt.checkpoints.size()),size_t('''+stem+'''_dft));''')
     return s
+
+def vulkan(s):
+    """Backport the aborted-recording fixes in PS5LM #162 (0049).
+
+    Our tree already records rejection counters. Clear the flag after those
+    counters and the diagnostic, before releasing the abandoned context.
+    """
+    aborted=s.index('if (!ok || ctx->prerec_aborted) {')
+    logged=s.index('PS5LM Vulkan: prerecord discarded',aborted)
+    cleanup=s.index('ctx->compute_ctx.reset();',logged)
+    start=s.index('static enum ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {')
+    if not aborted < logged < cleanup < start:
+        raise ValueError('unexpected graph cleanup order')
+    ctx='ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;'
+    begin=s.index(ctx,start)+len(ctx)
+    if begin > start+512:
+        raise ValueError('unexpected graph entry')
+    s=s[:begin]+"""
+    ctx->prerec_recording = false;
+    ctx->prerec_aborted = false;"""+s[begin:]
+    return s[:cleanup]+'ctx->prerec_aborted = false;\n        '+s[cleanup:]
+
+def skip_expert(s):
+    """#162/0049 for Swift FP-input IQ shaders. Lane-uniform ID comes from
+    WorkGroupID.y. Keep the IQ table initialization and partial-row guards.
+    The shared reducer already forces zero *after* bias/scale on ID -1.
+    """
+    if 'if (expert_skip)' in s:
+        raise ValueError('unexpected existing expert mask')
+    return after(s,'    get_offsets(a_offset, b_offset, d_offset);',"""
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        if (gl_LocalInvocationIndex == 0u) {
+            for (uint col = 0u; col < NUM_COLS; ++col) {
+                const uint base244 = d_offset + col * p.batch_stride_d + first_row;
+                for (uint row = 0u; row < num_rows; ++row) {
+                    data_d[base244 + row] = D_TYPE(0);
+                }
+            }
+        }
+        return;
+    }
+#endif""")

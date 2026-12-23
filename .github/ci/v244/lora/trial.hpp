@@ -73,6 +73,9 @@ template<class Map> bool compatible(const std::string &s,const Map &m){
 }
 struct Trial {
     bool test=false,separate=false,mean=false,spine=false;
+    // Set once, after binding a persistent, package-verified draft. No
+    // temporary lease may publish a warm prefix for the saved profile.
+    bool persistent_agent=false;
     std::string draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;
@@ -128,6 +131,57 @@ struct Trial {
     }
 };
 inline Trial trial;
+// A hint for filesystem read-ahead, never a KV hit or a source of tokens.
+// Publish copies only, after the scheduler has checked the model fingerprint
+// and enforced its quota. No server cache object escapes to the UI thread.
+struct PrefixFiles244 {
+    struct Part { std::string path; uint64_t bytes=0; };
+    std::array<Part,3> parts{};
+    size_t tokens=0;
+    static constexpr uint64_t limit=256ull<<20;
+    bool valid(const std::string &root)const {
+        if(!tokens || !parts[0].bytes || !parts[1].bytes)return false;
+        const std::string dir=root+"/sys/";
+        uint64_t left=limit;
+        for(const auto &p:parts){
+            if(!p.bytes)continue;
+            if(p.bytes>left || p.path.compare(0,dir.size(),dir)!=0 ||
+               p.path.size()<=dir.size() || p.path.find('/',dir.size())!=std::string::npos ||
+               p.path.find("..")!=std::string::npos || p.path.find('\0')!=std::string::npos)return false;
+            left-=p.bytes;
+        }
+        return true;
+    }
+};
+struct PrefixHint244 {
+    std::mutex lock;
+    PrefixFiles244 latest;
+    std::atomic<bool> armed{false},started{false};
+    template<class Entries> void remember(const Entries &entries){
+        if(!trial.persistent_agent)return;
+        PrefixFiles244 best;
+        uint64_t last=0;
+        for(const auto &e:entries){
+            if(e.anchor || !e.size_seq || !e.size_dft || e.use_seq<last)continue;
+            PrefixFiles244 next;
+            next.tokens=e.tokens.size();
+            next.parts[0]={e.path_seq,e.size_seq};
+            next.parts[1]={e.path_dft,e.size_dft};
+            next.parts[2]={e.path_spec,e.size_spec};
+            if(!next.valid(trial.root))continue;
+            best=std::move(next);
+            last=e.use_seq;
+        }
+        std::lock_guard<std::mutex> guard(lock);
+        latest=std::move(best);
+    }
+    PrefixFiles244 snapshot(){
+        std::lock_guard<std::mutex> guard(lock);
+        return latest;
+    }
+};
+inline PrefixHint244 prefix_hint;
+
 // One active sequence on the decode worker. No prompt content in the evidence.
 struct SpineStats {
     unsigned rounds=0,offered=0,commits=0,kept=0,skips=0,failed=0,first=0,partial=0,full=0;

@@ -87,11 +87,11 @@ inline bool parse(const std::string &wire,const Map &base,const Map &ui,const st
     const auto sep=f[7].find('=');
     if(sep==std::string::npos)return false;
     const auto verb=f[7].substr(0,sep);
-    const char op=verb=="preview"?'t':verb=="restore"?'b':verb=="renew"?'r':verb=="commit"?'c':0;
+    const char op=verb=="preview"?'t':verb=="restore"?'b':verb=="renew"?'r':verb=="warm"?'w':verb=="commit"?'c':0;
     const auto at=f[7].find('.',sep+1);
     if(!op||at==std::string::npos||!number(f[7].substr(sep+1,at-sep-1),sec)||
-       sec>(~U(0)-now)/second|| (op!='t'&&op!='c'&&op!='r'&&op!='b')||
-       (op=='b')!=(index==0)||(op=='t'||op=='r')!=(sec!=0))return false;
+       sec>(~U(0)-now)/second|| (op!='t'&&op!='c'&&op!='r'&&op!='b'&&op!='w')||
+       (op=='b'||op=='w')!=(index==0)||(op=='t'||op=='r')!=(sec!=0))return false;
     auto slots=f[7].substr(at+1);
     // W carries a split flag and one byte per content ID in catalog order.
     // The signed base includes the catalog digest, not a filesystem path.
@@ -150,7 +150,63 @@ inline bool reply(const std::string &path,const std::string& data) {
     if(ok && !rc && !std::rename(tmp.c_str(),path.c_str()))return true;
     ::unlink(tmp.c_str());return false;
 }
+// A signed, optional read-ahead. Never put synthetic tokens in the slot.
+// The main loop advances at most one block while idle and abandons the
+// remaining reads as soon as work arrives. No worker survives a reload.
+struct PrefixReader244 {
+    ltrial::PrefixFiles244 files;
+    const char *result="idle";
+    int fd=-1;
+    size_t part=0;
+    uint64_t offset=0,bytes=0;
+    bool running=false,used=false;
+    void close_part(){
+        if(fd>=0){::close(fd);fd=-1;}
+    }
+    void end(const char *why){
+        close_part();
+        running=false;
+        result=why;
+    }
+    const char *start(){
+        if(used)return "warm_already";
+        files=ltrial::prefix_hint.snapshot();
+        used=true;
+        ltrial::prefix_hint.armed.store(true);
+        if(!files.valid(ltrial::trial.root))return "warm_learn";
+        running=true;
+        return "warm_read";
+    }
+    void tick(bool idle){
+        if(!running)return;
+        if(!idle){end("yield");return;}
+#if defined(O_NOFOLLOW)
+        const auto &p=files.parts[part];
+        if(fd<0){
+            fd=::open(p.path.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+            struct stat st{};
+            if(fd<0 || ::fstat(fd,&st) || !S_ISREG(st.st_mode) ||
+               st.st_size<=0 || uint64_t(st.st_size)!=p.bytes){end("stale");return;}
+        }
+        static unsigned char block[256*1024];
+        const auto count=std::min<uint64_t>(sizeof(block),p.bytes-offset);
+        const auto got=::read(fd,block,size_t(count));
+        if(got<=0){end("short");return;}
+        bytes+=uint64_t(got);
+        offset+=uint64_t(got);
+        if(offset==p.bytes){
+            close_part();
+            offset=0;
+            ++part;
+            if(part==files.parts.size() || !files.parts[part].bytes)end("read");
+        }
+#else
+        end("unsupported");
+#endif
+    }
+};
 struct Interface {
+    PrefixReader244 prefix;
     std::string run,owner="-",step="0",nonce,next,reason="ok";
     U stamp=0,deadline=0,duration=0;
     bool eligible_boot=false,enabled=false,ready=false;
@@ -192,6 +248,13 @@ struct Interface {
         if(q.nonce!=nonce||q.stamp!=stamp||q.run!=run)return reject("stale");
         if(active()&&q.owner!=owner)return reject("owner");
         nonce.clear();reason="ok";
+        if(q.op=='w'){
+            if(active()||p.temporary15||p.active!=p.confirmed||p.active244!=p.confirmed244||
+               q.values!=p.active||q.ui!=p.live_ui24||q.weights!=p.active244||
+               !ltrial::trial.persistent_agent)return reject("warm_profile");
+            reason=std::string(ltrial::prefix_hint.started.load()?"warm_busy":prefix.start())+"_"+q.owner;
+            return false;
+        }
         if(q.op=='b'){
             if(!active())return reject("no_trial");
             next.clear();return true;

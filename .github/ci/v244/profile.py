@@ -33,6 +33,17 @@ def main(s):
         int(local_screen),int(menu2313),int(!choice.empty()),int(profile.selected.at("PS5LM_HEADLESS")=="on"),
         int(profile.confirmed.at("PS5LM_HEADLESS")=="on"),int(profile.temporary15));
     const auto plan24=profile11::resolve24(profile.active);''')
+    a='const bool slow2313=n%60==30;'
+    s=sub(s,a,a+'''
+        if(linkSettings.prefix.running){
+            auto &reader=linkSettings.prefix;
+            reader.tick(!restart_at && serving && live.state==ServerState::ready &&
+                !ltrial::prefix_hint.started.load() &&
+                req.kind==Dashboard::Request::none && !linkSettings.active() &&
+                ps5lm13::stats().task.load()<0 && ps5lm::heap_requests_in_flight()==0);
+            if(!reader.running)ps5lm13::log("warm244 state=%s tokens=%zu bytes=%llu",
+                reader.result,reader.files.tokens,(unsigned long long)reader.bytes);
+        }''')
     for a in ('boot version=24.3 grid=','V24.3 package:','V24.3 draft candidates='):
         s=sub(s,a,a.replace('24.3','24.4-A'))
     return s
@@ -131,6 +142,7 @@ static bool state(''')
                               plan.live.at("--slot-save-path"));
     }""")
     return sub(s,'{"build244","A"}','''{"build244","A"},{"linkSettings",{{"version",1},{"schema","A3"},{"settings",70},{"lease",true}}},
+                      {"warmPrefix244",phase=="ready" && selected==active && selected244==active244 && ltrial::trial.persistent_agent},
                       {"catalog244",ltrial::catalog},{"modules244",inventory244()},
                       {"tap244",tap244(selected244,selected.at("--spec-type")=="draft-dflash2")},
                       {"runningTap244",tap244(active244,active.at("--spec-type")=="draft-dflash2")},

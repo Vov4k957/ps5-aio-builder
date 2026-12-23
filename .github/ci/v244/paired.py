@@ -19,20 +19,28 @@ def ssd(s):
     return sub(s,'if ((*i)->n_tokens==early ||','if ((*i)->n_tokens==stable244 || (*i)->n_tokens==early ||')
 
 def server(s):
-    # Opt-in guard244 only. Use the ordinary system save on a real chat at
+    s=sub(s,'ps5lm13::stats().task=slot.task->id;',
+          'ltrial::prefix_hint.started.store(true);\n            ps5lm13::stats().task=slot.task->id;')
+    # guard244 or an explicit warm request. Use the ordinary system save at
     # an earlier aligned boundary. Never submit a synthetic prompt or
     # treat a matching length as proof of token identity.
     original='const int64_t sys13=allow13 ? ps5lm13::boundary(user13,total9,sys_ckpt_min_tokens,origin10,stride10):0;'
     s=sub(s,original,original.replace('sys13=', 'full244=')+'''
                     int64_t sys13=full244;
-                    if(full244>0 && !ltrial::trial.test && params_base.n_parallel==1 &&
+                    const bool agent244=ltrial::trial.persistent_agent && package22 &&
+                        slot.task->params.lora.empty() && slot.task->n_tokens_shared==0;
+                    if(full244>0 && (!ltrial::trial.test || agent244) && params_base.n_parallel==1 &&
                        slot.task->role17==ps5lm17::Role::chat && paired12() &&
-                       final23::mode("PS5LM_PAIR_FINAL","guard244")){
+                       (final23::mode("PS5LM_PAIR_FINAL","guard244") ||
+                        (agent244 && ltrial::prefix_hint.armed.load() &&
+                         final23::mode("PS5LM_PAIR_FINAL","base")))){
                         const int64_t gap244=params_base.checkpoint_min_step;
                         if(gap244>0 && stride10>0 && gap244%stride10==0){
                             const int64_t aligned244=full244-(full244-origin10)%gap244;
                             const auto shorter244=ps5lm13::boundary(aligned244,total9,sys_ckpt_min_tokens,origin10,stride10);
-                            if(shorter244>0 && shorter244<=full244 && shorter244<user13)sys13=shorter244;
+                            // A restored prefix must never be moved backwards to create a new one.
+                            if(shorter244>=cached9 && shorter244>0 && shorter244<=full244 && shorter244<user13)
+                                sys13=shorter244;
                         }
                         if(!slot.checked13)ps5lm13::log("prefix244 task=%d full=%lld planned=%lld gap=%lld",
                             slot.task->id,(long long)full244,(long long)sys13,(long long)gap244);
@@ -48,6 +56,10 @@ def server(s):
         }''')
 
 def scheduler(s):
+    # Keep only bounded metadata for the idle reader, never a slot or prompt.
+    s='#include "ps5lm-lora1.hpp"\n'+s
+    a='    SRV_INF("system cache: %zu prefix state(s) in %s for fp %s'
+    s=sub(s,a,'    ltrial::prefix_hint.remember(entries);\n'+a)
     # The main format stays unchanged in all ordinary runs. In the opt-in
     # directory each serialized entry carries its own sorted paired tickets.
     s='#include "ps5lm-v13.h"\n#include "ps5lm-final.h"\n#include <map>\n'+s

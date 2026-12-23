@@ -16,6 +16,7 @@ def engine_patch(root):
         'src/models/qwen4exp.cpp':[lt.graph,ds.graph],
         'src/llama-graph.cpp':[lt.experts,engine.graph,ds.reset],
         'src/llama-moe-cache.cpp':[engine.moe],
+        'ggml/src/ggml-vulkan/ggml-vulkan.cpp':[engine.vulkan],
         'src/llama-model.cpp':[engine.model],
         'src/llama-context.cpp':[lt.capture,engine.context,ds.context],
         'src/llama-context.h':[ds.context_h],
@@ -31,6 +32,9 @@ def engine_patch(root):
         'tools/server/ps5lm-ssd.hpp':[paired.ssd],
         'tools/server/server-slot-sched.cpp':[paired.scheduler],
     }
+    shaders='ggml/src/ggml-vulkan/vulkan-shaders/'
+    for kind in ('iq2_s','iq3_xxs','iq3_s'):
+        transforms[shaders+'mul_mat_vec_'+kind+'.comp']=[engine.skip_expert]
     patch=[]
     def emit(f,old,new):
         if not new.endswith('\n'):new+='\n'
