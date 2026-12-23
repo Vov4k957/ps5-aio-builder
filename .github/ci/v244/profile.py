@@ -125,6 +125,11 @@ static bool state(''')
     s=sub(s,'selected=next;', 'selected=next;selected244=p.weights244;')
     s=sub(s,'confirmed=startup244;\n    has_confirmed=true;', 'confirmed=startup244;confirmed244=active244;\n    has_confirmed=true;')
     s=sub(s,'confirmed=active;temporary15=false;', 'confirmed=active;confirmed244=active244;temporary15=false;')
+    s=sub(s,'const auto plan=resolve24(selected);',"""auto plan=resolve24(selected);
+    if(phase=="ready" && selected==active && selected244==active244){
+        ltrial::trial.storage(plan.live.at("--cache-disk"),plan.live.at("--sys-cache-dir"),
+                              plan.live.at("--slot-save-path"));
+    }""")
     return sub(s,'{"build244","A"}','''{"build244","A"},{"linkSettings",{{"version",1},{"schema","A3"},{"settings",70},{"lease",true}}},
                       {"catalog244",ltrial::catalog},{"modules244",inventory244()},
                       {"tap244",tap244(selected244,selected.at("--spec-type")=="draft-dflash2")},

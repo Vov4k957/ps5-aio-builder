@@ -99,13 +99,19 @@ struct Trial {
         test=test||separate||!adapters.empty()||s[0]>='2';
         return true;
     }
+    // Resolve the runtime parameters and the Ready snapshot identically.
+    // The menu keeps its original values for signatures and future loads.
+    void storage(std::string &kv,std::string &sys,std::string &slots)const{
+        if(!test||root.empty())return;
+        if(!kv.empty()&&kv!="off")kv=root+"/kv/";
+        if(!sys.empty()&&sys!="off")sys=root+"/sys/";
+        if(!slots.empty()&&slots!="off")slots=root+"/slots/";
+    }
     template<class P> bool prepare(P &p)const{
         if(!test)return true;
         if(root.empty()||!p.slot_park_path.empty()||p.n_parallel!=1||
            !p.lora_adapters.empty()||p.lora_init_without_apply)return false;
-        if(!p.cache_disk_dir.empty())p.cache_disk_dir=root+"/kv/";
-        if(!p.sys_cache_dir.empty())p.sys_cache_dir=root+"/sys/";
-        if(!p.slot_save_path.empty())p.slot_save_path=root+"/slots/";
+        storage(p.cache_disk_dir,p.sys_cache_dir,p.slot_save_path);
         for(const auto &a:adapters)p.lora_adapters.push_back({a.first,a.second,"","",nullptr});
         return true;
     }

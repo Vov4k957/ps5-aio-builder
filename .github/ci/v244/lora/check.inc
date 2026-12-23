@@ -189,37 +189,52 @@ struct Inventory {
     }
 };
 inline Inventory inventory;
-// Keep trial paths private. The title runtime supports mkdir, stat, open and
-// fstat. Do not use lstat in this PS5 startup path. A signed Link trial
-// always owns a new root. A saved local selection can reuse a real directory.
+// The app and ftpsrv have different owners but share the console group.
+// Only the app can list or replace entries in the profile root. The writer
+// needs to enter it and to create/rename files in the three leaf directories.
+// Only change a directory we just made or safely reopened, never an ancestor.
 using DirLog244 = void (*)(unsigned, const char *, int);
 inline bool module_dir244(const std::string &path, bool fresh, unsigned part, DirLog244 report){
+    const mode_t want=part==0 ? 0710 : 0770;
     struct stat st{};
     report(part,"mkdir",0);
-    if(::mkdir(path.c_str(),0700)==0){
-        // We created this entry below the app's root. stat is the same
-        // supported metadata call used by the GGUF discovery code.
+    if(::mkdir(path.c_str(),want)==0){
         report(part,"created",0);
         if(::stat(path.c_str(),&st)!=0){report(part,"stat_failed",errno);return false;}
+        if(!S_ISDIR(st.st_mode)){report(part,"not_directory",0);return false;}
+        if((st.st_mode&07777)==want){report(part,"ok",0);return true;}
+        // A restrictive umask may have removed group bits.
     }else{
         const int err=errno;
         if(err!=EEXIST||fresh){report(part,"mkdir_failed",err);return false;}
-#if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
-        report(part,"reopen",0);
-        const int fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
-        if(fd<0){report(part,"open_failed",errno);return false;}
-        const int rc=::fstat(fd,&st);
-        const int saved=rc ? errno : 0;
-        const int closed=::close(fd);
-        if(rc){report(part,"fstat_failed",saved);return false;}
-        if(closed){report(part,"close_failed",errno);return false;}
-#else
-        report(part,"no_safe_reopen",err);return false;
-#endif
     }
-    if(!S_ISDIR(st.st_mode)){report(part,"not_directory",0);return false;}
+#if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+    // Existing saved profiles from #54 are 0700. Do not follow links or
+    // change the mode by pathname. A signed trial still requires fresh mkdir.
+    report(part,"reopen",0);
+    const int fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+    if(fd<0){report(part,"open_failed",errno);return false;}
+    const auto fail=[&](const char *why,int err){
+        ::close(fd);
+        report(part,why,err);
+        return false;
+    };
+    if(::fstat(fd,&st)!=0)return fail("fstat_failed",errno);
+    if(!S_ISDIR(st.st_mode))return fail("not_directory",0);
+    const mode_t mode=st.st_mode&07777;
+    if(mode!=want){
+        if((mode&0700)!=0700 || (mode&~want)!=0)return fail("unexpected_mode",0);
+        if(::fchmod(fd,want)!=0)return fail("share_failed",errno);
+        if(::fstat(fd,&st)!=0)return fail("verify_failed",errno);
+        if((st.st_mode&07777)!=want)return fail("mode_mismatch",0);
+        report(part,"shared",0);
+    }
+    if(::close(fd)!=0){report(part,"close_failed",errno);return false;}
     report(part,"ok",0);
     return true;
+#else
+    report(part,"no_safe_reopen",0);return false;
+#endif
 }
 inline bool bind(const std::string &s,bool on,const std::string &base,const std::string &session,bool full,DirLog244 report){
     if(full&&!inventory.full_scan){
