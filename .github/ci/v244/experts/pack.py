@@ -119,7 +119,7 @@ def verify(path, expected):
     return total.hexdigest()
 
 
-def publish():
+def publish(remote_path, convert, validate, max_size, title):
     import httpx
     from huggingface_hub import HfApi, hf_hub_url
     api = HfApi(endpoint="https://huggingface.co", token=os.environ["HF_TOKEN"])
@@ -132,49 +132,55 @@ def publish():
         files = {f.rfilename: f for f in info.siblings}
         src = files[L.INPUT]
         require(src.size == L.SOURCE_BYTES and src.lfs and src.lfs.sha256 == L.SOURCE_SHA, "wrong source")
-        return info.sha, files.get(L.OUTPUT)
+        return info.sha, files.get(remote_path)
 
     def check(file, digest):
-        require(file and file.size == L.PAGE+L.PAYLOAD and file.lfs and
+        require(file and file.size == size and file.lfs and
                 file.lfs.sha256 == digest, "output conflict or unverified transfer")
 
     rev, _ = snapshot()
     api.auth_check(repo, repo_type="model", write=True)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
-        require(shutil.disk_usage(folder).free >= L.PAYLOAD + (2 << 30), "insufficient disk")
-        output = Path(folder) / L.OUTPUT
+        # No local source shard or upload copy. A 14 GiB runner must fit the main shard.
+        margin = (768 << 20) if max_size > L.SOURCE_BYTES else (2 << 30)
+        require(shutil.disk_usage(folder).free >= max_size + margin, "insufficient disk")
+        output = Path(folder) / Path(remote_path).name
         url = hf_hub_url(repo, L.INPUT, revision=rev, endpoint="https://huggingface.co")
         headers = {"Authorization": "Bearer " + os.environ["HF_TOKEN"], "Accept-Encoding": "identity"}
         with httpx.stream("GET", url, headers=headers, timeout=180, follow_redirects=True) as response:
             require(response.status_code == 200 and response.url.scheme == "https", "source unavailable")
-            expected = pack(response.iter_bytes(chunk_size=CHUNK), output)
-        digest = verify(output, expected)
+            expected = convert(response.iter_bytes(chunk_size=CHUNK), output)
+        digest = validate(output, expected)
+        size = output.stat().st_size
+        require(0 < size <= max_size, "unexpected file size")
+        with output.open("rb") as f:
+            prefix = f.read(4096)
         current, previous = snapshot()
         if previous is not None:
             check(previous, digest)
         else:
             require(current == rev, "destination changed")
             api.upload_file(repo_id=repo, repo_type="model", path_or_fileobj=output,
-                            path_in_repo=L.OUTPUT, parent_commit=rev,
-                            commit_message="Add verified Swift IQ2_S expert-major GGUF")
+                            path_in_repo=remote_path, parent_commit=rev,
+                            commit_message="Add verified " + title)
         final, remote = snapshot()
         check(remote, digest)
-        url = hf_hub_url(repo, L.OUTPUT, revision=final, endpoint="https://huggingface.co")
+        url = hf_hub_url(repo, remote_path, revision=final, endpoint="https://huggingface.co")
         with httpx.stream("GET", url, headers={**headers, "Range": "bytes=0-4095"},
                           timeout=90, follow_redirects=True) as response:
             require(response.status_code == 206 and response.url.scheme == "https" and
                     response.headers.get("content-range") == f"bytes 0-4095/{remote.size}" and
-                    next(response.iter_bytes(chunk_size=4096)) == L.header(), "private range read failed")
+                    next(response.iter_bytes(chunk_size=4096)) == prefix, "private range read failed")
         # Keep account name and signed URLs out of public logs and artifacts.
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
-            print(f"Verified private GGUF · `{L.OUTPUT}` · {remote.size} bytes · "
+            print(f"Verified private GGUF · `{remote_path}` · {remote.size} bytes · "
                   f"SHA-256 `{digest}` · revision `{final}` · 30,720 projections", file=out)
 
 
-if __name__ == "__main__":
+def run(remote_path, convert, validate, max_size, title):
     logging.disable(logging.CRITICAL)
     try:
-        publish()
+        publish(remote_path, convert, validate, max_size, title)
     except Exception as exc:
         # Remote exception strings can contain credentials and temporary URLs.
         print("Private transfer stopped:", type(exc).__name__, file=sys.stderr)
@@ -185,3 +191,7 @@ if __name__ == "__main__":
             if tb.tb_frame.f_code is require.__code__:
                 print(str(exc), file=sys.stderr)
         raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    run(L.OUTPUT, pack, verify, L.PAGE+L.PAYLOAD, "Swift IQ2_S expert-major GGUF")
