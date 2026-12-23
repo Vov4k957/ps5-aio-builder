@@ -6,16 +6,19 @@ from dspine import overlay as ds
 from lora import overlay as lt
 from experts import overlay as ex
 from experts import timing
+import ple
 from profile import profile,main,page,modules
 here=Path(__file__).resolve().parent
-options={'PS5LM_CACHE236':'lrfu','PS5LM_APR236':'budget1 budget2 packed','PS5LM_PAIR_FINAL':'guard244 index244'}
+options={'PS5LM_CACHE236':'lrfu','PS5LM_ROWS236':'mask keep keep-mask','PS5LM_APR236':'budget1 budget2 packed','PS5LM_PAIR_FINAL':'guard244 index244'}
 
 def engine_patch(root):
     ll=root/'third_party/llama.cpp'
     if 'PS5V24.3 run=' not in (ll/'ggml/include/ps5lm-v13.h').read_text():
         raise ValueError('expected pinned post-0138 protocol')
     transforms={
-        'src/models/qwen4exp.cpp':[lt.graph,ds.graph],
+        'src/llama-model.h':[ple.model_h],
+        'src/models/models.h':[ple.models_h],
+        'src/models/qwen4exp.cpp':[lt.graph,ds.graph,ple.graph],
         'src/llama-graph.cpp':[lt.experts,engine.graph,ds.reset],
         'src/llama-moe-cache.cpp':[engine.moe,ex.moe,timing.moe],
         'ggml/src/ggml-vulkan/ggml-vulkan.cpp':[engine.vulkan,timing.vulkan],
@@ -48,6 +51,9 @@ def engine_patch(root):
         old=new=(ll/f).read_text()
         for op in ops:new=op(new)
         emit(f,old,new)
+    f='ggml/include/ps5lm-ple244.hpp'
+    if (ll/f).exists():raise ValueError('unexpected PLE cache header')
+    emit(f,'',(here/'ple.hpp').read_text())
     f='ggml/include/ps5lm-expert244.hpp'
     if (ll/f).exists():raise ValueError('unexpected expert layout header')
     emit(f,'',ex.header())
@@ -114,6 +120,8 @@ def apply_app(root):
          'cache-writer244.hpp':(here/'cache-writer244.hpp').read_text(),
          'prompt_cache_writer.cpp':latency.writer(reliability.writer(cache_writer((app/'prompt_cache_writer.cpp').read_text()))),
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
+    out['groups.inc']=lt.sub(out['groups.inc'],'Как обрабатывать повторяющиеся строки входа.',
+        'PLE. mask — читать при подготовке маски. keep — удерживать повторные строки. keep-mask — оба режима.')
     out['package.hpp']=ex.package(out['package.hpp'])
     out['profile11.inc']=ex.profile(out['profile11.inc'])
     out['main.cpp']=ex.app(out['main.cpp'])

@@ -116,3 +116,8 @@ with Path("smoke.cpp").open("x") as f:
     if installed.count(tail) != 1:
         raise ValueError("unexpected readiness instrumentation")
     f.write(program.replace("@DUMP@", block[start:end]).replace("@TAIL@", tail))
+
+# Reuse the production duplicate map in the Swift PLE host checks.
+start_rows = block.index("struct Rows {")
+end_rows = block.index("\n};", start_rows) + 3
+Path("ple-scatter.inc").write_text(block[start_rows:end_rows] + "\n")

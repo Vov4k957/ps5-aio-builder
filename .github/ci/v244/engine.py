@@ -12,7 +12,7 @@ struct Work {
 ''')
     s=after(s,'inline void begin(){work={};work.id=ps5lm23::epoch();',
             '    if(ltrial::trial.spine)ltrial::spine_stats={};\n    work.obs.on=is("PS5LM_TRACE236","sample");')
-    s='#include "ps5lm-lora1.hpp"\n'+s
+    s='#include "ps5lm-lora1.hpp"\n#include "ps5lm-ple244.hpp"\n'+s
     return after(s,'w.v24.report(task);','''    w.obs.report(task);
     if(ltrial::trial.spine){
         const auto &d=ltrial::spine_stats;

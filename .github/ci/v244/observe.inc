@@ -2,6 +2,7 @@
 struct Obs244 {
     bool on=false;
     Tail244 tail;
+    ple244::Counts ple[5]{};
     struct IO244 {
         U waves=0,ranges=0,commands=0,bytes=0,prefetch=0,pf_commands=0;
         U requests=0,hits=0,fallback=0,wait=0,pf_wait=0,copy=0;
@@ -49,6 +50,14 @@ struct Obs244 {
         if(!on)return;
         tail.report(task);
         using ps5lm13::log;
+        for(unsigned p=0;p<5;++p){
+            const auto &c=ple[p];
+            if(!c.batches)continue;
+            log("ple244 task=%d phase=%u batches=%llu rows=%llu hits=%llu dedup=%llu loads=%llu evicted=%llu reread=%llu untracked=%llu",
+                task,p,c.batches,c.rows,c.hits,c.dedup,c.loads,c.evictions,c.reread,c.untracked);
+            log("pleio244 task=%d phase=%u pages=%llu revisit=%llu crossing=%llu paired=%llu work_us=%llu finish_us=%llu sample_us=%llu",
+                task,p,c.pages,c.revisit,c.crossing,c.paired,c.work_us,c.finish_us,c.sample_us);
+        }
         for(unsigned p=0;p<5;++p)for(unsigned k=0;k<3;++k){
             const auto &s=io[p][k];
             if(!s.waves&&!s.prefetch&&!s.requests)continue;

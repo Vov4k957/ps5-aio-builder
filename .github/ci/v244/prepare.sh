@@ -14,6 +14,8 @@ cd "$tmp"
 python3 "$ci/experts/smoke.py" "$llama/ggml/include"
 g++ -std=c++20 -O1 -I"$llama/ggml/include" smoke.cpp -o check-experts
 ./check-experts
+g++ -std=c++20 -O1 -I"$llama/ggml/include" -I"$tmp" "$ci/ple-check.cpp" -o check-ple
+./check-ple
 # Export the choices used by the final title. Link refuses unrecognised layouts.
 g++ -std=c++20 -O1 -I"$app" -I"$llama/vendor" "$ci/../v243/export-schema.cpp" -o export-schema
 ./export-schema
@@ -22,7 +24,7 @@ python3 - "$GITHUB_WORKSPACE/PS5LM-Link-interface.zip" <<'PYTHON'
 import hashlib,json,pathlib,sys,zipfile
 schema=pathlib.Path('schema.tsv').read_bytes()
 sha=hashlib.sha256(schema).hexdigest()
-if sha!='7d48d057bf544039e242630db7aa3cf54a7bd494b868fe7c5aca7fd7ed4fd167':raise SystemExit("Link menu differs from the paired Windows build")
+if sha!='49ccde589e2f07f623b72c311ea890190f83d83b87d1fc37a1dfa37d1886e9a0':raise SystemExit("Link menu differs from the paired Windows build")
 with zipfile.ZipFile(sys.argv[1],"x",zipfile.ZIP_DEFLATED) as z:
     z.write("schema.tsv")
     z.write("owner.pub")

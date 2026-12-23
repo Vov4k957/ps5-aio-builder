@@ -52,7 +52,7 @@ def app(s):
 def profile(s):
     return once(s, '{"build244","A"},', '''{"build244","A"},
                       {"expert244",{{"schema",1},{"verified",expert244::available},
-                          {"menu_sha256","7d48d057bf544039e242630db7aa3cf54a7bd494b868fe7c5aca7fd7ed4fd167"},
+                          {"menu_sha256","49ccde589e2f07f623b72c311ea890190f83d83b87d1fc37a1dfa37d1886e9a0"},
                           {"source",expert244::status(active.count("PS5LM_APR236") && active.at("PS5LM_APR236")=="packed")}}},
                       ''')
 
