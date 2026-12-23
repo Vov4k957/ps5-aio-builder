@@ -157,6 +157,9 @@ struct PrefixHint244 {
     std::mutex lock;
     PrefixFiles244 latest;
     std::atomic<bool> armed{false},started{false};
+    // Read-ahead is advisory. Only the engine can attest to consumed tokens.
+    std::atomic<uint64_t> warm_tokens{0};
+    std::atomic<const char *> warm_status{"off"};
     template<class Entries> void remember(const Entries &entries){
         if(!trial.persistent_agent)return;
         PrefixFiles244 best;

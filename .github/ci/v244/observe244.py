@@ -42,6 +42,78 @@ def phases(t):
         result[key]=row
     return result
 
+def cache_report(t,counts):
+    """I/O, verification and final reuse are separate observations."""
+    reads=t.get('read',[])
+    verified=[r for r in reads if r.get('verified')==1]
+    checked=[r for r in t.get('restore',[]) if r.get('ok')==1]
+    events=t.get('cache244',[])
+    final=events[0] if len(events)==1 else {}
+    used=final.get('used')
+    src=final.get('src')
+    consistent=(counts['consistent'] and type(used) is int and used==counts['cached'] and
+                (src=='recompute' if not used else src in
+                 ('live','snapshot','system','disk_rewind','memory_point','checkpoint')))
+    n=final.get('boundary')
+    point=any(r.get('n')==n and r.get('source_task')==final.get('source_task') for r in verified)
+    system=any(r.get('n')==n for r in checked)
+    applied=bool(consistent and used and type(n) is int and 0<used<=n and
+                 ((src=='system' and system) or (src=='checkpoint' and point)))
+    failures=[x for x in t.get('publish',[]) if x.get('ok')==0]
+    failed_prefix=sum(x.get('save')=='failed' for x in t.get('prefix',[]))
+    plan=t.get('prefix244',[])
+    return dict(plan=plan,warm=final.get('warm'),candidate=final.get('candidate'),
+                prefix_writes=t.get('prefix',[]),system_attempts=t.get('restore',[]),
+                attempts=len(reads),verified=len(verified),system_verified=len(checked),
+                applied_verified=applied,source=src if consistent else None,
+                used=used if consistent else None,reason=final.get('reason') if consistent else None,
+                boundary=n if consistent else None,publication_failures=len(failures),
+                prefix_failures=failed_prefix,storage_errors=bool(failures or failed_prefix or
+                any(r.get('verified')==0 for r in reads) or any(r.get('ok')==0 for r in t.get('restore',[]))))
+
+def writer_report(rows,task):
+    """Attribute waits to the write they blocked on, even across requests.
+    Preserve ambiguous and pending records rather than treating them as zero.
+    """
+    points=defaultdict(list)
+    writes=defaultdict(list)
+    waits=defaultdict(list)
+    reuse=defaultdict(list)
+    idle=[]
+    for at,msg in rows:
+        kind=msg.partition(' ')[0]
+        if kind not in ('capture','publish','writer_wait','cache244','idle_failed','idle_saved','idle_recovered'):continue
+        f=trace_fields(kind,msg)
+        if kind.startswith('idle_'):
+            idle.append(dict(event=kind,at_ms=at,**f))
+        elif kind=='writer_wait' and f.get('source_task')==task:
+            waits[f.get('source_n')].append(f)
+        elif kind=='cache244' and f.get('src')=='checkpoint' and f.get('source_task')==task:
+            reuse[f.get('boundary')].append(f)
+        elif f.get('task')==task:
+            if kind=='capture':points[f.get('n')].append(f)
+            if kind=='publish':writes[f.get('n')].append(f)
+    out=[]
+    for n in dict.fromkeys([*points,*writes,*waits,*reuse]):
+        captures=points[n]
+        publications=writes[n]
+        unambiguous=len(captures)==len(publications)==1 and type(n) is int
+        cap=captures[0] if len(captures)==1 else {}
+        published=publications[0] if len(publications)==1 else {}
+        out.append(dict(n=n,role=cap.get('role'),optional=cap.get('optional'),
+                        capture_us=cap.get('us'),publish_us=published.get('us'),
+                        expected_B=published.get('bytes'),ok=published.get('ok'),
+                        reason=published.get('reason'),matched=unambiguous,
+                        waits_us=[x.get('wait_us') for x in waits[n]],
+                        later_tokens=[x.get('used') for x in reuse[n]] if unambiguous else None))
+    return dict(points=out,run_idle=idle)
+
+def trace_fields(name,m):
+    d={k:int(v) for k,v in re.findall(r'\b(\w+)=(-?\d+)(?= |$)',m)}
+    if name in ('read','disk','boundary','moe','prefix','publish','cache244','restore','capture','idle_failed'):
+        for k,v in re.findall(r'\b(reason|result|src|phase|save|role|warm)=([a-zA-Z_][a-zA-Z0-9_-]*)(?= |$)',m):d[k]=v
+    return d
+
 def task_report(t,c,linked):
     def once(key):
         a=t.get(key,[])
@@ -56,7 +128,7 @@ def task_report(t,c,linked):
     fresh=counts['fresh'] if counts['consistent'] else c.get('fresh')
     depth=t.get('commit24',[])
     shadow=t.get('shadow244',[])
-    verified=t.get('read',[])
+    storage=cache_report(t,counts)
     end=once('end23')
     cov=once('coverage244')
     pool=[x for x in t.get('pool23',[]) if x.get('complete')==x.get('valid')==1 and
@@ -116,13 +188,13 @@ def task_report(t,c,linked):
     observed=dict(T1=counts['timed'],T2=bool(moe),T3=bool(stamped and bank),
                   T4=bool(pool),T5=bool(counts['consistent'] and bounds and
                       all(x.get('input')==counts['input'] for x in bounds)),
-                  T6=bool(verified),T7=bool(wall and actual))
+                  T6=storage["applied_verified"] and not storage["storage_errors"],T7=bool(wall and actual))
     partial=dict(T2=bool(legacy) and not observed['T2'],
                  T7=counts['timed'] and not observed['T7'])
     return dict(issues=issues,observed=observed,partial=partial,usable=ok,counts=counts,boundaries=bounds,
                 legacy_moe=legacy,apr_intervals=t.get('apr',[]),routes=t.get('route24',[]),
                 fresh=fresh,spine=sp,coverage=cov,wall=wall,bank=bank,moe=moe,
-                expert_waits=stamped,actual_ubatches=micro,price=price,shadow=shadow,restores=verified,
+                expert_waits=stamped,actual_ubatches=micro,price=price,shadow=shadow,restores=t.get('read',[]),cache=storage,
                 sampled_min_free_B=min((x['free_B'] for x in pool),default=None),
                 sampled_largest_floor_B=min((x['largest_B'] for x in pool),default=None),
                 cutoffs=t.get('choice2311',[]),observed_peak_rows=wall.get('peak_rows'))
@@ -130,13 +202,13 @@ def task_report(t,c,linked):
 def direct(log,run,task):
     """No QBench marker needed for live Qwen/Link. Require independently known run/task."""
     require(re.fullmatch('[0-9]{1,20}',str(task)),'invalid task')
-    rows=[(ts,m) for ts,m in _records(log,str(run)) if m.partition(' ')[2].split(' ',1)[0]=='task='+str(task)]
+    run_rows=list(_records(log,str(run)))
+    rows=[(ts,m) for ts,m in run_rows if m.partition(' ')[2].split(' ',1)[0]=='task='+str(task)]
     validate_task24([x for _,x in rows])
     out=defaultdict(list)
     for at,m in rows:
         name=m.partition(' ')[0]
-        d={k:int(v) for k,v in re.findall(r'\b(\w+)=(-?\d+)(?= |$)',m)}
-        if name in ('read','disk','boundary','moe'):
-            for k,v in re.findall(r'\b(reason|result|src|phase)=([a-zA-Z_][a-zA-Z0-9_]*)(?= |$)',m):d[k]=v
-        out[name].append(dict(d,at_ms=at))
-    return task_report(out,{},len(out['end23'])==1)
+        out[name].append(dict(trace_fields(name,m),at_ms=at))
+    report=task_report(out,{},len(out['end23'])==1)
+    report['writer']=writer_report(run_rows,int(task))
+    return report

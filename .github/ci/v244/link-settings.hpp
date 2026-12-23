@@ -167,13 +167,17 @@ struct PrefixReader244 {
         close_part();
         running=false;
         result=why;
+        ltrial::prefix_hint.warm_status.store(why);
     }
     const char *start(){
         if(used)return "warm_already";
         files=ltrial::prefix_hint.snapshot();
         used=true;
+        const bool found=files.valid(ltrial::trial.root);
+        ltrial::prefix_hint.warm_tokens.store(found ? files.tokens : 0);
+        ltrial::prefix_hint.warm_status.store(found ? "reading" : "learn");
         ltrial::prefix_hint.armed.store(true);
-        if(!files.valid(ltrial::trial.root))return "warm_learn";
+        if(!found)return "warm_learn";
         running=true;
         return "warm_read";
     }

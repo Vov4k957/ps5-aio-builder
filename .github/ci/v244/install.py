@@ -1,7 +1,7 @@
 """Apply A after #49 in a disposable runner with the direct Link settings interface."""
 from pathlib import Path
 import difflib,json,os,re,sys
-import engine,paired
+import engine,paired,reliability
 from dspine import overlay as ds
 from lora import overlay as lt
 from profile import profile,main,page,modules
@@ -27,10 +27,12 @@ def engine_patch(root):
         'ggml/include/ps5lm-block2.h':[engine.block],
         'ggml/include/ps5lm-block236.h':[engine.phase],
         'tools/server/ps5lm-identity232.hpp':[lt.identity],
-        'tools/server/server-context.cpp':[lt.server,paired.server,engine.server,engine.slot,ds.server],
+        'tools/server/server-context.cpp':[lt.server,paired.server,engine.server,engine.slot,ds.server,reliability.server],
+        'tools/server/server-task.h':[reliability.header],
         'tools/server/ps5lm-view233.hpp':[lt.view],
         'tools/server/ps5lm-ssd.hpp':[paired.ssd],
-        'tools/server/server-slot-sched.cpp':[paired.scheduler],
+        'tools/server/server-slot-sched.cpp':[paired.scheduler,reliability.scheduler],
+        'tools/server/server-slot-sched.h':[reliability.scheduler_header],
     }
     shaders='ggml/src/ggml-vulkan/vulkan-shaders/'
     for kind in ('iq2_s','iq3_xxs','iq3_s'):
@@ -44,6 +46,9 @@ def engine_patch(root):
         old=new=(ll/f).read_text()
         for op in ops:new=op(new)
         emit(f,old,new)
+    f='ggml/include/ps5lm-idle244.h'
+    if (ll/f).exists():raise ValueError('unexpected presave header')
+    emit(f,'',(here/'ps5lm-idle244.h').read_text())
     for src,name in [('trial.hpp','ps5lm-lora1.hpp'),('draft.inc','draft.inc')]:
         f='ggml/include/'+name
         if (ll/f).exists():raise ValueError(f+' already exists')
@@ -98,7 +103,7 @@ def apply_app(root):
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
          'storage244.hpp':(here/'storage244.hpp').read_text(),
          'cache-writer244.hpp':(here/'cache-writer244.hpp').read_text(),
-         'prompt_cache_writer.cpp':cache_writer((app/'prompt_cache_writer.cpp').read_text()),
+         'prompt_cache_writer.cpp':reliability.writer(cache_writer((app/'prompt_cache_writer.cpp').read_text())),
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
     data=json.loads((app/'sce_sys/param.json').read_text())
     title=data['localizedParameters']['en-US']

@@ -190,11 +190,6 @@ def slot(s):
                         send_error(task,"Unable to reserve private slot file",ERROR_TYPE_SERVER);
                         break;
                     }''')
-    for op,stem in [('save','nwrite'),('restore','nread')]:
-        a='res->n_bytes  = '+stem+' + '+stem+'_ckpt + '+stem+'_dft;'
-        s=after(s,a,'''                    ps5lm13::log("slot244 op='''+op+''' tokens=%zu bytes=%zu points=%zu draft_B=%zu",
-                        size_t(slot->prompt.tokens.size()),size_t(res->n_bytes),
-                        size_t(slot->prompt.checkpoints.size()),size_t('''+stem+'''_dft));''')
     return s
 
 def vulkan(s):
