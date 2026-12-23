@@ -17,16 +17,43 @@ enum class Kind { missing, directory, regular, unsafe };
 inline bool hex(const string &s,size_t n){
     return s.size()==n && s.find_first_not_of("0123456789abcdef")==string::npos;
 }
+#if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+// Some title file systems reject O_NONBLOCK on a regular file. Only retry
+// a known regular object. The second open still refuses symlinks.
+inline int open_read(const string &path){
+    int fd=::open(path.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+    if(fd>=0 || (errno!=EINVAL && errno!=EOPNOTSUPP))return fd;
+    struct stat named{},held{};
+    if(::stat(path.c_str(),&named)!=0 || !S_ISREG(named.st_mode))return -1;
+    fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW);
+    if(fd<0)return -1;
+    if(::fstat(fd,&held)==0 && S_ISREG(held.st_mode) &&
+       held.st_dev==named.st_dev && held.st_ino==named.st_ino)return fd;
+    ::close(fd);
+    errno=EIO;
+    return -1;
+}
+inline bool single_file(const string &path,const struct stat &st){
+    if(!S_ISREG(st.st_mode))return false;
+    if(st.st_nlink==1)return true;
+    // A zero descriptor count is not proof of exclusivity. Require
+    // an independent positive count for that same, still named inode.
+    struct stat named{};
+    return st.st_nlink==0 && st.st_ino!=0 && ::stat(path.c_str(),&named)==0 &&
+           S_ISREG(named.st_mode) && named.st_nlink==1 &&
+           st.st_dev==named.st_dev && st.st_ino==named.st_ino && st.st_uid==named.st_uid;
+}
+#endif
 inline Kind probe(const string &p,struct stat *out=nullptr){
 #if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
-    const int fd=::open(p.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+    const int fd=open_read(p);
     if(fd<0)return errno==ENOENT ? Kind::missing : Kind::unsafe;
     struct stat st{};
     const bool ok=::fstat(fd,&st)==0;
     if(::close(fd)!=0 || !ok)return Kind::unsafe;
     if(out)*out=st;
     if(S_ISDIR(st.st_mode))return Kind::directory;
-    if(S_ISREG(st.st_mode)&&st.st_nlink==1)return Kind::regular;
+    if(single_file(p,st))return Kind::regular;
 #else
     (void)p;(void)out;
 #endif
@@ -73,12 +100,12 @@ inline bool layout(const string &base){
     return parent(base+"/cache") && parent(p) && parent(p+"/saved") &&
            parent(p+"/trials") && parent(p+"/legacy",0700);
 }
-inline bool old_shape(const string &dir){
+inline bool old_shape(const string &dir,bool partial=false){
     std::vector<string> list;
     struct stat root{};
     if(probe(dir,&root)!=Kind::directory ||
        ((root.st_mode&07777)!=0700 && (root.st_mode&07777)!=0710 && (root.st_mode&07777)!=0711) ||
-       !names(dir,list,3)||list.size()!=3)return false;
+       !names(dir,list,3)||(!partial && list.size()!=3))return false;
     for(const auto &k:list){
         if(k!="kv"&&k!="sys"&&k!="slots")return false;
         struct stat leaf{};
@@ -91,34 +118,57 @@ inline bool old_shape(const string &dir){
 // Before allowing FTP metadata queries, seal the payloads through owned fds.
 // A foreign file, link or unexpected object leaves the directory private.
 inline bool cache_file(const string &name,bool sys);
-inline bool seal_payloads(const string &dir,const struct stat &owner) {
+inline bool seal_payloads(const string &dir,const struct stat &owner,
+                          unsigned part,void (*report)(unsigned,const char *,int)) {
 #if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+    const auto fail=[&](const char *why,int code=0){report(part,why,code);return false;};
     std::vector<string> entries;
-    if(!names(dir,entries,4096))return false;
+    if(!names(dir,entries,4096))return fail("payload_list",errno);
+    const bool slots=dir.size()>=6 && dir.compare(dir.size()-6,6,"/slots")==0;
     for(const auto &name:entries){
-        const bool slots=dir.size()>=6 && dir.compare(dir.size()-6,6,"/slots")==0;
         if(slots){
             if(name.size()!=41 || (name.compare(0,5,"a244-") && name.compare(0,5,"qw13-")) ||
-               !hex(name.substr(5,32),32) || name.substr(37)!=".bin")return false;
-        }else if(!cache_file(name,false))return false;
+               !hex(name.substr(5,32),32) || name.substr(37)!=".bin")return fail("slot_name");
+        }else if(!cache_file(name,false))return fail("cache_name");
         const auto path=dir+"/"+name;
-        const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
-        if(fd<0)return false;
+        const int fd=open_read(path);
+        if(fd<0)return fail("payload_open",errno);
+        const auto stop=[&](const char *why,int code=0){
+            ::close(fd);
+            return fail(why,code);
+        };
         struct stat st{};
-        bool ok=::fstat(fd,&st)==0 && S_ISREG(st.st_mode) && st.st_nlink==1 &&
-                st.st_uid==owner.st_uid && (st.st_mode&07600)==0600;
-        if(ok && (st.st_mode&07777)!=0600)
-            ok=::fchmod(fd,0600)==0 && ::fstat(fd,&st)==0 && (st.st_mode&07777)==0600;
-        if(::close(fd)!=0||!ok)return false;
+        if(::fstat(fd,&st)!=0)return stop("payload_stat",errno);
+        if(!S_ISREG(st.st_mode))return stop("payload_type");
+        if(!single_file(path,st))return stop(st.st_nlink?"payload_links":"payload_link_unknown");
+        if(st.st_uid!=owner.st_uid)return stop("payload_owner");
+        if((st.st_mode&07600)!=0600)return stop("payload_mode");
+        if((st.st_mode&07777)!=0600){
+            if(::fchmod(fd,0600)!=0)return stop("payload_seal",errno);
+            if(::fstat(fd,&st)!=0)return stop("payload_restat",errno);
+            if((st.st_mode&07777)!=0600)return stop("payload_unsealed");
+        }
+        if(::close(fd)!=0)return fail("payload_close",errno);
     }
     return true;
 #else
-    (void)dir;(void)owner;
+    (void)dir;(void)owner;(void)part;(void)report;
     return false;
 #endif
 }
+// An interrupted mkdir can leave any subset of the three directories.
+// Only move the directory as a unit. Unknown children still block migration.
 inline bool move_profile(const string &src,const string &dst){
-    if(!old_shape(src)||probe(dst)!=Kind::missing)return false;
+    if(probe(dst)!=Kind::missing)return false;
+    if(!old_shape(src)){
+        // A partial profile has weaker structural evidence. Require the
+        // same owner as the destination parent before moving it intact.
+        struct stat old{},parent_dir{};
+        const auto slash=dst.rfind('/');
+        if(slash==string::npos || probe(src,&old)!=Kind::directory ||
+           probe(dst.substr(0,slash),&parent_dir)!=Kind::directory ||
+           old.st_uid!=parent_dir.st_uid || !old_shape(src,true))return false;
+    }
     // A profile is moved as a unit. A stopped boot can resume from either name.
     return std::rename(src.c_str(),dst.c_str())==0 && probe(dst)==Kind::directory;
 }

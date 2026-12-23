@@ -64,6 +64,10 @@ def cache_writer(s):
     # Channel, make_unique, cast and both destruction paths use the same type.
     if s.count('ps5lm::FtpWriter')!=5:raise ValueError('check cache writer ownership')
     s='#include "cache-writer244.hpp"\n'+s.replace('ps5lm::FtpWriter','storage244::CacheWriter')
+    # Avoid connecting to ftpsrv on every new checkpoint after a confirmed
+    # incompatibility. The original title route still owns non-profile paths.
+    a='bool requires_title_posix_write(const char * path) {'
+    s=lt.sub(s,a,a+'\n    if (storage244::CacheWriter::bypass(path)) return true;')
     a='if (ch.ftp.begin(path, 0, error)) {'
     s=lt.sub(s,a,'''if (!ch.ftp.prepare(path)) {
                 ps5lm::log_line("cache244 route=title channel=%d reason=staging_unavailable\\n",channel);

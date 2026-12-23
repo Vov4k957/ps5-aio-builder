@@ -241,7 +241,7 @@ inline bool module_dir244(const std::string &path, bool fresh, unsigned part, Di
     if(mode!=want){
         const bool previous=part==0 ? mode==0710 : mode==0770;
         if(!previous && ((mode&0700)!=0700 || (mode&~want)!=0))return fail("unexpected_mode",0);
-        if(want==0755 && !storage244::seal_payloads(path,st)){
+        if(want==0755 && !storage244::seal_payloads(path,st,part,report)){
             report(part,"kept_private",0);
             // A previously interrupted save must not block local startup.
             if(::fchmod(fd,0700)!=0)return fail("private_payload",errno);

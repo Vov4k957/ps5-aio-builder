@@ -8,6 +8,55 @@ def header(s):
                '''struct server_task_result_slot_save_load : server_task_result {
     json image244;''')
 
+def slot_metadata(s):
+    # Read-only comparison for a receipt already held by Link. Do not return
+    # filenames, contents, directory entries or the size of an unknown image.
+    a='        if (action == "save") {\n            return handle_slots_save(req, id_slot);'
+    s=sub(s,a,"""        if (action == "verify244") {
+            const auto matches244 = [&]() -> bool {
+#if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+                if (id_slot != 0 || id_slot_str != "0" || !ltrial::trial.test ||
+                    ltrial::trial.root.empty() || !params.slot_park_path.empty() ||
+                    params.slot_save_path != ltrial::trial.root + "/slots/" || req.body.size() > 256)
+                    return false;
+                const auto body = json::parse(req.body,nullptr,false);
+                if (!body.is_object() || body.size()!=2 || !body.contains("filename") ||
+                    !body.at("filename").is_string() || !body.contains("bytes") ||
+                    !body.at("bytes").is_number_unsigned())return false;
+                const auto name = body.at("filename").get<std::string>();
+                const auto expected = body.at("bytes").get<uint64_t>();
+                if (name.size()!=41 || name.compare(0,5,"a244-")!=0 || name.substr(37)!=".bin" ||
+                    name.find_first_not_of("0123456789abcdef",5)!=37 || !expected)return false;
+                const auto dir = ltrial::trial.root + "/slots";
+                const auto path = dir + "/" + name;
+                const int d = ::open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+                if (d<0)return false;
+                struct stat owner{},file{},named{};
+                const bool controlled = ::fstat(d,&owner)==0 && S_ISDIR(owner.st_mode) &&
+                    ((owner.st_mode&07777)==0700 || (owner.st_mode&07777)==0755);
+                if (::close(d)!=0 || !controlled || ::stat(path.c_str(),&named)!=0 ||
+                    !S_ISREG(named.st_mode) || named.st_uid!=owner.st_uid ||
+                    (named.st_mode&07777)!=0600 || named.st_nlink>1)return false;
+                const int f = ::open(path.c_str(),O_RDONLY|O_NOFOLLOW);
+                if (f<0)return false;
+                // Metadata only. No reading payloads, chmod, rename or removal.
+                const bool match = ::fstat(f,&file)==0 && S_ISREG(file.st_mode) &&
+                    file.st_uid==owner.st_uid && (file.st_mode&07777)==0600 &&
+                    file.st_dev==named.st_dev && file.st_ino==named.st_ino &&
+                    file.st_nlink<=1 && file.st_size>0 && file.st_size==named.st_size &&
+                    static_cast<uint64_t>(file.st_size)==expected;
+                return ::close(f)==0 && match;
+#else
+                return false;
+#endif
+            };
+            res->ok(json{{"verified244",matches244()}});
+            return res;
+        }
+"""+a)
+    return '#include <sys/stat.h>\n#include <fcntl.h>\n#include <unistd.h>\n'+s
+
+
 def images(s):
     # Keep the on-disk format. Count only materialized entries, not the source list.
     a='bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written)'
@@ -201,4 +250,4 @@ def provenance(s):
             int(optional15 && !pinned && !sys_boundary && !prompt_pin14));''')
 
 def server(s):
-    return provenance(idle(images(s)))
+    return slot_metadata(provenance(idle(images(s))))

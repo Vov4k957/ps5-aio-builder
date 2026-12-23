@@ -2,6 +2,8 @@
 #pragma once
 #include "ftp_writer.hpp"
 #include "storage244.hpp"
+#include "log.hpp"
+#include <atomic>
 #include <cstdint>
 
 // A separate uid performs the fast writes on PS5. Do not give that uid
@@ -34,7 +36,12 @@ inline int title_route(const char *path){
     if (!module_part(dest)) return 0;
     const int fd=::open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
     if (fd<0) return 0;
-    if (::close(fd)==0) return -1;
+    struct stat st{};
+    const bool safe=::fstat(fd,&st)==0 && S_ISREG(st.st_mode) &&
+                    (st.st_mode&07777)==0600 && st.st_size==0 && st.st_nlink<=1;
+    // O_EXCL proves this empty inode is ours. No other writer can add
+    // directory entries here. This route never grants FTP write access.
+    if (::close(fd)==0 && safe) return -1;
     ::unlink(path);
     return 0;
 }
@@ -60,6 +67,18 @@ class CacheWriter final : public ps5lm::FtpWriter {
     string staging,part;
     int fd=-1;
     uint64_t sent=0;
+    // Shared by system, idle and checkpoint writers, for this title process
+    // only. An in-flight write must still pass its own complete validation.
+    static std::atomic<bool> &title_only(){
+        static std::atomic<bool> disabled{false};
+        return disabled;
+    }
+    bool unavailable(const char *stage,int code=0){
+        if(!title_only().exchange(true))
+            ps5lm::log_line("cache244 route=title stage=%s errno=%d transferred=%llu\n",
+                stage,code,static_cast<unsigned long long>(sent));
+        return false;
+    }
 
     void discard() {
         if (fd>=0) {
@@ -75,19 +94,38 @@ class CacheWriter final : public ps5lm::FtpWriter {
         part.clear();
         sent=0;
     }
-    bool publish() {
 #if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+    bool verify_part(bool complete){
         struct stat held{},named{};
-        if (::fchmod(fd,0600)!=0 || ::fstat(fd,&held)!=0 ||
-            !S_ISREG(held.st_mode) || (held.st_mode&07777)!=0600 ||
-            held.st_nlink!=1 || held.st_size<=0 || uint64_t(held.st_size)!=sent ||
-            probe(staging,&named)!=Kind::regular ||
-            held.st_dev!=named.st_dev || held.st_ino!=named.st_ino) return false;
-        const auto before=probe(part);
-        if (before!=Kind::missing && before!=Kind::regular) return false;
+        if(::fstat(fd,&held)!=0)return unavailable("stat",errno);
+        if(!S_ISREG(held.st_mode))return unavailable("type");
+        if((held.st_mode&07777)!=0600)return unavailable("mode");
+        if(!single_file(staging,held))
+            return unavailable(held.st_nlink?"links":"link_unknown");
+        if(held.st_size<0 || uint64_t(held.st_size)!=sent || (complete && !sent))
+            return unavailable("size");
+        if(probe(staging,&named)!=Kind::regular)return unavailable("reopen");
+        if(held.st_dev!=named.st_dev || held.st_ino!=named.st_ino ||
+           held.st_uid!=named.st_uid || held.st_size!=named.st_size ||
+           (named.st_mode&07777)!=0600)return unavailable("identity");
+        return true;
+    }
+#endif
+    bool publish(){
+#if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+        if(::fchmod(fd,0600)!=0)return unavailable("seal",errno);
+        if(!verify_part(true))return false;
+        // Failed validation must never turn into an overwrite of another
+        // writer's partial file, including stale files after an interruption.
+        if(probe(part)!=Kind::missing){
+            ps5lm::log_line("cache244 route=blocked stage=occupied\n");
+            return false;
+        }
         const int finished=fd;
         fd=-1;
-        if (::close(finished)==0 && ::rename(staging.c_str(),part.c_str())==0) return true;
+        if(::close(finished)!=0)unavailable("close",errno);
+        else if(::rename(staging.c_str(),part.c_str())==0)return true;
+        else unavailable("rename",errno);
         ::unlink(staging.c_str());
         return false;
 #else
@@ -96,6 +134,11 @@ class CacheWriter final : public ps5lm::FtpWriter {
     }
 public:
     using Base::Base;
+    static bool bypass(const char *path){
+        if(!path || !title_only().load())return false;
+        const string prefix="/data/PS5LM/cache/profiles/";
+        return string(path).compare(0,prefix.size(),prefix)==0;
+    }
     ~CacheWriter(){discard();}
     // The caller may choose the existing POSIX route only BEFORE begin.
     bool prepare(const char *path) {
@@ -104,14 +147,23 @@ public:
         if (dest.compare(0,sizeof("/data/PS5LM/cache/profiles/")-1,"/data/PS5LM/cache/profiles/")!=0)
             return true;
 #if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
-        if (!module_part(dest)) return false;
+        if (!module_part(dest) || title_only().load()) return false;
         staging=transfer_name();
-        if (staging.empty() || !parent("/data/PS5LM/cache/profiles/transfer",0711)) return false;
+        if (staging.empty())return unavailable("random");
+        if (!parent("/data/PS5LM/cache/profiles/transfer",0711))return unavailable("directory");
         fd=::open(staging.c_str(),O_CREAT|O_EXCL|O_NOFOLLOW|O_RDWR,0600);
-        if (fd<0) return false;
+        if (fd<0)return unavailable("create",errno);
+        // Inspect the empty inode before sending any payload. An incompatible
+        // filesystem can use the title's exclusive route on the very first write.
+        if (!verify_part(false)){discard();return false;}
+        if (probe(dest)!=Kind::missing){
+            ps5lm::log_line("cache244 route=blocked stage=destination\n");
+            discard();
+            return false;
+        }
         // The directory is not listable. This random, short-lived name is
         // sent only on loopback. The writer can neither read nor replace it.
-        if (::fchmod(fd,0622)!=0) {discard();return false;}
+        if (::fchmod(fd,0622)!=0) {unavailable("grant",errno);discard();return false;}
         part=dest;
         return true;
 #else
