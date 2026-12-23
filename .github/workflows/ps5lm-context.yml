@@ -40,7 +40,7 @@ jobs:
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
       - name: Fetch CI helpers
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: .github/ci
@@ -49,8 +49,9 @@ jobs:
         shell: bash
         run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
       - name: Restore Debian and cross-build prerequisites
+        id: image_cache
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ${{ runner.temp }}/ps5lm-image
           key: ps5lm-image-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-${{ hashFiles('.github/ci/fast/Dockerfile') }}
@@ -58,9 +59,15 @@ jobs:
         id: image
         shell: bash
         run: bash .github/ci/fast/image.sh
+      - name: Save verified toolchain before source preparation
+        if: github.ref == 'refs/heads/ci/ps5lm-fast' && env.PS5LM_COLD != 'true' && steps.image.outputs.exported == 'true' && steps.image_cache.outputs.cache-hit != 'true' && steps.image_cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/ps5lm-image
+          key: ${{ steps.image_cache.outputs.cache-primary-key }}
       - name: Restore pinned downloads
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .ci-cache/downloads
           key: ps5lm-downloads-v1-${{ hashFiles('.github/ci/fast/pins.sh', '.github/ci/fast/sources.sh', '.github/ci/fast/native.py') }}
@@ -70,6 +77,9 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/ci/fast/sources.sh"
           git apply "$GITHUB_WORKSPACE/.github/ci/fast/title-only.patch"
+          if [[ $PS5LM_COLD != true ]]; then
+              python3 "$GITHUB_WORKSPACE/.github/ci/fast/series.py" install
+          fi
       - name: Apply dashboard fix and pin original browser assets
         working-directory: ps5lm
         run: |
@@ -768,6 +778,10 @@ jobs:
       - name: Prepare isolated V24.4-A experiments on the V24.3 source tree
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/v244/prepare.sh"
+      - name: Compare patches with a clean replay in the original order
+        if: env.PS5LM_COLD != 'true'
+        working-directory: ps5lm
+        run: python3 "$GITHUB_WORKSPACE/.github/ci/fast/series.py" verify "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
       - name: Select final title for the archive
         shell: bash
         run: echo "PS5LM_VARIANT=${PS5LM_VARIANT/V24.3/V24.4-A}" >> "$GITHUB_ENV"
@@ -775,34 +789,57 @@ jobs:
         id: toolchain
         shell: bash
         run: |
-          abi=$(docker exec ps5lm-build bash -eo pipefail -c 'bash "$GITHUB_WORKSPACE/.github/ci/fast-build.sh" key scripts/test-native-build.sh')
-          [[ $abi =~ ^[0-9a-f]{64}$ ]]
+          keys=$(docker exec ps5lm-build bash -eo pipefail -c 'bash "$GITHUB_WORKSPACE/.github/ci/fast/driver-key.sh"')
+          [[ $keys =~ ^[0-9a-f]{64}[[:space:]][0-9a-f]{64}[[:space:]][0-9a-f]{64}$ ]]
+          read -r abi legacy helpers <<< "$keys"
           echo "abi=$abi" >> "$GITHUB_OUTPUT"
+          # One-way migration only for the exact previous recipe and image.
+          if [[ $helpers == 7a55e45bfb548547238a5f20a08947e6f92481893c18fe3eb5fb3c6151bbe16c && $BUILD_JOBS == 4 &&
+                $legacy == 4d4a57966983fde5d73b3670c8e9de7922dd9a805be364c3101c064ae1957e48 &&
+                "${{ steps.image.outputs.abi }}" == 57f68924315f197bee24e3d9c5ba2b0c959549b362ac36649af4b281335aedd3 ]]; then
+            echo "previous_radv=ps5lm-radv-v1-${{ runner.arch }}-$legacy" >> "$GITHUB_OUTPUT"
+            echo "previous_objects=ps5lm-ccache-v1-${{ runner.arch }}-$legacy-" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore compiled RADV and Vulkan headers
+        id: radv_cache
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .ci-cache/radv
-          key: ps5lm-radv-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}
+          key: ps5lm-radv-v2-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}
+          restore-keys: ${{ steps.toolchain.outputs.previous_radv }}
+
+      - name: Prepare SDK and verify or compile RADV
+        if: env.PS5LM_COLD != 'true'
+        working-directory: ps5lm
+        run: bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh" driver
+
+      - name: Save verified RADV before compiling the title
+        if: github.ref == 'refs/heads/ci/ps5lm-fast' && env.PS5LM_COLD != 'true' && steps.radv_cache.outputs.cache-hit != 'true' && steps.radv_cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .ci-cache/radv
+          key: ${{ steps.radv_cache.outputs.cache-primary-key }}
 
       - name: Restore C and C++ compiler cache
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .ci-cache/objects
-          key: ps5lm-ccache-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-${{ github.sha }}
+          key: ps5lm-ccache-v2-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-${{ github.sha }}
           restore-keys: |
-            ps5lm-ccache-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-
+            ps5lm-ccache-v2-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-
+            ${{ steps.toolchain.outputs.previous_objects }}
 
       - name: Restore Vulkan shader generation cache
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .ci-cache/shaders
-          key: ps5lm-shaders-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-${{ hashFiles('ps5lm/third_party/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/**', '.github/ci/fast/shader.py', '.github/ci/fast/0133-ci.patch') }}
+          key: ps5lm-shaders-v2-${{ runner.arch }}-${{ steps.image.outputs.abi }}-${{ hashFiles('ps5lm/third_party/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/**', '.github/ci/fast/shader.py', '.github/ci/fast/0133-ci.patch') }}
           restore-keys: |
-            ps5lm-shaders-v1-${{ runner.arch }}-${{ steps.image.outputs.abi }}-
+            ps5lm-shaders-v2-${{ runner.arch }}-${{ steps.image.outputs.abi }}-
 
       - name: Prepare optional CLion capture
         id: ide_prepare
@@ -812,7 +849,7 @@ jobs:
         env:
           IMAGE_ABI: ${{ steps.image.outputs.abi }}
         run: bash .github/ci/clion/prepare.sh
-      - name: Build patched RADV and title, inspect ELF and FSELF
+      - name: Build title and inspect ELF and FSELF (cold mode includes RADV)
         working-directory: ps5lm
         shell: bash ../.github/ci/fast/exec.sh {0} native
         run: |
@@ -821,7 +858,7 @@ jobs:
             export PS5IDE_CCACHE="$real" CMAKE_EXPORT_COMPILE_COMMANDS=ON
             export PATH="$ide/bin:$PATH"
           fi
-          bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh"
+          bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh" title
       - name: Verify and archive title with empty models directory
         shell: bash ../.github/ci/fast/exec.sh {0} native
         working-directory: ps5lm
@@ -849,8 +886,9 @@ jobs:
           sha256sum PS5LM-Link-interface.zip
           cp PS5LM-Link-interface.zip ps5lm/
       - name: Upload compiled title and build report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          compression-level: 0
           name: PS5LM-PPSA99575-${{ env.PS5LM_VARIANT }}
           path: |
             ps5lm/PS5LM-${{ env.PS5LM_VARIANT }}.zip
@@ -869,7 +907,7 @@ jobs:
         id: ide_upload
         if: steps.ide_seal.outcome == 'success'
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: PS5LM-CLion-${{ github.run_id }}-${{ github.run_attempt }}
           path: PS5LM-CLion.sealed

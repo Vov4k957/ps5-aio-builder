@@ -1,11 +1,11 @@
-"""Cache the generator's C++ and dependency file together. Always let CMake
-regenerate the common header. The first SPIR-V variant's depfile alone is
-not enough to describe all variants, so hash the whole shader source tree.
+"""Cache a shader and its depfile together. Keep every shared input for
+all variants, even if the first SPIR-V depfile mentions only some of them.
 """
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,14 +16,40 @@ def digest(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-def tree(directory):
-    files = []
+def tree(src):
+    directory = src.parent
+    files = {}
+    siblings = []
+    per_source = src.suffix == '.comp' and src.is_file()
     for path in sorted(directory.rglob('*')):
         if path.is_symlink():
             raise ValueError('unexpected symlink in Vulkan sources')
-        if path.is_file():
-            files.append((str(path.relative_to(directory)), digest(path)))
-    return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+        if not path.is_file():
+            continue
+        name = path.relative_to(directory).as_posix()
+        if path != src and path.suffix == '.comp':
+            siblings.append(name)
+            continue
+        # The pinned generator compiles one --source per invocation. Keep
+        # *all* shared inputs, including includes under inactive #if branches.
+        # Only omit sibling .comp contents if every possible include is a
+        # simple in-tree shared file. Otherwise keep the full directory hash.
+        if path == src or path.suffix == '.glsl':
+            data = path.read_bytes()
+            files[name] = hashlib.sha256(data).hexdigest()
+            data = data.replace(b'\\\r\n', b'').replace(b'\\\n', b'')
+            for line in data.splitlines():
+                if b'#' not in line or b'include' not in line:
+                    continue
+                match = re.fullmatch(rb'\s*#\s*include\s+"([\w.-]+\.glsl)"\s*(?://.*)?', line)
+                if not match or not (path.parent / os.fsdecode(match[1])).is_file():
+                    per_source = False
+                    break
+        else:
+            files[name] = digest(path)
+    for name in siblings:
+        files[name] = None if per_source else digest(directory / name)
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
 def atomic(path, data):
@@ -49,7 +75,7 @@ def generate(argv, cache, toolchain):
     # generator binary includes its build flags and detected extensions.
     try:
         identity = [toolchain, digest(__file__), digest(argv[0]), digest(arg('--glslc')),
-                    tree(src.parent), os.getcwd(), argv]
+                    tree(src), os.getcwd(), argv]
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         entry = cache/src.name
         def signature(cpp, deps):
