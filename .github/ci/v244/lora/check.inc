@@ -3,6 +3,7 @@
 #include "storage244.hpp"
 #include "gguf.h"
 #include <memory>
+#include <chrono>
 #include <cstring>
 #include <cerrno>
 #include <fstream>
@@ -26,6 +27,12 @@ inline std::string hash(const std::string &value){
 struct Inventory {
     std::string seal,cache;
     bool full_scan=false;
+    unsigned long long scan_bytes=0, read_us=0, hash_us=0;
+    unsigned reused=0, hashed=0;
+    static unsigned long long now_us(){
+        using namespace std::chrono;
+        return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+    }
     std::map<std::string,std::string> before,after;
     void begin(const std::string &dir,const std::string &root,bool full){
         full_scan=full;
@@ -56,17 +63,26 @@ struct Inventory {
            std::fread(samples.data()+n,1,n,f.get())!=n||std::fseek(f.get(),0,SEEK_SET))return {};
         const auto key=hash(seal+":"+std::to_string(st.st_size)+":"+std::to_string(st.st_mtime)+":"+
                             hash(path)+hash(samples));
-        if(auto it=before.find(key);it!=before.end())return after[key]=it->second;
+        if(auto it=before.find(key);it!=before.end()){
+            ++reused;
+            return after[key]=it->second;
+        }
         sha256_t h;sha256_init(&h);
         std::vector<unsigned char> block(1<<20);
         uint64_t left=st.st_size;
         while(left){
             const size_t want=std::min<uint64_t>(left,block.size());
+            const auto start=now_us();
             if(std::fread(block.data(),1,want,f.get())!=want)return {};
+            const auto loaded=now_us();
             sha256_update(&h,block.data(),want);
+            hash_us+=now_us()-loaded;
+            read_us+=loaded-start;
+            scan_bytes+=want;
             left-=want;
         }
         if(std::fgetc(f.get())!=EOF||std::ferror(f.get()))return {};
+        ++hashed;
         return after[key]=finish(h);
     }
     void add(const std::string &path,const ps5lm::ModelInfo &info,bool draft){
@@ -190,13 +206,12 @@ struct Inventory {
     }
 };
 inline Inventory inventory;
-// The app and ftpsrv have different owners but share the console group.
-// Only the app can list or replace entries in the profile root. The writer
-// needs to enter it and to create/rename files in the three leaf directories.
-// Only change a directory we just made or safely reopened, never an ancestor.
+// An FTP listing's gid is not proof of process group membership.
+// Only the title writes directory entries. SSD13 lists sizes in kv/slots.
+// sys and the archived profiles do not need FTP access at all.
 using DirLog244 = void (*)(unsigned, const char *, int);
 inline bool module_dir244(const std::string &path, bool fresh, unsigned part, DirLog244 report){
-    const mode_t want=part==0 ? 0710 : 0770;
+    const mode_t want=part==0 ? 0711 : part==2 ? 0700 : 0755;
     struct stat st{};
     report(part,"mkdir",0);
     if(::mkdir(path.c_str(),want)==0){
@@ -224,7 +239,14 @@ inline bool module_dir244(const std::string &path, bool fresh, unsigned part, Di
     if(!S_ISDIR(st.st_mode))return fail("not_directory",0);
     const mode_t mode=st.st_mode&07777;
     if(mode!=want){
-        if((mode&0700)!=0700 || (mode&~want)!=0)return fail("unexpected_mode",0);
+        const bool previous=part==0 ? mode==0710 : mode==0770;
+        if(!previous && ((mode&0700)!=0700 || (mode&~want)!=0))return fail("unexpected_mode",0);
+        if(want==0755 && !storage244::seal_payloads(path,st)){
+            report(part,"kept_private",0);
+            // A previously interrupted save must not block local startup.
+            if(::fchmod(fd,0700)!=0)return fail("private_payload",errno);
+            return ::close(fd)==0;
+        }
         if(::fchmod(fd,want)!=0)return fail("share_failed",errno);
         if(::fstat(fd,&st)!=0)return fail("verify_failed",errno);
         if((st.st_mode&07777)!=want)return fail("mode_mismatch",0);

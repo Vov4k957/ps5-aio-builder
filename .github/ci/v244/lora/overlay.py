@@ -26,8 +26,11 @@ def package(s):
 def app(s):
     # Keep Link's live log contract. Only a rotated generation moves.
     a='const bool saved_llama = profile11::keep_previous_log(g_files.llama_log);'
-    s=sub(s,a,a+'''
+    s=sub(s,a,'''const auto entered244=ps5lm13::us();
+    '''+a+'''
     if(data_root()=="/data/PS5LM")storage244::logs(data_root());''')
+    a='log_sink_flush(1000);\n                const char *args15[]='
+    s=sub(s,a,'ps5lm::log_line("start244 restart_us=%llu\\n",ps5lm13::us());\n                '+a)
     a='sceSystemServiceLoadExec("/app0/eboot.bin",apply15 ? args15 : nullptr);'
     s=sub(s,a,'''const auto leaving244=linkSettings.active() && profile.temporary15 ?
                     storage244::leaving(data_root(),ltrial::trial.root,
@@ -37,6 +40,9 @@ def app(s):
                 if(!leaving244.empty())::rmdir(leaving244.c_str());''')
     a='linkSettings.confirmed(profile,ps5lm13::us());'
     s=sub(s,a,a+'''
+                const auto ready244=ps5lm13::us();
+                ps5lm::log_line("start244 ready_us=%llu post_scan_us=%llu temporary=%d\\n",
+                    ready244-entered244,ready244-scanned244,int(profile.temporary15));
                 if(linkSettings.ready && !linkSettings.active() && !profile.temporary15 &&
                    profile.active==profile.confirmed && profile.active244==profile.confirmed244 &&
                    profile.live_ui24==profile.saved_ui24){
@@ -47,10 +53,16 @@ def app(s):
                 }''')
     start='    auto initial18=package10::discover(sandbox_path("/app0/models"));'
     s=sub(s,start,'')
-    s=sub(s,'    profile11::Profile profile;','''    ltrial::inventory.begin(sandbox_path("/app0/models"),data_root(),profile11::full_read244(data_root()));
+    s=sub(s,'    profile11::Profile profile;','''    const auto scanning244=ps5lm13::us();
+    ltrial::inventory.begin(sandbox_path("/app0/models"),data_root(),profile11::full_read244(data_root()));
 '''+start+'''
     if(ltrial::inventory.overflow)notify("PS5LM · В PKG больше 256 дополнительных модулей");
     ltrial::inventory.complete(initial18.error.empty()&&initial18.model.arch=="qwen4exp"&&initial18.model.n_embd==2048);
+    const auto scanned244=ps5lm13::us();
+    const auto &timing244=ltrial::inventory;
+    ps5lm::log_line("start244 entry_us=%llu before_scan_us=%llu scan_us=%llu full_reads=%u reused=%u bytes=%llu read_us=%llu sha_us=%llu\\n",
+        entered244,scanning244-entered244,scanned244-scanning244,timing244.hashed,timing244.reused,
+        timing244.scan_bytes,timing244.read_us,timing244.hash_us);
     profile11::Profile profile;''')
     s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
                      data_root(),linkSettings.active()?linkSettings.owner+"-"+linkSettings.run:std::string{},

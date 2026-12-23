@@ -2,6 +2,14 @@
 from lora.overlay import sub
 
 def ssd(s):
+    s='#include <fcntl.h>\n#include <unistd.h>\n'+s
+    s=sub(s,'~SlotWrite() { std::remove(temp.c_str()); }','''mutable bool remove244=true;
+    bool reserve244() const {
+        const int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+        if(fd<0){remove244=false;return false;}
+        return ::close(fd)==0;
+    }
+    ~SlotWrite() { if(remove244)std::remove(temp.c_str()); }''')
     s=sub(s,'std::atomic<int> state{0};','bool retain244=false;\n    std::atomic<int> state{0};')
     s=sub(s,'if (meter) {','if (meter && !retain244) {')
     a='int64_t closest=INT64_MAX;'

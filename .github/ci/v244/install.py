@@ -55,6 +55,30 @@ def engine_patch(root):
         emit(f,'',inc.read_text())
     return ''.join(patch)
 
+def cache_writer(s):
+    # Channel, make_unique, cast and both destruction paths use the same type.
+    if s.count('ps5lm::FtpWriter')!=5:raise ValueError('check cache writer ownership')
+    s='#include "cache-writer244.hpp"\n'+s.replace('ps5lm::FtpWriter','storage244::CacheWriter')
+    a='if (ch.ftp.begin(path, 0, error)) {'
+    s=lt.sub(s,a,'''if (!ch.ftp.prepare(path)) {
+                ps5lm::log_line("cache244 route=title channel=%d reason=staging_unavailable\\n",channel);
+                std::lock_guard<std::mutex> lock(ch.mu);
+                ch.finish_call_locked(false,ftp_connected);
+                return -1;
+            }
+            '''+a)
+    a='if (!ftp->begin(path,0,error)) return 0;'
+    s=lt.sub(s,a,'''if (!ftp->prepare(path)) {
+                ps5lm::log_line("cache244 route=title checkpoint=1 reason=staging_unavailable\\n");
+                return -1;
+            }
+            '''+a)
+    a='const bool acknowledged = done->end(error);'
+    s=lt.sub(s,a,'if (op==3) done->cancel_part();\n        '+a)
+
+    if s.count('return -1;')!=7:raise ValueError('review native cache fallback')
+    return s.replace('return -1;', 'return storage244::title_route(path);')
+
 def apply_app(root):
     app=root/'ps5/app'
     h=(app/'profile11.hpp').read_text()
@@ -73,6 +97,8 @@ def apply_app(root):
          'dashboard.cpp':lt.dashboard((app/'dashboard.cpp').read_text()),
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
          'storage244.hpp':(here/'storage244.hpp').read_text(),
+         'cache-writer244.hpp':(here/'cache-writer244.hpp').read_text(),
+         'prompt_cache_writer.cpp':cache_writer((app/'prompt_cache_writer.cpp').read_text()),
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
     data=json.loads((app/'sce_sys/param.json').read_text())
     title=data['localizedParameters']['en-US']

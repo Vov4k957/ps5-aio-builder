@@ -183,6 +183,13 @@ def slot(s):
     erase=after(erase,'slot->prompt_clear();','''                    slot->view17 = {};
                     slot->task_prev.reset();''')
     s=s[:i]+restore+erase+s[k:]
+    # Reserve the actual temporary slot file privately before llama.cpp opens it.
+    # A failed exclusive open must not remove an existing part.
+    a='const ps5lm_ssd::SlotWrite staged11(filepath);'
+    s=after(s,a,'''                    if(ltrial::trial.test && !staged11.reserve244()) {
+                        send_error(task,"Unable to reserve private slot file",ERROR_TYPE_SERVER);
+                        break;
+                    }''')
     for op,stem in [('save','nwrite'),('restore','nread')]:
         a='res->n_bytes  = '+stem+' + '+stem+'_ckpt + '+stem+'_dft;'
         s=after(s,a,'''                    ps5lm13::log("slot244 op='''+op+''' tokens=%zu bytes=%zu points=%zu draft_B=%zu",

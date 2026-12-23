@@ -9,7 +9,7 @@
 #include <unistd.h>
 #include <vector>
 
-// Called from the title only, before binding a module or at confirmed Ready.
+// Called from the title during profile setup, cache writes and confirmed Ready.
 // No file copy, recursive delete, FTP command or lstat on the launch path.
 namespace storage244 {
 using std::string;
@@ -32,7 +32,7 @@ inline Kind probe(const string &p,struct stat *out=nullptr){
 #endif
     return Kind::unsafe;
 }
-inline bool parent(const string &p,mode_t mode=0750){
+inline bool parent(const string &p,mode_t mode=0711){
     const bool fresh=::mkdir(p.c_str(),mode)==0;
     if(!fresh && errno!=EEXIST)return false;
 #if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
@@ -41,8 +41,11 @@ inline bool parent(const string &p,mode_t mode=0750){
     struct stat st{};
     bool ok=::fstat(fd,&st)==0 && S_ISDIR(st.st_mode) &&
             !(st.st_mode&0022) && (st.st_mode&0700)==0700;
-    if(ok && fresh && (st.st_mode&0777)!=mode)
-        ok=::fchmod(fd,mode)==0 && ::fstat(fd,&st)==0 && (st.st_mode&0777)==mode;
+    if(ok && fresh && (st.st_mode&07777)!=mode)
+        ok=::fchmod(fd,mode)==0 && ::fstat(fd,&st)==0;
+    if(ok)ok=(st.st_mode&mode)==mode && !(st.st_mode&07000);
+    if(mode==0700 || p=="/data/PS5LM/cache/profiles/transfer")
+        ok=ok && (st.st_mode&07777)==mode;
     return ::close(fd)==0 && ok;
 #else
     return false;
@@ -74,15 +77,45 @@ inline bool old_shape(const string &dir){
     std::vector<string> list;
     struct stat root{};
     if(probe(dir,&root)!=Kind::directory ||
-       ((root.st_mode&07777)!=0700 && (root.st_mode&07777)!=0710) ||
+       ((root.st_mode&07777)!=0700 && (root.st_mode&07777)!=0710 && (root.st_mode&07777)!=0711) ||
        !names(dir,list,3)||list.size()!=3)return false;
     for(const auto &k:list){
         if(k!="kv"&&k!="sys"&&k!="slots")return false;
         struct stat leaf{};
         if(probe(dir+"/"+k,&leaf)!=Kind::directory || leaf.st_uid!=root.st_uid ||
-           (leaf.st_mode&0700)!=0700 || (leaf.st_mode&07007)!=0)return false;
+           (leaf.st_mode&0700)!=0700 || (leaf.st_mode&07002)!=0)return false;
     }
     return true;
+}
+// The application created these files in an inaccessible directory on #54.
+// Before allowing FTP metadata queries, seal the payloads through owned fds.
+// A foreign file, link or unexpected object leaves the directory private.
+inline bool cache_file(const string &name,bool sys);
+inline bool seal_payloads(const string &dir,const struct stat &owner) {
+#if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+    std::vector<string> entries;
+    if(!names(dir,entries,4096))return false;
+    for(const auto &name:entries){
+        const bool slots=dir.size()>=6 && dir.compare(dir.size()-6,6,"/slots")==0;
+        if(slots){
+            if(name.size()!=41 || (name.compare(0,5,"a244-") && name.compare(0,5,"qw13-")) ||
+               !hex(name.substr(5,32),32) || name.substr(37)!=".bin")return false;
+        }else if(!cache_file(name,false))return false;
+        const auto path=dir+"/"+name;
+        const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+        if(fd<0)return false;
+        struct stat st{};
+        bool ok=::fstat(fd,&st)==0 && S_ISREG(st.st_mode) && st.st_nlink==1 &&
+                st.st_uid==owner.st_uid && (st.st_mode&07600)==0600;
+        if(ok && (st.st_mode&07777)!=0600)
+            ok=::fchmod(fd,0600)==0 && ::fstat(fd,&st)==0 && (st.st_mode&07777)==0600;
+        if(::close(fd)!=0||!ok)return false;
+    }
+    return true;
+#else
+    (void)dir;(void)owner;
+    return false;
+#endif
 }
 inline bool move_profile(const string &src,const string &dst){
     if(!old_shape(src)||probe(dst)!=Kind::missing)return false;
@@ -123,7 +156,7 @@ inline bool archive_file(const string &from,const string &to,bool rotate){
 // The live log paths remain stable. The existing one-generation policy
 // applies only to rotated diagnostics, never to settings or backups.
 inline void logs(const string &base){
-    if(!parent(base+"/logs"))return;
+    if(!parent(base+"/logs",0755))return;
     for(const string n:{"app.log.previous","llama.log.previous","quant-v22.tsv.previous","importance-v22.bin.previous"})
         archive_file(base+"/"+n,base+"/logs/"+n,true);
 }
@@ -169,7 +202,7 @@ inline bool reap(const string &dir,const string &expected){
     const string marker="return-"+expected;
     std::vector<string> parts,files;
     struct stat owner{},seal{};
-    if(probe(dir,&owner)!=Kind::directory || (owner.st_mode&0777)!=0710 ||
+    if(probe(dir,&owner)!=Kind::directory || (owner.st_mode&07777)!=0711 ||
        probe(dir+"/"+marker,&seal)!=Kind::directory || seal.st_uid!=owner.st_uid ||
        (seal.st_mode&0777)!=0700 || !names(dir,parts,4))return false;
     // Preflight the entire profile before changing anything. Never unlink
@@ -180,7 +213,7 @@ inline bool reap(const string &dir,const string &expected){
         std::vector<string> items;
         struct stat st{};
         if(probe(leaf,&st)!=Kind::directory || st.st_uid!=owner.st_uid ||
-           (st.st_mode&07777)!=(k==marker ? 0700 : 0770) ||
+           (st.st_mode&07777)!=(k==marker||k=="sys" ? 0700 : 0755) ||
            !names(leaf,items,(k==marker||k=="slots")?0:512))return false;
         for(const auto &n:items){
             struct stat file{};
