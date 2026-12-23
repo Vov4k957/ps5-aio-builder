@@ -25,8 +25,17 @@ def measured(t,c):
     times=[timing.get(k) for k in ('prefill_us','first_us','total_us')]
     timed=all(type(x) is int for x in times) and 0<=times[0]<=times[1]<=times[2]
     window=times[2]-times[1] if timed else 0
+    # request_end includes joins before reads and replacements. Per-point
+    # writer_wait rows are attribution only, including across task boundaries.
+    joined=end.get('wait_us')
+    if type(joined) is not int or joined<0:joined=None
+    waits=t.get('writer_wait',[])
+    traced=sum(x['wait_us'] for x in waits if type(x.get('wait_us')) is int and x['wait_us']>=0)
+    residual=joined-traced if joined is not None and joined>=traced else None
     # End-to-end interval after first token, including finalization.
     return dict(consistent=valid and aligned,input=inp,cached=cached,fresh=fresh,output=out,
+                writer_wait_us=joined,writer_traced_us=traced,writer_unattributed_us=residual,
+                coalesced=t.get('coalesce244',[]),read_overlaps=sum(x.get('overlap')==1 for x in waits),
                 timed=timed,timing=timing,after_first_us=window if timed else None,
                 after_first_tps=(out-1)*1e6/window if valid and aligned and window and out>1 else None)
 
@@ -110,7 +119,7 @@ def writer_report(rows,task):
 
 def trace_fields(name,m):
     d={k:int(v) for k,v in re.findall(r'\b(\w+)=(-?\d+)(?= |$)',m)}
-    if name in ('read','disk','boundary','moe','prefix','publish','cache244','restore','capture','idle_failed'):
+    if name in ('read','disk','boundary','moe','prefix','publish','cache244','restore','capture','idle_failed','writer_wait','coalesce244'):
         for k,v in re.findall(r'\b(reason|result|src|phase|save|role|warm)=([a-zA-Z_][a-zA-Z0-9_-]*)(?= |$)',m):d[k]=v
     return d
 

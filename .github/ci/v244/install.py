@@ -1,7 +1,7 @@
 """Apply A after #49 in a disposable runner with the direct Link settings interface."""
 from pathlib import Path
 import difflib,json,os,re,sys
-import engine,paired,reliability
+import engine,paired,reliability,streaming,latency
 from dspine import overlay as ds
 from lora import overlay as lt
 from profile import profile,main,page,modules
@@ -27,10 +27,10 @@ def engine_patch(root):
         'ggml/include/ps5lm-block2.h':[engine.block],
         'ggml/include/ps5lm-block236.h':[engine.phase],
         'tools/server/ps5lm-identity232.hpp':[lt.identity],
-        'tools/server/server-context.cpp':[lt.server,paired.server,engine.server,engine.slot,ds.server,reliability.server],
+        'tools/server/server-context.cpp':[lt.server,paired.server,engine.server,engine.slot,ds.server,reliability.server,streaming.server,streaming.restore,streaming.timing,latency.server],
         'tools/server/server-task.h':[reliability.header],
         'tools/server/ps5lm-view233.hpp':[lt.view],
-        'tools/server/ps5lm-ssd.hpp':[paired.ssd],
+        'tools/server/ps5lm-ssd.hpp':[paired.ssd,streaming.ssd,latency.ssd],
         'tools/server/server-slot-sched.cpp':[paired.scheduler,reliability.scheduler],
         'tools/server/server-slot-sched.h':[reliability.scheduler_header],
     }
@@ -107,7 +107,7 @@ def apply_app(root):
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
          'storage244.hpp':(here/'storage244.hpp').read_text(),
          'cache-writer244.hpp':(here/'cache-writer244.hpp').read_text(),
-         'prompt_cache_writer.cpp':reliability.writer(cache_writer((app/'prompt_cache_writer.cpp').read_text())),
+         'prompt_cache_writer.cpp':latency.writer(reliability.writer(cache_writer((app/'prompt_cache_writer.cpp').read_text()))),
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
     data=json.loads((app/'sce_sys/param.json').read_text())
     title=data['localizedParameters']['en-US']

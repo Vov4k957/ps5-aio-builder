@@ -10,6 +10,21 @@
 // directory write access to the cache or rely on its supplementary groups.
 // Keep every completed payload private. Only the title can publish a part.
 namespace storage244 {
+// Only the internal SlotWrite scratch name, never a final .bin or an
+// arbitrary filename supplied through the API. Its parent remains private.
+inline bool slot_part(const string &path) {
+    const string prefix="/data/PS5LM/cache/profiles/saved/";
+    const auto hash=prefix.size(), slash=hash+64, start=slash+7;
+    if(path.compare(0,hash,prefix)!=0 || !hex(path.substr(hash,64),64) ||
+       path.compare(slash,7,"/slots/")!=0)return false;
+    const string file=path.substr(start);
+    constexpr size_t digits=37+sizeof(".bin.v11-")-1;
+    return file.size()>digits+5 && file.size()<=digits+20+5 &&
+        (file.compare(0,5,"a244-")==0 || file.compare(0,5,"qw13-")==0) &&
+        hex(file.substr(5,32),32) && file.compare(37,9,".bin.v11-")==0 &&
+        file.find_first_not_of("0123456789",digits)==file.size()-5 &&
+        file.compare(file.size()-5,5,".part")==0;
+}
 inline bool module_part(const string &path) {
     const string prefix="/data/PS5LM/cache/profiles/";
     if (path.compare(0,prefix.size(),prefix)!=0) return false;
@@ -33,6 +48,8 @@ inline int title_route(const char *path){
     const string dest=path;
     if (dest.compare(0,sizeof("/data/PS5LM/cache/profiles/")-1,"/data/PS5LM/cache/profiles/")!=0)
         return -1;
+    // SlotWrite reserves its own part on a pre-transfer fallback.
+    if (slot_part(dest)) return -1;
     if (!module_part(dest)) return 0;
     const int fd=::open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
     if (fd<0) return 0;
@@ -95,19 +112,41 @@ class CacheWriter final : public ps5lm::FtpWriter {
         sent=0;
     }
 #if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
+    // /data can report zero links on a newly created, still named file.
+    // This exception is local to the O_EXCL fd held from creation to seal.
+    // Never apply it to a file discovered on disk, or to directory migration.
+    bool matches(const struct stat &a,const struct stat &b,mode_t mode) const {
+        return S_ISREG(b.st_mode) && (b.st_mode&07777)==mode &&
+               b.st_nlink<=1 && a.st_dev==b.st_dev && a.st_ino==b.st_ino &&
+               a.st_uid==b.st_uid && a.st_size==b.st_size;
+    }
+    bool named_part(const struct stat &held,mode_t mode) const {
+        struct stat via_path{},named{};
+        if(::stat(staging.c_str(),&via_path)!=0 || !matches(held,via_path,mode))return false;
+        const int check=open_read(staging);
+        if(check<0)return false;
+        const bool ok=::fstat(check,&named)==0 && matches(held,named,mode);
+        return ::close(check)==0 && ok;
+    }
     bool verify_part(bool complete){
-        struct stat held{},named{};
+        struct stat held{},owner{};
         if(::fstat(fd,&held)!=0)return unavailable("stat",errno);
-        if(!S_ISREG(held.st_mode))return unavailable("type");
-        if((held.st_mode&07777)!=0600)return unavailable("mode");
-        if(!single_file(staging,held))
-            return unavailable(held.st_nlink?"links":"link_unknown");
+        if(!S_ISREG(held.st_mode) || (held.st_mode&07777)!=0600 || held.st_nlink>1)
+            return unavailable("metadata");
         if(held.st_size<0 || uint64_t(held.st_size)!=sent || (complete && !sent))
             return unavailable("size");
-        if(probe(staging,&named)!=Kind::regular)return unavailable("reopen");
-        if(held.st_dev!=named.st_dev || held.st_ino!=named.st_ino ||
-           held.st_uid!=named.st_uid || held.st_size!=named.st_size ||
-           (named.st_mode&07777)!=0600)return unavailable("identity");
+        if(probe("/data/PS5LM/cache/profiles/transfer",&owner)!=Kind::directory ||
+           (owner.st_mode&07777)!=0711 || owner.st_uid!=held.st_uid)
+            return unavailable("parent");
+        if(!named_part(held,0600))return unavailable("identity");
+        if(!held.st_nlink || !held.st_ino){
+            // Prove the non-following reopen observes this same live fd
+            // through two private modes, before granting access and again
+            // after the payload closes. Never chmod a path.
+            if(::fchmod(fd,0400)!=0 || !named_part(held,0400) ||
+               ::fchmod(fd,0600)!=0 || !named_part(held,0600))
+                return unavailable("private_mode");
+        }
         return true;
     }
 #endif
@@ -124,7 +163,13 @@ class CacheWriter final : public ps5lm::FtpWriter {
         const int finished=fd;
         fd=-1;
         if(::close(finished)!=0)unavailable("close",errno);
-        else if(::rename(staging.c_str(),part.c_str())==0)return true;
+        else if(::rename(staging.c_str(),part.c_str())==0){
+            static std::atomic<bool> reported{false};
+            if(!reported.exchange(true))
+                ps5lm::log_line("cache244 route=loopback stage=published transferred=%llu\n",
+                    static_cast<unsigned long long>(sent));
+            return true;
+        }
         else unavailable("rename",errno);
         ::unlink(staging.c_str());
         return false;
@@ -147,7 +192,10 @@ public:
         if (dest.compare(0,sizeof("/data/PS5LM/cache/profiles/")-1,"/data/PS5LM/cache/profiles/")!=0)
             return true;
 #if defined(O_NOFOLLOW) && defined(O_DIRECTORY)
-        if (!module_part(dest) || title_only().load()) return false;
+        const bool slot=slot_part(dest);
+        if ((!slot && !module_part(dest)) || title_only().load()) return false;
+        // Never send profiles to an external/user FTP instance.
+        if (port()!=ps5lm::kOwnFtpsrvPort) return false;
         staging=transfer_name();
         if (staging.empty())return unavailable("random");
         if (!parent("/data/PS5LM/cache/profiles/transfer",0711))return unavailable("directory");
@@ -156,6 +204,15 @@ public:
         // Inspect the empty inode before sending any payload. An incompatible
         // filesystem can use the title's exclusive route on the very first write.
         if (!verify_part(false)){discard();return false;}
+        if(slot){
+            struct stat dir{},held{};
+            if(probe(dest.substr(0,dest.rfind('/')),&dir)!=Kind::directory ||
+               ((dir.st_mode&07777)!=0700 && (dir.st_mode&07777)!=0755) ||
+               ::fstat(fd,&held)!=0 || dir.st_uid!=held.st_uid){
+                discard();
+                return false;
+            }
+        }
         if (probe(dest)!=Kind::missing){
             ps5lm::log_line("cache244 route=blocked stage=destination\n");
             discard();

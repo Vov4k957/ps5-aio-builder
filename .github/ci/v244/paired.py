@@ -7,6 +7,7 @@ def ssd(s):
     bool reserve244() const {
         const int fd=::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
         if(fd<0){remove244=false;return false;}
+        remove244=true;
         return ::close(fd)==0;
     }
     ~SlotWrite() { if(remove244)std::remove(temp.c_str()); }''')
