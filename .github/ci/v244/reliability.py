@@ -19,14 +19,20 @@ def slot_metadata(s):
                     ltrial::trial.root.empty() || !params.slot_park_path.empty() ||
                     params.slot_save_path != ltrial::trial.root + "/slots/" || req.body.size() > 256)
                     return false;
-                const auto body = json::parse(req.body,nullptr,false);
-                if (!body.is_object() || body.size()!=2 || !body.contains("filename") ||
-                    !body.at("filename").is_string() || !body.contains("bytes") ||
-                    !body.at("bytes").is_number_unsigned())return false;
-                const auto name = body.at("filename").get<std::string>();
-                const auto expected = body.at("bytes").get<uint64_t>();
+                std::string name;
+                int64_t expected = 0;
+                try {
+                    const auto body = json::parse(req.body);
+                    if (!body.is_object() || body.size()!=2 || !body.contains("filename") ||
+                        !body.at("filename").is_string() || !body.contains("bytes") ||
+                        !body.at("bytes").is_number_integer())return false;
+                    name = body.at("filename").get<std::string>();
+                    expected = body.at("bytes").get<int64_t>();
+                } catch (const std::exception &) {
+                    return false;
+                }
                 if (name.size()!=41 || name.compare(0,5,"a244-")!=0 || name.substr(37)!=".bin" ||
-                    name.find_first_not_of("0123456789abcdef",5)!=37 || !expected)return false;
+                    name.find_first_not_of("0123456789abcdef",5)!=37 || expected<=0)return false;
                 const auto dir = ltrial::trial.root + "/slots";
                 const auto path = dir + "/" + name;
                 const int d = ::open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
@@ -44,7 +50,7 @@ def slot_metadata(s):
                     file.st_uid==owner.st_uid && (file.st_mode&07777)==0600 &&
                     file.st_dev==named.st_dev && file.st_ino==named.st_ino &&
                     file.st_nlink<=1 && file.st_size>0 && file.st_size==named.st_size &&
-                    static_cast<uint64_t>(file.st_size)==expected;
+                    static_cast<int64_t>(file.st_size)==expected;
                 return ::close(f)==0 && match;
 #else
                 return false;
