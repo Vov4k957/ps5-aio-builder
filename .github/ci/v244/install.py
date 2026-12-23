@@ -5,22 +5,23 @@ import engine,paired,reliability,streaming,latency
 from dspine import overlay as ds
 from lora import overlay as lt
 from experts import overlay as ex
-from experts import timing
+from experts import timing,overlap
 import ple
 from profile import profile,main,page,modules
 here=Path(__file__).resolve().parent
-options={'PS5LM_CACHE236':'lrfu','PS5LM_ROWS236':'mask keep keep-mask','PS5LM_APR236':'budget1 budget2 packed','PS5LM_PAIR_FINAL':'guard244 index244'}
+options={'PS5LM_CACHE236':'lrfu','PS5LM_ROWS236':'mask keep keep-mask','PS5LM_PAIR_FINAL':'guard244 index244'}
 
 def engine_patch(root):
     ll=root/'third_party/llama.cpp'
     if 'PS5V24.3 run=' not in (ll/'ggml/include/ps5lm-v13.h').read_text():
         raise ValueError('expected pinned post-0138 protocol')
     transforms={
+        'src/llama-model-loader.cpp':[ex.loader],
         'src/llama-model.h':[ple.model_h],
         'src/models/models.h':[ple.models_h],
         'src/models/qwen4exp.cpp':[lt.graph,ds.graph,ple.graph],
-        'src/llama-graph.cpp':[lt.experts,engine.graph,ds.reset],
-        'src/llama-moe-cache.cpp':[engine.moe,ex.moe,timing.moe],
+        'src/llama-graph.cpp':[lt.experts,engine.graph,ds.reset,overlap.graph],
+        'src/llama-moe-cache.cpp':[engine.moe,ex.moe,timing.moe,overlap.moe],
         'ggml/src/ggml-vulkan/ggml-vulkan.cpp':[engine.vulkan,timing.vulkan],
         'src/llama-model.cpp':[engine.model,ex.model,timing.model],
         'src/llama-context.cpp':[lt.capture,engine.context,ds.context],
@@ -102,6 +103,8 @@ def cache_writer(s):
 def apply_app(root):
     app=root/'ps5/app'
     h=(app/'profile11.hpp').read_text()
+    h=lt.sub(h,'"PS5LM_APR236","expert projection pair adaptive early gap16 dense off legacy auto"',
+               '"PS5LM_APR236","packed"')
     fields={}
     for k,v in options.items():
         previous,=re.findall('"'+k+'","([^"]+)"',h)
@@ -122,6 +125,15 @@ def apply_app(root):
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
     out['groups.inc']=lt.sub(out['groups.inc'],'Как обрабатывать повторяющиеся строки входа.',
         'PLE. mask — читать при подготовке маски. keep — удерживать повторные строки. keep-mask — оба режима.')
+    out['groups.inc']=out['groups.inc'].replace('Порядок чтения экспертов из банка APR.',
+        'Swift Packed v1. Эксперты встроены в первую часть модели.').replace(
+        'Разбивка расчёта и совмещение с чтением.',
+        'Для 256 токенов overlap совмещает чтение с общим экспертом, slice делит FFN, both вычисляет попадания заранее.')
+    out['auto24.hpp']=ex.once((app/'auto24.hpp').read_text(),'set("PS5LM_APR236","expert",',
+                               'set("PS5LM_APR236","packed",')
+    out['model_plan.hpp']=ex.once((app/'model_plan.hpp').read_text(),'std::string pkg_kind;',
+                                   'std::string pkg_kind;\n    bool packed_main244=false;')
+    out['model_plan.cpp']=ex.model_plan((app/'model_plan.cpp').read_text())
     out['package.hpp']=ex.package(out['package.hpp'])
     out['profile11.inc']=ex.profile(out['profile11.inc'])
     out['main.cpp']=ex.app(out['main.cpp'])

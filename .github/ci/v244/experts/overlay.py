@@ -15,45 +15,95 @@ def once(s, old, new):
 def header():
     s = (HERE / 'expert.hpp').read_text(encoding='utf8')
     arrays = ',\n'.join('    {'+','.join(f'{v}ULL' for v in group)+'}' for group in layout.OFFSETS)
-    return (s.replace('@HEADER@', ','.join(map(str, layout.header().rstrip(b'\0'))))
-            .replace('@OFFSETS@', arrays).replace('@FILENAME@', layout.OUTPUT)
+    return (s.replace('@OFFSETS@', arrays)
             .replace('@SOURCE_SHA@', layout.SOURCE_SHA))
+
+
+def model_plan(s):
+    # Resolve qwen4exp.* dimensions during the metadata-only package scan.
+    a = 'm.arch = strs["general.architecture"];'
+    return once(s, a, a + '''
+    m.packed_main244=(m.arch=="ps5lm-swift-packed");
+    if(m.packed_main244)m.arch="qwen4exp";''')
+
+
+def loader(s):
+    # Strictly scoped to the package-verified main file, never draft/PLE.
+    a = 'metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));'
+    s = once(s, a, '''const bool packed244=expert244::is_main(fname);
+        if(packed244){
+            if(expert244::main244.logical.empty()||!params.no_alloc)
+                throw std::runtime_error("Swift Packed requires verified streaming");
+            const auto &h=expert244::main244.logical;
+            metadata_ptr.reset(gguf_init_from_buffer(h.data(),h.size(),params));
+        }else{
+            '''+a+'''
+        }''')
+    a = 'weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));'
+    s = once(s,a,'''llama_tensor_weight w244(files.back().get(),0,metadata,cur);
+            if(packed244){
+                const auto &m=expert244::main244;
+                if(files.back()->size()!=m.bytes)throw std::runtime_error("Swift Packed size changed");
+                auto pos=m.regular.find(tensor_name);
+                if(pos!=m.regular.end())w244.offs=pos->second;
+                // Routed offsets remain logical until cache initialization.
+            }
+            weights_map.emplace(tensor_name,w244);''')
+    return '#include "ps5lm-expert244.hpp"\n'+s
 
 
 def package(s):
     anchor = 'inline Inventory inventory;'
     s = once(s, anchor, anchor + '\n' + (HERE/'check.inc').read_text(encoding='utf8'))
     s = once(s, 'if(full&&!inventory.full_scan){', '''if(full&&!inventory.full_scan){
-        if(expert244::enabled){
+        if(expert244::integrated){
             inventory.full_scan=true;
-            if(!verify_experts244(expert244::source_path,expert244::path))return false;
+            if(!verify_main244(expert244::source_path,expert244::ple_path))return false;
         }''')
-    return once(s, 'if(!trial.test)return true;', '''if(expert244::enabled){
-        trial.id+=":swift-expert-major-v1:"+std::string(expert244::source_hash);
+    return once(s, 'if(!trial.test)return true;', '''if(expert244::integrated){
+        trial.id+=":swift-main-packed-v1:"+std::string(expert244::source_hash);
         trial.test=true;
     }
     if(!trial.test)return true;''')
 
 
 def app(s):
-    # Include the sealed comparison receipt in the same index as module hashes.
     anchor = 'ltrial::inventory.complete('
-    s = once(s, anchor, '''expert244::available=initial18.error.empty() && initial18.parts.size()==2 &&
-        ltrial::verify_experts244(initial18.parts[0],sandbox_path("/app0/experts")+"/"+expert244::filename);
+    s = once(s, anchor, '''if(initial18.model.packed_main244){
+        if(!initial18.error.empty()||initial18.parts.size()!=2||
+           !ltrial::verify_main244(initial18.parts[0],initial18.parts[1])){
+            notify("PS5LM · Ошибка Swift Packed v1 или PLE. Проверьте обе части в models.");
+            return 1;
+        }
+    }else if(initial18.model.arch=="qwen4exp" && initial18.model.n_embd==2048 &&
+             initial18.model.pkg_tensors==912){
+        notify("PS5LM · Замените первую часть Swift в models на Packed v1. Оставьте PLE.");
+        return 1;
+    }
     ''' + anchor)
     anchor = 'if(!menu2313 && local_screen && !ltrial::bind('
-    return once(s, anchor, '''const bool packed244=profile.active.count("PS5LM_APR236") && profile.active.at("PS5LM_APR236")=="packed";
-    expert244::enabled=packed244 && local_screen && !menu2313 && expert244::available && profile.active.at("--moe-stream")=="on";
-    if(packed244 && !expert244::enabled)
-        notify("PS5LM · Expert GGUF unavailable or incompatible. Using original Swift.");
+    return once(s, anchor, '''if(expert244::integrated && local_screen && !menu2313 && profile.active.at("--moe-stream")!="on"){
+        notify("PS5LM · Для Swift Packed включите --moe-stream.");
+        return 1;
+    }
     ''' + anchor)
 
 
 def profile(s):
+    # Normalize only known old values. An unknown value still triggers recovery.
+    a = 'static Map upgrade22(Map m) {'
+    s = once(s, a, a + '''
+    if(auto it=m.find("PS5LM_APR236");it!=m.end()){
+        for(const auto *old244:{"expert","projection","pair","adaptive","early","gap16",
+                                "dense","off","legacy","auto","budget1","budget2"})
+            if(it->second==old244){it->second="packed";break;}
+    }
+    if(expert244::integrated && m.count("--moe-stream") && m.at("--moe-stream")=="off")
+        m.at("--moe-stream")="on";''')
     return once(s, '{"build244","A"},', '''{"build244","A"},
-                      {"expert244",{{"schema",1},{"verified",expert244::available},
-                          {"menu_sha256","49ccde589e2f07f623b72c311ea890190f83d83b87d1fc37a1dfa37d1886e9a0"},
-                          {"source",expert244::status(active.count("PS5LM_APR236") && active.at("PS5LM_APR236")=="packed")}}},
+                      {"expert244",{{"schema",2},{"verified",expert244::integrated},
+                          {"menu_sha256","3c9869e75a38975118f7697e7880fb8f5576f653de0a405e365c611ebc67b6c8"},
+                          {"source",expert244::status()}}},
                       ''')
 
 
@@ -82,17 +132,32 @@ def moe(s):
 
 
 def model(s):
-    # Registration precedes APR initialization so file_ids, file_sizes and
-    # both the parallel and serial read_at fallbacks share the same index.
+    # Reject partial CPU placement before load_all_data can read a logical
+    # expert offset as contiguous data. APR and read_at share file zero.
+    anchor = 'prec_policy.load(ml, *this);'
+    s = once(s, anchor, anchor + '''
+    if(!ml.files.empty() && expert244::is_main(ml.files.front()->path())){
+        if(!ml.stream_experts || ml.files.size()!=2 || ml.n_stream_experts<120 ||
+           expert244::ple_path!=ml.files[1]->path())
+            throw std::runtime_error("Swift Packed needs both shards and all experts streamed");
+        unsigned found244=0;
+        bool seen244[40][3]{};
+        for(const auto &item:ml.stream_srcs){
+            if(item.second.idx!=0)continue;
+            for(unsigned il=0;il<40;++il)for(unsigned p=0;p<3;++p){
+                if(item.second.offs!=expert244::original[il][p])continue;
+                if(seen244[il][p])throw std::runtime_error("Swift Packed duplicate stream");
+                seen244[il][p]=true;
+                ++found244;
+            }
+        }
+        if(found244!=120)throw std::runtime_error("Swift Packed incomplete streamed expert set");
+    }''')
     anchor = 'pimpl->apr->init(pimpl->files);'
-    s = once(s, anchor, '''if(expert244::enabled && pimpl->files.size()==expert244::file_id &&
-           pimpl->files.front()->size()==expert244::source_bytes &&
-           ps5_apr_engine::normalize_path(pimpl->files.front()->path())==
-           ps5_apr_engine::normalize_path(expert244::source_path.c_str())){
-            auto part=std::make_unique<llama_file>(expert244::path.c_str(),"rb",false);
-            if(part->size()!=expert244::packed_bytes)
-                throw std::runtime_error("Swift expert source changed");
-            pimpl->files.emplace_back(std::move(part));
+    s = once(s, anchor, '''if(expert244::integrated && pimpl->files.size()==2 &&
+           expert244::is_main(pimpl->files.front()->path())){
+            if(pimpl->files.front()->size()!=expert244::main244.bytes)
+                throw std::runtime_error("Swift Packed file changed");
             for(auto &layer244:expert244::mapped)layer244.store(0);
             expert244::apr_ready.store(false);
             expert244::attached.store(true);
@@ -100,8 +165,8 @@ def model(s):
         ''' + anchor)
     anchor = 'active = true;\n        LLAMA_LOG_WARN("llama_model: PS5 APR active'
     s = once(s, anchor, '''active = true;
-        if(expert244::enabled && file_ids.size()==expert244::file_id+1 &&
-           file_ids[expert244::file_id]!=INVALID_ID && file_sizes[expert244::file_id]==expert244::packed_bytes)
+        if(expert244::integrated && expert244::attached.load() && file_ids.size()==2 &&
+           file_ids[0]!=INVALID_ID && file_sizes[0]==expert244::main244.bytes)
             expert244::apr_ready.store(true);
         LLAMA_LOG_WARN("llama_model: PS5 APR active''')
     anchor = 'for (size_t i = 0; i < apr_items_tmp.size();) {'
@@ -109,7 +174,7 @@ def model(s):
         ''' + anchor)
     anchor = 'uint64_t       a_end = apr_items_tmp[i].a_end;'
     s = once(s, anchor, anchor + '''
-            const bool packed244=expert244::enabled && f==expert244::file_id;
+            const bool packed244=expert244::integrated && f==0;
             if(!packed244 || a_end-a_off>sync_bank_size-used244)used244=0;
             const size_t room244=sync_bank_size-used244;''')
     s = once(s, 'block236::join(a_off,a_end,apr_items_tmp[j].a_off,cand_end,extra,sync_bank_size)',

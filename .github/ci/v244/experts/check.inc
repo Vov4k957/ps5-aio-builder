@@ -1,58 +1,145 @@
-// Within ltrial. Cached only for immutable title files under the current pack seal.
-inline bool verify_experts244(const std::string &main_path,const std::string &path){
+// Within ltrial. Check the same canonical stream as packed_main.verify.
+// The original shard, a temporary GGUF and the old sidecar are never opened.
+inline bool verify_main244(const std::string &name,const std::string &ple){
     using namespace expert244;
-    struct stat a{},b{};
-    if(::stat(path.c_str(),&b)||!S_ISREG(b.st_mode)||uint64_t(b.st_size)!=packed_bytes||
-       ::stat(main_path.c_str(),&a)||!S_ISREG(a.st_mode)||uint64_t(a.st_size)!=source_bytes)return false;
+    using Meta=std::unique_ptr<gguf_context,decltype(&gguf_free)>;
     using File=std::unique_ptr<std::FILE,decltype(&std::fclose)>;
-    File in(std::fopen(main_path.c_str(),"rb"),std::fclose),out(std::fopen(path.c_str(),"rb"),std::fclose);
-    if(!in||!out)return false;
     static_assert(sizeof(long)>=8,"64-bit package offsets required");
-    std::vector<unsigned char> data(1<<20),compare(1<<20);
-    const auto sample=[&](std::FILE *f,std::string &key){
-        if(std::fread(data.data(),1,65536,f)!=65536 || std::fseek(f,-65536L,SEEK_END)||
-           std::fread(data.data()+65536,1,65536,f)!=65536 || std::fseek(f,0,SEEK_SET))return false;
-        key+=hash(std::string(reinterpret_cast<char*>(data.data()),131072));
-        return true;
+    struct stat st{},table{};
+    if(::stat(name.c_str(),&st)||!S_ISREG(st.st_mode)||st.st_size<=0||
+       ::stat(ple.c_str(),&table)||!S_ISREG(table.st_mode)||table.st_size<=0)return false;
+    Main244 m;
+    m.bytes=uint64_t(st.st_size);
+    constexpr size_t limit=64u<<20;
+    if(m.bytes<=source_bytes||m.bytes>source_bytes+limit)return false;
+    Meta packed(gguf_init_from_file(name.c_str(),{true,nullptr}),gguf_free);
+    Meta second(gguf_init_from_file(ple.c_str(),{true,nullptr}),gguf_free);
+    auto *g=packed.get(),*t=second.get();
+    if(!g||!t||gguf_get_version(g)!=3||gguf_get_n_tensors(g)!=911||
+       gguf_get_n_tensors(t)!=1||gguf_find_tensor(t,"per_layer_token_embd.weight")!=0||
+       gguf_get_data_offset(t)>uint64_t(table.st_size)||
+       gguf_get_tensor_size(t,0)>uint64_t(table.st_size)-gguf_get_data_offset(t))return false;
+    m.data=gguf_get_data_offset(g);
+    if(!m.data||m.data>=limit||m.data%4096)return false;
+    const auto text=[&](const char *key){
+        const auto i=gguf_find_key(g,key);
+        return i>=0&&gguf_get_kv_type(g,i)==GGUF_TYPE_STRING?
+            std::string(gguf_get_val_str(g,i)):std::string{};
     };
-    std::string stamp="swift-experts/v1:"+inventory.seal+":"+std::to_string(a.st_mtime)+":"+
-        std::to_string(b.st_mtime)+":"+hash(main_path)+hash(path);
-    if(!sample(in.get(),stamp)||!sample(out.get(),stamp)||
-       std::memcmp(data.data(),expert244::header,4096))return false;
-    const auto key=hash(stamp);
-    const auto remember=[&](){
-        if(!inventory.seal.empty())inventory.after[key]=source_hash;
-        expert244::path=path;
-        expert244::source_path=main_path;
-        return true;
+    const auto dir=gguf_find_key(g,"ps5lm.source_directory");
+    const auto nk=gguf_get_n_kv(g);
+    if(nk<=5||dir!=nk-2||gguf_get_kv_type(g,nk-1)!=GGUF_TYPE_STRING||
+       text("ps5lm.pad").size()>=4096||text("ps5lm.pad").find_first_not_of('.')!=std::string::npos||
+       gguf_get_kv_type(g,dir)!=GGUF_TYPE_ARRAY||
+       gguf_get_arr_type(g,dir)!=GGUF_TYPE_UINT8||!gguf_get_arr_n(g,dir)||
+       gguf_get_arr_n(g,dir)>m.data||gguf_find_key(g,"ps5lm.pad")!=nk-1||
+       gguf_find_key(g,"ps5lm.source_architecture")!=nk-5||
+       gguf_find_key(g,"ps5lm.source_sha256")!=nk-4||gguf_find_key(g,"ps5lm.layout")!=nk-3||
+       text("general.architecture")!="ps5lm-swift-packed"||
+       text("ps5lm.source_architecture")!="qwen4exp"||text("ps5lm.source_sha256")!=source_hash||
+       text("ps5lm.layout")!="v1:gate,up,down:256:identity")return false;
+    File f(std::fopen(name.c_str(),"rb"),std::fclose);
+    std::string raw(m.data,'\0');
+    if(!f||std::fread(raw.data(),1,raw.size(),f.get())!=raw.size())return false;
+    const auto str=[](const std::string &s){
+        const uint64_t n=s.size();
+        return std::string(reinterpret_cast<const char*>(&n),8)+s;
     };
-    const auto old=inventory.before.find(key);
-    if(!inventory.full_scan&&!inventory.seal.empty()&&old!=inventory.before.end()&&old->second==source_hash)
-        return remember();
-    // Scan the first shard in physical order. Compare every projection with the
-    // sidecar, independently of its producer. Never cache an interrupted pass.
-    sha256_t digest;sha256_init(&digest);
-    uint64_t pos=0;
-    const auto read_to=[&](uint64_t end){
-        if(end<pos||end>source_bytes)return false;
-        while(pos<end){
-            const auto n=std::min<uint64_t>(end-pos,data.size());
-            if(std::fread(data.data(),1,n,in.get())!=n)return false;
-            sha256_update(&digest,data.data(),n);
-            pos+=n;
-        }
-        return true;
-    };
-    for(unsigned layer=0;layer<40;++layer)for(unsigned part:{2u,0u,1u}){
-        if(!read_to(original[layer][part]))return false;
-        const auto n=width(layer,part);
-        for(unsigned id=0;id<256;++id){
-            const auto off=expert244::base(layer,part)+id*stride(layer);
-            if(!read_to(pos+n)||std::fseek(out.get(),long(off),SEEK_SET)||
-               std::fread(compare.data(),1,n,out.get())!=n||
-               std::memcmp(data.data(),compare.data(),n))return false;
-        }
+    const auto key=str("ps5lm.source_architecture");
+    const auto type=std::string("\x08\0\0\0",4);
+    const auto arch=str("general.architecture")+type;
+    const auto old=arch+str("ps5lm-swift-packed");
+    const auto cut=raw.find(key+type+str("qwen4exp"));
+    const auto at=raw.find(old);
+    if(cut==std::string::npos||at==std::string::npos||at<24||at+old.size()>cut)return false;
+    m.logical=raw.substr(0,cut);
+    m.logical.replace(at,old.size(),arch+str("qwen4exp"));
+    const uint64_t count=nk-5;
+    std::memcpy(m.logical.data()+16,&count,8);
+    m.logical.append(static_cast<const char*>(gguf_get_arr_data(g,dir)),gguf_get_arr_n(g,dir));
+    if(m.logical.size()>=limit||m.bytes-m.data!=source_bytes-m.logical.size())return false;
+    Meta original_meta(gguf_init_from_buffer(m.logical.data(),m.logical.size(),{true,nullptr}),gguf_free);
+    auto *o=original_meta.get();
+    if(!o||gguf_get_n_tensors(o)!=911||gguf_get_data_offset(o)!=m.logical.size())return false;
+
+    // Check geometry and identity independently of any cached content receipt.
+    std::map<uint64_t,std::pair<unsigned,unsigned>> routed;
+    uint64_t cursor=0;
+    for(unsigned il=0;il<40;++il)for(unsigned p=0;p<3;++p){
+        const std::string n="blk."+std::to_string(il)+".ffn_"+(p==0?"gate":p==1?"up":"down")+"_exps.weight";
+        const auto i=gguf_find_tensor(o,n.c_str());
+        const auto j=gguf_find_tensor(g,("ps5lm."+n).c_str());
+        const auto len=width(il,p)*256;
+        const auto kind=width(il,p)==328*1024?GGML_TYPE_IQ2_S:
+                        width(il,p)==392*1024?GGML_TYPE_IQ3_XXS:GGML_TYPE_IQ3_S;
+        if(i<0||j!=int(il*3+p)||gguf_get_tensor_type(o,i)!=kind||
+           gguf_get_tensor_size(o,i)!=len||m.logical.size()+gguf_get_tensor_offset(o,i)!=original[il][p]||
+           gguf_get_tensor_type(g,j)!=GGML_TYPE_I8||gguf_get_tensor_offset(g,j)!=cursor||
+           gguf_get_tensor_size(g,j)!=len||gguf_get_tensor_ne(g,j)[0]!=int64_t(len))return false;
+        const auto *ne=gguf_get_tensor_ne(o,i);
+        if(ne[0]!=(p==2?512:2048)||ne[1]!=(p==2?2048:512)||ne[2]!=256||ne[3]!=1)return false;
+        routed.emplace(original[il][p],std::make_pair(il,p));
+        cursor+=len;
     }
-    if(!read_to(source_bytes)||finish(digest)!=source_hash)return false;
-    return remember();
+    if(cursor!=payload_bytes||routed.size()!=120)return false;
+    std::vector<unsigned char> buf(1u<<20);
+    const auto read_at=[&](uint64_t off,size_t n){
+        return off<=m.bytes && n<=m.bytes-off && n<=buf.size() &&
+            !std::fseek(f.get(),long(off),SEEK_SET)&&std::fread(buf.data(),1,n,f.get())==n;
+    };
+    if(!read_at(m.bytes-65536,65536))return false;
+    const auto stamp=hash("swift-main-v1:"+inventory.seal+":"+hash(name)+":"+
+        std::to_string(st.st_mtime)+":"+std::to_string(m.bytes)+":"+hash(raw)+
+        hash(std::string(reinterpret_cast<char*>(buf.data()),65536)));
+    const auto saved=inventory.before.find(stamp);
+    const bool scan=inventory.full_scan||inventory.seal.empty()||
+        saved==inventory.before.end()||saved->second!=source_hash;
+    sha256_t digest;
+    if(scan){
+        sha256_init(&digest);
+        sha256_update(&digest,reinterpret_cast<const unsigned char*>(m.logical.data()),m.logical.size());
+    }
+    const auto feed=[&](uint64_t off,uint64_t n){
+        if(!scan)return true;
+        while(n){
+            const auto part=std::min<uint64_t>(n,buf.size());
+            if(!read_at(off,part))return false;
+            sha256_update(&digest,buf.data(),part);
+            off+=part;n-=part;
+        }
+        return true;
+    };
+    uint64_t logical=m.logical.size();
+    for(int i=0;i<911;++i){
+        const std::string n=gguf_get_tensor_name(o,i);
+        if(logical!=m.logical.size()+gguf_get_tensor_offset(o,i))return false;
+        const uint64_t size=(gguf_get_tensor_size(o,i)+31ULL)&~31ULL;
+        if(!size||size>source_bytes-logical)return false;
+        const auto it=routed.find(logical);
+        if(it!=routed.end()){
+            const auto [il,p]=it->second;
+            for(unsigned e=0;e<256;++e)
+                if(!feed(m.data+base(il,p)+e*stride(il),width(il,p)))return false;
+        }else{
+            const auto j=gguf_find_tensor(g,n.c_str());
+            if(j<120||gguf_get_tensor_offset(g,j)!=cursor||
+               gguf_get_tensor_type(o,i)!=gguf_get_tensor_type(g,j)||
+               gguf_get_tensor_size(o,i)!=gguf_get_tensor_size(g,j)||
+               std::memcmp(gguf_get_tensor_ne(o,i),gguf_get_tensor_ne(g,j),4*sizeof(int64_t))||
+               !feed(m.data+cursor,size))return false;
+            m.regular.emplace(n,m.data+cursor);
+            cursor+=size;
+        }
+        logical+=size;
+    }
+    if(logical!=source_bytes||cursor+m.data!=m.bytes||m.regular.size()!=791||
+       (scan&&finish(digest)!=source_hash))return false;
+    if(scan){++inventory.hashed;inventory.scan_bytes+=source_bytes;}
+    else ++inventory.reused;
+    if(!inventory.seal.empty())inventory.after[stamp]=source_hash;
+    main244=std::move(m);
+    source_path=name;
+    ple_path=ple;
+    integrated=true;
+    return true;
 }

@@ -83,18 +83,19 @@ int main(){
     dump(std::vector<int32_t>(256,1));
     assert(ps5lm22::dropped==1);
     using namespace expert244;
-    enabled=true;
+    integrated=true;
+    main244.data=8u*1024u*1024u;
     attached.store(true);
     apr_ready.store(true);
     assert(!ready());
-    uint64_t position=4096;
+    uint64_t position=main244.data;
     for(unsigned layer=0;layer<40;++layer){
         Source src[3]{};
         for(unsigned p=0;p<3;++p){
             Tensor t{{p==2?512:2048,p==2?2048:512,256,1},{0,0,width(layer,p)}};
             src[p].offs=original[layer][p];
             map(layer,p,src[p],&t);
-            assert(src[p].file==2);
+            assert(src[p].file==0);
             bool rejected=false;
             try { map(layer,p,src[p],&t); }
             catch(const std::runtime_error &) { rejected=true; }
@@ -105,7 +106,7 @@ int main(){
             position+=1024*(p==2?(layer<24?392:440):(layer<32?328:392));
         }
     }
-    assert(position==11458842624ULL && ready());
+    assert(position==main244.data+11458838528ULL && ready());
     apr_ready.store(false);
     assert(!ready());
 }

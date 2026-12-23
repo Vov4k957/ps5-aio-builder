@@ -2,6 +2,7 @@
 struct Obs244 {
     bool on=false;
     Tail244 tail;
+    U ffn_total=0,ffn_begin=0,ffn_both=0,ffn_shared=0,ffn_prefill=0;
     ple244::Counts ple[5]{};
     struct IO244 {
         U waves=0,ranges=0,commands=0,bytes=0,prefetch=0,pf_commands=0;
@@ -50,6 +51,8 @@ struct Obs244 {
         if(!on)return;
         tail.report(task);
         using ps5lm13::log;
+        if(ffn_total)log("ffn244 task=%d rows=256 layers=%llu begin=%llu shared=%llu both=%llu prefill=%llu",
+            task,ffn_total,ffn_begin,ffn_shared,ffn_both,ffn_prefill);
         for(unsigned p=0;p<5;++p){
             const auto &c=ple[p];
             if(!c.batches)continue;

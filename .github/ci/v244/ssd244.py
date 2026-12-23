@@ -46,6 +46,7 @@ def demand(regions, cap):
 def samples(path, epochs, sources):
     # Keep the older reader strict. R6D explicitly describes strided storage.
     yield from replay.load(path)
+    storage = None
     with Path(path).open(encoding="utf8") as f:
         for line in f:
             if not line.startswith("R6D\t"):
@@ -60,7 +61,16 @@ def samples(path, epochs, sources):
             widths = swift.widths(il)
             start = swift.PAGE + 256*sum(sum(swift.widths(j)) for j in range(il))
             physical = [tuple(map(int, s.split(':'))) for s in src.split(',')]
-            expected = [(2, start+sum(widths[:p]), widths[p], sum(widths)) for p in range(3)]
+            require(len(physical)==3 and all(len(r)==4 for r in physical), "missing projection")
+            file, offset = physical[0][:2]
+            header = offset - (start - swift.PAGE)
+            require((file == 2 and header == swift.PAGE) or
+                    (file == 0 and swift.PAGE <= header < (64 << 20) and header % swift.PAGE == 0),
+                    "invalid expert source")
+            if storage is None:
+                storage = file, header
+            require(storage == (file, header), "changed packed file or data origin")
+            expected = [(file, offset+sum(widths[:p]), widths[p], sum(widths)) for p in range(3)]
             require(physical == expected, "different expert layout")
             parts = [(0, off, widths[p]) for p, off in enumerate(swift.OFFSETS[il])]
             for name, part in zip(PROJECTIONS, parts):
