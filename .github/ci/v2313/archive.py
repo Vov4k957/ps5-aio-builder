@@ -8,6 +8,7 @@ import sys
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 TITLE = 'PPSA99575'
+CONTENT = 'UP9000-PPSA99575_00-PS5LMVULKAN00001'
 STAMP = TITLE + '/ps5lm-pack.id'
 README = Path(__file__).with_name('README-RU.txt')
 EXECUTABLES = ('eboot.bin', 'sce_module/libc.prx')
@@ -15,7 +16,9 @@ EXECUTABLES = ('eboot.bin', 'sce_module/libc.prx')
 
 def archive(root, output, variant):
     param = json.loads((root / 'sce_sys/param.json').read_text())
-    assert root.name == param['titleId'] == TITLE
+    if root.name != TITLE or param['titleId'] != TITLE or param['contentId'] != CONTENT:
+        raise ValueError('Unexpected PS5LM package identity, refusing to publish')
+    identity = {key: param[key] for key in ('titleId', 'contentId', 'contentVersion', 'masterVersion')}
     assert param['localizedParameters']['en-US']['titleName'] == 'PS5LM ' + variant
     models = root / 'models'
     models.mkdir(exist_ok=True)
@@ -43,6 +46,9 @@ def archive(root, output, variant):
         z.writestr(info, marker)
     with ZipFile(output) as z:
         assert z.testzip() is None
+        packed = json.loads(z.read(TITLE + '/sce_sys/param.json'))
+        if any(packed.get(k) != v for k, v in identity.items()):
+            raise ValueError('Package identity changed during archiving')
         names = z.namelist()
         assert z.getinfo(README.name).file_size > 0
         assert names.count(STAMP) == 1 and z.read(STAMP) == marker
@@ -54,12 +60,13 @@ def archive(root, output, variant):
             assert e.file_size > 0
         assert z.getinfo(TITLE + '/models/').is_dir()
         assert not any(n.startswith(TITLE + '/config/') for n in names)
+    return identity
 
 
 if __name__ == '__main__':
     variant = sys.argv[1]
-    archive(Path('build/app-ps5/title') / TITLE, 'PS5LM-' + variant + '.zip', variant)
+    identity = archive(Path('build/app-ps5/title') / TITLE, 'PS5LM-' + variant + '.zip', variant)
     report = Path('build/native-ci/result.json')
     result = json.loads(report.read_text())
-    result.update(variant=variant, iq_grid=os.environ['IQ_GRID_0109'], ftp=os.environ['PS5LM_V19_FTP'])
+    result.update(package_identity=identity, variant=variant, iq_grid=os.environ['IQ_GRID_0109'], ftp=os.environ['PS5LM_V19_FTP'])
     report.write_text(json.dumps(result, indent=2) + '\n')

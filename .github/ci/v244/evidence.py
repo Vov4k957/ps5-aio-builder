@@ -38,7 +38,11 @@ def read_run(f,run,step):
             break
     if lines and size<=mib*MIB and all(r==run for r,_,_ in _TAG.findall(body)):
         try:
-            prev=get(f,'app.log.previous',64*MIB).decode('utf8','replace')
+            try:
+                prev=get(f,'app.log.previous',64*MIB).decode('utf8','replace')
+            except ftplib.error_perm as err:
+                if not str(err).startswith('550'):raise
+                prev=get(f,'logs/app.log.previous',64*MIB).decode('utf8','replace')
         except ftplib.error_perm as e:
             if not str(e).startswith('550'):raise
         else:

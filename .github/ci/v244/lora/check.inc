@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps5lm-lora1.hpp"
+#include "storage244.hpp"
 #include "gguf.h"
 #include <memory>
 #include <cstring>
@@ -250,7 +251,9 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
     trial.persistent_agent=false;
     if(!trial.test)return true;
     if(!session.empty())trial.id+="/"+session;
-    trial.root=base+"/mix244-"+hash(trial.id);
+    if(!storage244::resolve(base,hash(trial.id),!session.empty(),trial.root)){
+        report(0,"storage_conflict",0);return false;
+    }
     unsigned part=0;
     for(const auto &path:{trial.root,trial.root+"/kv",trial.root+"/sys",trial.root+"/slots"}){
         if(!module_dir244(path,!session.empty(),part++,report))return false;

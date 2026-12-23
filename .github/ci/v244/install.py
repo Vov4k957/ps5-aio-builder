@@ -72,6 +72,7 @@ def apply_app(root):
          'groups.inc':(app/'groups.inc').read_text().replace('Генерация и DFlash2','Генерация и модули').replace('Использовать черновую модель для предложения токенов.','X   Черновик DFlash2 или DSpine2 и доли LoRA.'),
          'dashboard.cpp':lt.dashboard((app/'dashboard.cpp').read_text()),
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
+         'storage244.hpp':(here/'storage244.hpp').read_text(),
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
     data=json.loads((app/'sce_sys/param.json').read_text())
     title=data['localizedParameters']['en-US']

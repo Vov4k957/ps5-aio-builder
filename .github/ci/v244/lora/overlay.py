@@ -24,6 +24,27 @@ def package(s):
     return sub(s,'pkg.drafts.front()','ltrial::draft(ltrial::selected)')
 
 def app(s):
+    # Keep Link's live log contract. Only a rotated generation moves.
+    a='const bool saved_llama = profile11::keep_previous_log(g_files.llama_log);'
+    s=sub(s,a,a+'''
+    if(data_root()=="/data/PS5LM")storage244::logs(data_root());''')
+    a='sceSystemServiceLoadExec("/app0/eboot.bin",apply15 ? args15 : nullptr);'
+    s=sub(s,a,'''const auto leaving244=linkSettings.active() && profile.temporary15 ?
+                    storage244::leaving(data_root(),ltrial::trial.root,
+                        link_settings::full24(profile.confirmed,profile.saved_ui24,profile.confirmed244)) :
+                    std::string{};
+                '''+a+'''
+                if(!leaving244.empty())::rmdir(leaving244.c_str());''')
+    a='linkSettings.confirmed(profile,ps5lm13::us());'
+    s=sub(s,a,a+'''
+                if(linkSettings.ready && !linkSettings.active() && !profile.temporary15 &&
+                   profile.active==profile.confirmed && profile.active244==profile.confirmed244 &&
+                   profile.live_ui24==profile.saved_ui24){
+                    const auto report244=storage244::ready(data_root(),ltrial::trial.root,
+                        link_settings::full24(profile.confirmed,profile.saved_ui24,profile.confirmed244));
+                    ps5lm13::log("storage244 legacy=%u backups=%u retired=%u kept=%u",
+                        report244.moved,report244.backups,report244.cleaned,report244.kept);
+                }''')
     start='    auto initial18=package10::discover(sandbox_path("/app0/models"));'
     s=sub(s,start,'')
     s=sub(s,'    profile11::Profile profile;','''    ltrial::inventory.begin(sandbox_path("/app0/models"),data_root(),profile11::full_read244(data_root()));
