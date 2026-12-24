@@ -30,7 +30,14 @@ def model_plan(s):
 def loader(s):
     # Strictly scoped to the package-verified main file, never draft/PLE.
     a = 'metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));'
-    s = once(s, a, '''const bool packed244=expert244::is_main(fname);
+    # The FILE * constructor path repeats the same weights_map insertion.
+    # Scope both edits to the named first shard, before split enumeration.
+    boundary = 'auto paths = splits;'
+    if s.count(a) != 1 or s.count(boundary) != 1:
+        raise ValueError('review named GGUF loader and split enumeration')
+    start = s.index(a)
+    end = s.index(boundary, start)
+    main = once(s[start:end], a, '''const bool packed244=expert244::is_main(fname);
         if(packed244){
             if(expert244::main244.logical.empty()||!params.no_alloc)
                 throw std::runtime_error("Swift Packed requires verified streaming");
@@ -40,7 +47,7 @@ def loader(s):
             '''+a+'''
         }''')
     a = 'weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));'
-    s = once(s,a,'''llama_tensor_weight w244(files.back().get(),0,metadata,cur);
+    main = once(main,a,'''llama_tensor_weight w244(files.back().get(),0,metadata,cur);
             if(packed244){
                 const auto &m=expert244::main244;
                 if(files.back()->size()!=m.bytes)throw std::runtime_error("Swift Packed size changed");
@@ -49,7 +56,7 @@ def loader(s):
                 // Routed offsets remain logical until cache initialization.
             }
             weights_map.emplace(tensor_name,w244);''')
-    return '#include "ps5lm-expert244.hpp"\n'+s
+    return '#include "ps5lm-expert244.hpp"\n'+s[:start]+main+s[end:]
 
 
 def package(s):
