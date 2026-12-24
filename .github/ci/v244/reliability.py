@@ -87,9 +87,7 @@ def images(s):
     s=sub(s,a,'''const bool complete244 = actual244 == expected244 && (!ctx_dft || nwrite_dft > 0);
                     // The two existing switch clients reserve these names. Fail closed
                     // even when they predate the explicit strict244 request flag.
-                    const bool managed244 = filename.size()==41 && filename.substr(37)==".bin" &&
-                        (filename.compare(0,5,"a244-")==0 || filename.compare(0,5,"qw13-")==0) &&
-                        filename.find_first_not_of("0123456789abcdef",5)==37;
+                    const bool managed244 = ps5lm_ssd::managed_name244(filename);
                     if ((task.slot_action.strict244 || managed244) && !complete244) {
                         ps5lm13::log("slot244 op=reject expected=%zu points=%zu draft_B=%zu",
                             expected244, actual244, size_t(nwrite_dft));
@@ -115,6 +113,10 @@ def images(s):
                         {"requested", expected244}, {"points", actual244}, {"skipped", skipped244},
                         {"target_B", STEM}, {"checkpoints_B", STEM_ckpt}, {"draft_B", STEM_dft},
                         {"complete", complete244}};
+                    // A target-only image has no draft append log. Bind its receipt
+                    // to the managed filename without logging arbitrary client paths.
+                    if (complete244 && !ctx_dft && ps5lm_ssd::managed_name244(filename))
+                        ps5lm13::log("slot_file244 op=OP name=%s bytes=%zu",filename.c_str(),size_t(res->n_bytes));
                     ps5lm13::log("slot244 op=OP tokens=%zu bytes=%zu points=%zu draft_B=%zu requested=%zu skipped=%zu complete=%d",
                         size_t(slot->prompt.tokens.size()),size_t(res->n_bytes),actual244,size_t(STEM_dft),
                         expected244, skipped244, int(complete244));'''.replace('STEM',stem).replace('OP',op))

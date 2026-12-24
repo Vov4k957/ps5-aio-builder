@@ -270,7 +270,7 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
     }
     selected=s;
     if(!trial.select(s,on))return false;
-    trial.persistent_agent=trial.warm_prefix=false;
+    trial.slot_stream_eligible=trial.persistent_agent=trial.warm_prefix=false;
     if(!trial.test)return true;
     if(!session.empty())trial.id+="/"+session;
     if(!storage244::resolve(base,hash(trial.id),!session.empty(),trial.root)){
@@ -285,6 +285,10 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
         trial.tap_mode=="auto" && !trial.separate && !trial.mean && !trial.spine &&
         trial.prefix_adapters(s);
     trial.persistent_agent=trial.warm_prefix && trial.adapters.empty();
+    // select() includes adapter identities, weights and the enabled draft in the
+    // profile key. Temporary trials must never borrow a saved profile's state.
+    trial.slot_stream_eligible=session.empty() &&
+        (trial.persistent_agent || !trial.adapters.empty());
     return true;
 }
 }

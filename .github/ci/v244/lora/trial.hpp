@@ -106,9 +106,8 @@ template<class Map> std::string startup_weights(Map &menu){
 }
 struct Trial {
     bool test=false,separate=false,mean=false,spine=false;
-    // Bound once, after resolving the saved profile. Read-ahead does not
-    // opt LoRA into overlapping checkpoint I/O or fast slot streaming.
-    bool persistent_agent=false,warm_prefix=false;
+    // Independent policies: slot transport never enables prefetch or live I/O overlap.
+    bool persistent_agent=false,warm_prefix=false,slot_stream_eligible=false;
     std::string draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;

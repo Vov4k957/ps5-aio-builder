@@ -56,29 +56,63 @@ struct SlotStream244 {
     }
 };
 
+inline bool managed_name244(const std::string &name){
+    return name.size()==41 && name.compare(37,4,".bin")==0 &&
+        (name.compare(0,5,"a244-")==0 || name.compare(0,5,"qw13-")==0) &&
+        name.find_first_not_of("0123456789abcdef",5)==37;
+}
+
 // Local writes keep the legacy seek and backpatch. On a strict stream the
 // count is known in advance. Any missing point aborts the entire transaction.
 struct Appendix244 {
     SlotStream244 *stream;
     std::ofstream local;
+    uint64_t write_us=0;
     Appendix244(const std::string &path,std::ios::openmode mode,SlotStream244 *dst):stream(dst){
         if(!stream)local.open(path,mode);
     }
     explicit operator bool() const {return stream ? stream->ok : bool(local);}
     void write(const char *p,size_t n){
+        const auto start=ps5lm13::us();
         if(stream)stream->write(p,n);
         else local.write(p,n);
+        write_us+=ps5lm13::us()-start;
     }
     void close(){if(!stream)local.close();}
+};
+
+// One event per point, including early exits. Times are wall-clock us. The
+// stream can buffer bytes; final flush/publication belong to slot_io244.
+struct PointIO244 {
+    const char *op;
+    size_t index;
+    const size_t &bytes;
+    size_t initial;
+    int64_t tokens=0;
+    const char *result="failed";
+    bool reused=false;
+    uint64_t start=ps5lm13::us(),read_us=0,verify_us=0,write_us=0;
+
+    PointIO244(const char *kind,size_t i,const size_t &counter)
+        :op(kind),index(i),bytes(counter),initial(counter){}
+    ~PointIO244(){
+        const uint64_t elapsed=ps5lm13::us()-start;
+        const uint64_t measured=read_us+verify_us+write_us;
+        ps5lm13::log("slot_point244 op=%s index=%zu n=%lld bytes=%zu read_us=%llu verify_us=%llu prepare_us=%llu write_us=%llu reused=%d result=%s",
+            op,index,(long long)tokens,bytes>=initial ? bytes-initial : 0,
+            (unsigned long long)read_us,(unsigned long long)verify_us,
+            (unsigned long long)(elapsed>=measured ? elapsed-measured : 0),
+            (unsigned long long)write_us,int(reused),result);
+    }
 };
 
 // Compare immutable, already owned cache data with a fully validated slot
 // point. An identical token count or digest alone never authorizes reuse.
 template<class C>
-bool identical244(const Ticket &t,const C &c){
+bool identical244(const Ticket &t,const C &c,bool paired){
 #if defined(O_NOFOLLOW)
     if(t.state.load(std::memory_order_acquire)!=1 || !t.owns_file || t.cancelled() ||
-       !t.hash || t.n13!=c.n_tokens || !t.sizes[0] || !t.sizes[1] ||
+       !t.hash || t.n13!=c.n_tokens || !t.sizes[0] || (t.sizes[1]!=0)!=paired ||
        t.sizes[0]!=c.data_tgt.size() || t.sizes[1]!=c.data_dft.size() ||
        t.sizes[2]!=c.data_spec.size())return false;
     constexpr size_t block=256u*1024u;
@@ -106,7 +140,7 @@ bool identical244(const Ticket &t,const C &c){
         ::read(fd,tmp.get(),1)==0 && hash==t.hash;
     return ::close(fd)==0 && same;
 #else
-    (void)t;(void)c;
+    (void)t;(void)c;(void)paired;
     return false;
 #endif
 }
