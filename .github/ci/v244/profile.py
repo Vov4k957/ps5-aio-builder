@@ -98,20 +98,21 @@ static bool state(''')
         j["pending244"]=wnext;
     }''')
     s=sub(s,'    confirmed=factory_menu();','''    confirmed=factory_menu();
-    confirmed244=active244=selected244=ltrial::defaults;
-    if(ltrial::draft(confirmed244).empty())confirmed.at("--spec-type")="none";''')
+    confirmed244=active244=selected244=ltrial::startup_weights(confirmed);''')
     s=sub(s,'if(valid_menu(good)) { confirmed=good; has_confirmed=true; }','''if(valid_menu(good)) {
                     const bool same=j.value("catalog244",std::string{})==ltrial::catalog;
-                    auto saved=same?j.value("good244",ltrial::defaults):ltrial::defaults;
+                    auto saved=same?j.value("good244",std::string{}):std::string{};
                     if(!same && j.contains("catalog244")){
                         recovered=true;
                         j.erase("pending");
-                        reason18="PS5LM · Состав PKG изменился. Выберите модули заново.";
+                        reason18="PS5LM · Состав PKG изменился. Проверьте модули по умолчанию.";
                     }
-                    if(!ltrial::valid(saved)||saved[0]>'1'){saved=ltrial::defaults;recovered=true;}
-                    if(ltrial::draft(saved).empty())good.at("--spec-type")="none";
-                    if(!ltrial::compatible(saved,good)){saved=ltrial::defaults;recovered=true;}
-                    if(ltrial::draft(saved).empty())good.at("--spec-type")="none";
+                    const bool usable=ltrial::valid(saved) && saved[0]<='1';
+                    if(usable && ltrial::draft(saved).empty())good.at("--spec-type")="none";
+                    if(!usable || !ltrial::compatible(saved,good)){
+                        saved=ltrial::startup_weights(good);
+                        if(same)recovered=true;
+                    }
                     confirmed244=saved;confirmed=good;has_confirmed=true;
                 }''')
     a='auto candidate=upgrade22(j.at("pending").get<Map>());'

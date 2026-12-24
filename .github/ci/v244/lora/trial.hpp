@@ -77,6 +77,33 @@ template<class Map> bool compatible(const std::string &s,const Map &m){
     }
     return !custom || (m.at("-np")=="1" && m.at("PS5LM_PAIR_FINAL")!="index244");
 }
+inline constexpr char pi_xhigh_sha[]="5ae69d13c949e99c70db637a5889a35a8f29e5ad0b3234e1ff37852f9100d8ff";
+inline constexpr char agention_q4km_sha[]="a7df57cf2a5a7ff681dc2fe4570edca4e9ad020470d90f56a9088f7d1ef4eb2d";
+
+// Only for first use or a catalog reset. An explicit saved zero remains zero.
+template<class Map> std::string startup_weights(Map &menu){
+    auto weights=defaults;
+    size_t pi=modules.size(),agent=modules.size();
+    for(size_t i=0;i<modules.size();++i){
+        const auto &m=modules[i];
+        if(!m.reason.empty())continue;
+        if(!m.draft && m.sha==pi_xhigh_sha)pi=i;
+        if(m.draft && !m.spine && m.sha==agention_q4km_sha)agent=i;
+    }
+    if(pi<modules.size()){
+        set(weights,pi,100);
+        if(agent<modules.size() && menu.at("--spec-type")=="draft-dflash2"){
+            for(size_t i=0;i<modules.size();++i)
+                if(modules[i].draft)set(weights,i,i==agent?1:0);
+        }
+    }
+    if(draft(weights).empty())menu.at("--spec-type")="none";
+    if(compatible(weights,menu))return weights;
+    // Keep the existing slot count and pairing policy if custom modules are unavailable.
+    if(compatible(defaults,menu))return defaults;
+    menu.at("--spec-type")="none";
+    return std::string(defaults.size(),'0');
+}
 struct Trial {
     bool test=false,separate=false,mean=false,spine=false;
     // Set once, after binding a persistent, package-verified draft. No

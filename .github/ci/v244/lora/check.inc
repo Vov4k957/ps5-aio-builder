@@ -281,7 +281,7 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
         if(!module_dir244(path,!session.empty(),part++,report))return false;
     }
     trial.persistent_agent=session.empty() && on && s[0]=='0' &&
-        trial.draft_sha=="a7df57cf2a5a7ff681dc2fe4570edca4e9ad020470d90f56a9088f7d1ef4eb2d" &&
+        trial.draft_sha==agention_q4km_sha &&
         trial.tap_mode=="auto" && !trial.separate && !trial.mean && !trial.spine &&
         trial.adapters.empty();
     return true;

@@ -25,7 +25,8 @@ inline void identify(Module &m){
         {"18db7074ff30abf8fb570951147e35c1d0729f440940ed18184817b2edc03871","Agent-Merge Q2_KX"},
         {"df2d819aee92d0d92019915e726a922d5c150e88b95cd524b43fc7df08538c9e","Agent-Merge BF16"},
         {"89282031f49476e02d004559fad160a18e222f79d3306cf66e3f1818ba25ac7e","dymoo A Q8_0"},
-        {"a7df57cf2a5a7ff681dc2fe4570edca4e9ad020470d90f56a9088f7d1ef4eb2d","AgentionAI Agent Q4_K_M"},
+        {agention_q4km_sha,"AgentionAI Agent Q4_K_M"},
+        {pi_xhigh_sha,"Pi XHigh"},
         {"61d0cf4f264877d999c2963fc27a428859efa9906ffe0530d4a76c7d27219155","dymoo B Q8_0"},
         {"f4ac4e9746960dbdbd56f9b82ef8a1cd71014499ce3c40c82c3a526e00e89892","dymoo B BF16"}
     };
