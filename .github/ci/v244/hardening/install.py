@@ -6,6 +6,7 @@ import sys
 import app
 import cache
 import network
+import persistence
 import stream
 
 HERE = Path(__file__).resolve().parent
@@ -30,6 +31,7 @@ def install(root):
     target = root/'patches/0140-ps5lm-hardening.patch'
     if not (root/'patches/0139-v24-4-a.patch').is_file() or target.exists():
         raise ValueError('expected 0139 and no previous hardening patch')
+    persistence.check_framing((llama/'src/llama-context.cpp').read_text())
     chunks = []
     def emit(name, old, new):
         if not new.endswith('\n'):

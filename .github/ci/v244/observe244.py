@@ -13,6 +13,7 @@ def measured(t,c):
     inp=single('request').get('in')
     end=single('request_end')
     timing=single('timing2311')
+    backend=single('sampling').get('backend')
     cached,fresh,out=[role.get(k) for k in ('cached','eval','output')]
     valid=(all(type(x) is int and x>=0 for x in (cached,fresh,out,inp)) and
            cached+fresh==inp and out>0 and role.get('cancelled')==0 and
@@ -34,6 +35,7 @@ def measured(t,c):
     residual=joined-traced if joined is not None and joined>=traced else None
     # End-to-end interval after first token, including finalization.
     return dict(consistent=valid and aligned,input=inp,cached=cached,fresh=fresh,output=out,
+                backend_selected=bool(backend) if backend in (0,1) else None,
                 writer_wait_us=joined,writer_traced_us=traced,writer_unattributed_us=residual,
                 coalesced=t.get('coalesce244',[]),read_overlaps=sum(x.get('overlap')==1 for x in waits),
                 timed=timed,timing=timing,after_first_us=window if timed else None,
@@ -71,7 +73,13 @@ def cache_report(t,counts):
     failures=[x for x in t.get('publish',[]) if x.get('ok')==0]
     failed_prefix=sum(x.get('save')=='failed' for x in t.get('prefix',[]))
     plan=t.get('prefix244',[])
+    # A successful disk lookup can be superseded by a rewind or a fallback.
+    # Attribute only a final, reconciled snapshot to the startup manifest.
+    picks=t.get('snapshot244',[])
+    origin=picks[0].get('manifest') if len(picks)==1 else None
+    manifest=bool(origin) if consistent and src=='snapshot' and origin in (0,1) else None
     return dict(plan=plan,warm=final.get('warm'),candidate=final.get('candidate'),
+                snapshot_from_manifest=manifest,preflight=t.get('sys_preflight244',[]),
                 prefix_writes=t.get('prefix',[]),system_attempts=t.get('restore',[]),
                 attempts=len(reads),verified=len(verified),system_verified=len(checked),
                 applied_verified=applied,source=src if consistent else None,
@@ -91,7 +99,7 @@ def writer_report(rows,task):
     idle=[]
     for at,msg in rows:
         kind=msg.partition(' ')[0]
-        if kind not in ('capture','publish','writer_wait','cache244','idle_failed','idle_saved','idle_recovered'):continue
+        if kind not in ('capture','publish','writer_wait','cache244','idle_failed','idle_saved','idle_recovered','idle_manifest'):continue
         f=trace_fields(kind,msg)
         if kind.startswith('idle_'):
             idle.append(dict(event=kind,at_ms=at,**f))
@@ -119,6 +127,9 @@ def writer_report(rows,task):
 
 def trace_fields(name,m):
     d={k:int(v) for k,v in re.findall(r'\b(\w+)=(-?\d+)(?= |$)',m)}
+    if name=='sys_preflight244':
+        skipped=re.search(r'\bskip=(limit|unknown)(?= |$)',m)
+        if skipped:d['skip']=skipped[1]
     if name in ('reads244','traffic244'):
         source=re.search(r'\bsource=(moe|ple|other)(?= |$)',m)
         if source:d['source']=source[1]

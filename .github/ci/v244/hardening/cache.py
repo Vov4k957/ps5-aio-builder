@@ -1,5 +1,6 @@
 """Lock cache reuse to the installed model, selected modules and live adapters."""
 from edit import once
+import persistence
 
 
 def identity(s):
@@ -69,6 +70,7 @@ def package(s):
 
 
 def server(s):
+    s = persistence.idle(s)
     s = once(s,'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp);',
              'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp, params_base.lora_adapters);')
     # Only a frozen, isolated trial may publish a prefix using active LoRA.
@@ -109,12 +111,14 @@ LOAD = 'load_manifest(std::unordered_set<std::string> & keep_files)'
 
 
 def header(s):
+    s = persistence.header(s)
     s = once(s,'const pmf1_fingerprint * manifest_fp = nullptr);',
              'const pmf1_fingerprint * manifest_fp = nullptr,\n                        '+LIVE+' = {});')
     return once(s,LOAD,LOAD[:-1]+', '+LIVE+')')
 
 
 def scheduler(s):
+    s = persistence.scheduler(s)
     s = once(s,'const pmf1_fingerprint * manifest_fp) {',
              'const pmf1_fingerprint * manifest_fp, '+LIVE+') {')
     s = once(s,LOAD,LOAD[:-1]+', '+LIVE+')')
