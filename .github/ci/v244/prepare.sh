@@ -4,6 +4,9 @@ ci=$(cd "$(dirname "$0")" && pwd)
 export PYTHONDONTWRITEBYTECODE=1
 python3 "$ci/install.py" "$PWD"
 bash scripts/apply-patches.sh "$PWD/third_party/llama.cpp" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
+# Generate against the final Swift/LoRA sources. Keep 0108, 0109 and 0110 intact.
+python3 "$ci/hardening/install.py" "$PWD"
+bash scripts/apply-patches.sh "$PWD/third_party/llama.cpp" "$PWD"/patches/*.patch "$PWD"/patches/fleet/*.patch
 # Publish only the declarative ABI. No controller or desktop executable.
 app="$PWD/ps5/app"
 llama="$PWD/third_party/llama.cpp"

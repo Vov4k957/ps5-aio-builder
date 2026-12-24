@@ -1,0 +1,54 @@
+"""Generate 0140 from the actual post-0139 sources on the disposable runner."""
+import difflib
+from pathlib import Path
+import sys
+
+import app
+import cache
+import network
+import stream
+
+HERE = Path(__file__).resolve().parent
+TRANSFORMS = {
+    'tools/server/ps5lm-identity232.hpp': cache.identity,
+    'tools/server/server-context.cpp': cache.server,
+    'tools/server/server-slot-sched.h': cache.header,
+    'tools/server/server-slot-sched.cpp': cache.scheduler,
+    'tools/server/server-http.cpp': network.http,
+    'src/llama-mmap.cpp': stream.mmap,
+    'src/llama-model.h': stream.model_h,
+    'src/llama-model.cpp': stream.model,
+    'src/llama-moe-cache.h': stream.moe_h,
+    'src/llama-moe-cache.cpp': stream.moe,
+    'src/models/qwen4exp.cpp': stream.ple,
+    'src/llama-context.cpp': stream.context,
+}
+
+
+def install(root):
+    llama = root/'third_party/llama.cpp'
+    target = root/'patches/0140-ps5lm-hardening.patch'
+    if not (root/'patches/0139-v24-4-a.patch').is_file() or target.exists():
+        raise ValueError('expected 0139 and no previous hardening patch')
+    chunks = []
+    def emit(name, old, new):
+        if not new.endswith('\n'):
+            new += '\n'
+        if new == old:
+            raise ValueError('unchanged source '+name)
+        chunks.extend(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                           'a/'+name if old else '/dev/null', 'b/'+name))
+    header = 'ggml/include/ps5lm-weights244.hpp'
+    if (llama/header).exists():
+        raise ValueError('unexpected weight guard')
+    emit(header, '', (HERE/'identity.hpp').read_text())
+    for name, transform in TRANSFORMS.items():
+        old = (llama/name).read_text()
+        emit(name, old, transform(old))
+    app.install(root/'ps5/app')
+    with target.open('x') as out:
+        out.writelines(chunks)
+
+
+if __name__ == '__main__':
+    install(Path(sys.argv[1]).resolve())

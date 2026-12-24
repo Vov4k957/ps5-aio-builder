@@ -1,0 +1,142 @@
+"""Lock cache reuse to the installed model, selected modules and live adapters."""
+from edit import once
+
+
+def identity(s):
+    # Upgrade both receipt formats. Do not change the aggregate (paths and
+    # full digests) for unchanged weights or invalidate the user's slots.
+    for old,new in (
+        ('0x5053354841534803ull','0x5053354841534804ull'),
+        ('0x5053354841534813ull','0x5053354841534814ull'),
+        ('hash,changed=0,change_ns=0;', 'hash,changed=0,change_ns=0,sample244=0;'),
+        ('sizeof(Row)==11*sizeof(U)','sizeof(Row)==12*sizeof(U)'),
+        ('a.change_ns==b.change_ns;', 'a.change_ns==b.change_ns && a.sample244==b.sample244;'),
+        ('template<class H> bool inspect(', 'template<class H> bool metadata244('),
+    ):
+        s = once(s,old,new)
+    a = 'constexpr U sealed_schema='
+    s = once(s,a,'''template<class H> bool inspect(const Part&p,Row&r,Report report=nullptr,bool after=false){
+    if(!metadata244<H>(p,r,report,after))return false;
+    std::string pages;
+    if(!weights244::pages(p.path,r.bytes,pages)){
+        if(report)report(r,after?"after":"before","sample",0);
+        return false;
+    }
+    r.sample244=digest<H>(pages.data(),pages.size());
+    return true;
+}
+'''+a)
+    s = once(s,'x.path!=y.path || x.bytes!=y.bytes',
+             '''x.path!=y.path || x.bytes!=y.bytes ||
+           x.seconds!=y.seconds || x.nanos!=y.nanos || x.sample244!=y.sample244''')
+    return '#include "ps5lm-weights244.hpp"\n'+s
+
+
+def package(s):
+    # The package scanner runs before the server. Invalidate its independent
+    # verification receipts too, including the canonical Swift hash receipt.
+    a = 'const auto key=hash(seal+":"+std::to_string(st.st_size)'
+    s = once(s,a,'''std::string sampled244;
+        if(!weights244::pages(path,uint64_t(st.st_size),sampled244))return {};
+        samples.append(sampled244);
+        '''+a)
+    a = 'const auto stamp=hash("swift-main-v1:"+inventory.seal+":"+hash(name)+":"+'
+    s = once(s,a,'''std::string sampled244;
+    if(!weights244::pages(name,m.bytes,sampled244))return false;
+    const auto stamp=hash("swift-main-v2:"+inventory.seal+":"+hash(sampled244)+":"+hash(name)+":"+''')
+    # Never bind an adapter to a persisted KV state on a sampled hash alone.
+    # A fresh inventory has no previous hash table, so this is a full SHA.
+    s = once(s,'bool full_scan=false;', '''bool full_scan=false;
+    std::vector<std::string> reused_paths244;''')
+    s = once(s,'return after[key]=it->second;', '''reused_paths244.push_back(path);
+            return after[key]=it->second;''')
+    a = 'if(!trial.select(s,on))return false;'
+    s = once(s,a,a+'''
+    if(!full && !trial.adapters.empty()){
+        Inventory check;
+        const auto &reused244=inventory.reused_paths244;
+        for(size_t i=0;i<modules.size();++i){
+            const auto &m=modules[i];
+            if(m.draft || !get(s,i) ||
+               std::find(reused244.begin(),reused244.end(),m.path)==reused244.end())continue;
+            struct stat st{};
+            if(::stat(m.path.c_str(),&st) || !S_ISREG(st.st_mode) ||
+               st.st_size<24 || uint64_t(st.st_size)!=m.bytes ||
+               check.fingerprint(m.path,st)!=m.sha)return false;
+        }
+    }''')
+    return '#include "../../third_party/llama.cpp/ggml/include/ps5lm-weights244.hpp"\n'+s
+
+
+def server(s):
+    s = once(s,'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp);',
+             'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp, params_base.lora_adapters);')
+    # Only a frozen, isolated trial may publish a prefix using active LoRA.
+    # The ordinary base path remains adapter-free. aLoRA and steered requests
+    # can have different state for the same token prefix.
+    a = '    void save_sys_anchor(server_slot & slot, const int64_t n_tokens_cur) {'
+    s = once(s,a,'''    static bool prefix_profile244(const server_slot &slot) {
+        if (!slot.task || !slot.task->params.lora.empty() ||
+            slot.task->params.introspect.want_interventions() ||
+            slot.alora_invocation_start >= 0) return false;
+        const auto &t=ltrial::trial;
+        if (!t.test) return slot.lora.empty() && slot.prompt.lora.empty();
+        return !t.root.empty() && t.same(slot.lora,slot.prompt.lora);
+    }
+
+'''+a+'''
+        if (!prefix_profile244(slot)) return;''')
+    for old,new in (
+        ('task.n_tokens_shared==0 && get_task_lora(task).empty() && task.type==SERVER_TASK_TYPE_COMPLETION',
+         '''task.n_tokens_shared==0 && task.params.lora.empty() && !task.params.introspect.want_interventions() &&
+            ltrial::trial.valid_list(get_task_lora(task)) && task.type==SERVER_TASK_TYPE_COMPLETION'''),
+        ('void recovery13(server_slot & slot,int64_t n) {',
+         'void recovery13(server_slot & slot,int64_t n) {\n        if (!prefix_profile244(slot)) return;'),
+        ('sys_boundary && sys_cache && !near_boundary', 'sys_boundary && sys_cache && prefix_profile244(slot) && !near_boundary'),
+        ('!slot.task->is_stateless() && slot.lora.empty() && slot.can_split()',
+         '!slot.task->is_stateless() && prefix_profile244(slot) && slot.can_split()'),
+        ('!slot.task->is_stateless() && slot.lora.empty()) {',
+         '!slot.task->is_stateless() && prefix_profile244(slot)) {'),
+        ('slot.lora.empty() ? sys_cache->find(slot.task->tokens)', 'prefix_profile244(slot) ? sys_cache->find(slot.task->tokens)'),
+    ):
+        s = once(s,old,new)
+    # A failed compute must be marked aborted before release can save KV.
+    return once(s,'send_error(slot, err);','slot.aborted13=true;\n                            send_error(slot, err);')
+
+
+LIVE = 'const std::vector<common_adapter_lora_info> &live244'
+LOAD = 'load_manifest(std::unordered_set<std::string> & keep_files)'
+
+
+def header(s):
+    s = once(s,'const pmf1_fingerprint * manifest_fp = nullptr);',
+             'const pmf1_fingerprint * manifest_fp = nullptr,\n                        '+LIVE+' = {});')
+    return once(s,LOAD,LOAD[:-1]+', '+LIVE+')')
+
+
+def scheduler(s):
+    s = once(s,'const pmf1_fingerprint * manifest_fp) {',
+             'const pmf1_fingerprint * manifest_fp, '+LIVE+') {')
+    s = once(s,LOAD,LOAD[:-1]+', '+LIVE+')')
+    s = once(s,'load_manifest(keep_files);','load_manifest(keep_files,live244);')
+    a = 'for (const auto * st : disk_states) {\n        serialized_state ss;'
+    s = once(s,a,'''for (const auto * st : disk_states) {
+        if (!ltrial::trial.valid_list(st->prompt.lora)) continue;
+        serialized_state ss;''')
+    # PMF1 stores only paths and scales. Never compare a pointer from disk or
+    # relax are_lora_equal. Bind each reference by ordinal after CRC + fp,
+    # within the constructor only. Also covers the .previous read on index244.
+    a = '    std::vector<common_adapter_lora_info> lora_table(n_loras);'
+    if s.index('hdr.fp != manifest_fp_') >= s.index(a):
+        raise ValueError('PMF fingerprint must precede adapter binding')
+    s = once(s,a,'''    const auto &profile244=ltrial::trial;
+    if(n_loras!=live244.size() || !profile244.valid_list(live244) ||
+       (n_loras && (!profile244.test || profile244.root.empty())))return false;
+'''+a)
+    a = '        for (uint32_t li = 0; li < n_lora_refs; ++li) {'
+    s = once(s,a,'        if (n_lora_refs!=live244.size())return false;\n'+a)
+    s = once(s,'st.prompt.lora.push_back(lora_table[idx]);','''const auto &saved244=lora_table[idx];
+            const auto &active244=live244[li];
+            if(saved244.path!=active244.path || saved244.scale!=active244.scale)return false;
+            st.prompt.lora.push_back(active244);''')
+    return s

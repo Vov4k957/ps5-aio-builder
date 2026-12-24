@@ -1,0 +1,86 @@
+"""Title-side changes after the final menu/profile overlays."""
+from pathlib import Path
+from edit import once
+from cache import package
+
+
+def settings(s):
+    # The pinned title retains just the UI keys. Use the existing defaults
+    # independently for malformed fields, including a corrupt download_dir.
+    a = '    s.sounds        = j.value("sounds", s.sounds);'
+    i = s.index(a)
+    j = s.index('    return s;', i)
+    fields = ['sounds', 'tools', 'introspect', 'report_kernel_log', 'report_explained']
+    keys = fields + ['scratch_limit_gib', 'download_dir']
+    if any(s[i:j].count('j.value("'+k+'"') != 1 for k in keys) or s[i:j].count('j.value(') != len(keys):
+        raise ValueError('review saved title UI keys')
+    body = ''.join(f'    if (j.contains("{k}") && j.at("{k}").is_boolean()) s.{k}=j.at("{k}").get<bool>();\n'
+                   for k in fields)
+    s = s[:i]+body+'''    if (j.contains("scratch_limit_gib") && j.at("scratch_limit_gib").is_number_unsigned() &&
+        j.at("scratch_limit_gib").get<uint64_t>() <= UINT32_MAX)
+        s.scratch_limit_gib=j.at("scratch_limit_gib").get<uint32_t>();
+    if (j.contains("download_dir") && j.at("download_dir").is_string())
+        s.download_dir=j.at("download_dir").get<std::string>();
+'''+s[j:]
+    return '#include "save244.hpp"\n'+once(s, r'''    std::ofstream out(path);
+    out << j.dump(2) << "\n";
+    return (bool) out;''', '    return save244::publish(path,j,2);')
+
+
+def market(s):
+    s = once(s, r'''    std::ofstream(data_path("downloads.json")) << j.dump(1) << "\n";''',
+             r'''    if (!save244::publish(data_path("downloads.json"),j,1))
+        ps5lm::log_line("downloads: could not publish queue\n");''')
+    return '#include "save244.hpp"\n'+once(s, '''    for (const auto & e : j) {
+        Download d;''', '''    for (const auto & e : j) {
+        if (!e.is_object()) continue;
+        bool valid = true;
+        for (const auto *key : {"repo","file","sha256","dir","state","note","save_as","revision"})
+            if (e.contains(key) && !e.at(key).is_string()) valid = false;
+        for (const auto *key : {"bytes","resume"})
+            if (e.contains(key) && !e.at(key).is_number_unsigned()) valid = false;
+        if (!valid) continue;
+        Download d;''')
+
+
+def profile(s):
+    # The frequent public telemetry snapshot is disposable. Only the durable
+    # menu state must reach the drive before the old file is replaced.
+    return once(s, 'offset==body.size() && (!snapshot || ::fchmod(fd,0644)==0)',
+                'offset==body.size() && (snapshot ? ::fchmod(fd,0644)==0 : ::fsync(fd)==0)')
+
+
+def title(s):
+    # Keep the 70-entry signed menu and the user-selected Windows environment.
+    a = 'if (settings.tools && std::find(args.begin(), args.end(), "--tools") == args.end()) {'
+    s = '#include <unistd.h>\n'+once(s,a,'''// Require same-origin browser requests even with scratch tools disabled.
+        args.insert(args.end(), {"--cors-origins", "localhost"});
+        '''+a)
+    a = 'int64_t  trim_due = 0, last_trim = last, last_figures = last;'
+    s = once(s,a,a+r'''
+    // Opt in once at launch. No disk polling and no change in input cadence.
+    const bool slow244 = ::access(data_path("busy-fps-10").c_str(), F_OK)==0;
+    int64_t touch244=last, drawn244=last;
+    ps5lm::log_line("dashboard244 busy_fps=%d\n",slow244?10:60);''')
+    a = '''        if (ui_ok) {
+            render();
+            if (n % 60 == 45 && !take_request_file(data_path("screenshot")).empty()) {'''
+    return once(s,a,'''        const bool capture244=ui_ok && n%60==45 && !take_request_file(data_path("screenshot")).empty();
+        if (pad_active || usb.keyboard_activity || usb.mouse_activity)
+            touch244=now;
+        const bool skip244 = slow244 && live.state==ServerState::generating &&
+            !restart_at && !capture244 && now-touch244>2000000 && now-drawn244<100000;
+        if (ui_ok && !skip244) {
+            drawn244=now;
+            render();
+            if (capture244) {''')
+
+
+def install(app):
+    sources = {"main.cpp":title, "market.cpp":market, "settings.cpp":settings,
+               "profile11.inc":profile, "package.hpp":package}
+    changed = {f:op((app/f).read_text()) for f,op in sources.items()}
+    with (app/'save244.hpp').open('x') as out:
+        out.write(Path(__file__).with_name('save.hpp').read_text())
+    for f,body in changed.items():
+        (app/f).write_text(body)
