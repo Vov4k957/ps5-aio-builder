@@ -255,7 +255,7 @@ struct Interface {
         if(q.op=='w'){
             if(active()||p.temporary15||p.active!=p.confirmed||p.active244!=p.confirmed244||
                q.values!=p.active||q.ui!=p.live_ui24||q.weights!=p.active244||
-               !ltrial::trial.persistent_agent)return reject("warm_profile");
+               !ltrial::trial.warm_prefix)return reject("warm_profile");
             reason=std::string(ltrial::prefix_hint.started.load()?"warm_busy":prefix.start())+"_"+q.owner;
             return false;
         }

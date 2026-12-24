@@ -270,7 +270,7 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
     }
     selected=s;
     if(!trial.select(s,on))return false;
-    trial.persistent_agent=false;
+    trial.persistent_agent=trial.warm_prefix=false;
     if(!trial.test)return true;
     if(!session.empty())trial.id+="/"+session;
     if(!storage244::resolve(base,hash(trial.id),!session.empty(),trial.root)){
@@ -280,10 +280,11 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
     for(const auto &path:{trial.root,trial.root+"/kv",trial.root+"/sys",trial.root+"/slots"}){
         if(!module_dir244(path,!session.empty(),part++,report))return false;
     }
-    trial.persistent_agent=session.empty() && on && s[0]=='0' &&
+    trial.warm_prefix=session.empty() && on && s[0]=='0' &&
         trial.draft_sha==agention_q4km_sha &&
         trial.tap_mode=="auto" && !trial.separate && !trial.mean && !trial.spine &&
-        trial.adapters.empty();
+        trial.prefix_adapters(s);
+    trial.persistent_agent=trial.warm_prefix && trial.adapters.empty();
     return true;
 }
 }

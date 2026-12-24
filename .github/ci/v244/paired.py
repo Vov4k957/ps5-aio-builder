@@ -36,12 +36,14 @@ def server(s):
     original='const int64_t sys13=allow13 ? ps5lm13::boundary(user13,total9,sys_ckpt_min_tokens,origin10,stride10):0;'
     s=sub(s,original,original.replace('sys13=', 'full244=')+'''
                     int64_t sys13=full244;
-                    const bool agent244=ltrial::trial.persistent_agent && package22 &&
+                    const bool prefixAgent244=ltrial::trial.warm_prefix && package22 &&
                         slot.task->params.lora.empty() && slot.task->n_tokens_shared==0;
-                    if(full244>0 && (!ltrial::trial.test || agent244) && params_base.n_parallel==1 &&
+                    // latency.server uses this narrower guard for checkpoint coalescing.
+                    const bool agent244=prefixAgent244 && ltrial::trial.persistent_agent;
+                    if(full244>0 && (!ltrial::trial.test || prefixAgent244) && params_base.n_parallel==1 &&
                        slot.task->role17==ps5lm17::Role::chat && paired12() &&
                        (final23::mode("PS5LM_PAIR_FINAL","guard244") ||
-                        (agent244 && ltrial::prefix_hint.armed.load() &&
+                        (prefixAgent244 && ltrial::prefix_hint.armed.load() &&
                          final23::mode("PS5LM_PAIR_FINAL","base")))){
                         const int64_t gap244=params_base.checkpoint_min_step;
                         if(gap244>0 && stride10>0 && gap244%stride10==0){

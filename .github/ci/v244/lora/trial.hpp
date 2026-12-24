@@ -106,9 +106,9 @@ template<class Map> std::string startup_weights(Map &menu){
 }
 struct Trial {
     bool test=false,separate=false,mean=false,spine=false;
-    // Set once, after binding a persistent, package-verified draft. No
-    // temporary lease may publish a warm prefix for the saved profile.
-    bool persistent_agent=false;
+    // Bound once, after resolving the saved profile. Read-ahead does not
+    // opt LoRA into overlapping checkpoint I/O or fast slot streaming.
+    bool persistent_agent=false,warm_prefix=false;
     std::string draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;
@@ -134,6 +134,16 @@ struct Trial {
         }
         test=test||separate||!adapters.empty()||s[0]>='2';
         return true;
+    }
+    bool prefix_adapters(const std::string &s)const{
+        if(adapters.empty())return true;
+        if(adapters.size()!=1 || pairs!=40 || adapters.front().second!=1.0f)return false;
+        for(size_t i=0;i<modules.size();++i){
+            const auto &m=modules[i];
+            if(!m.draft && m.sha==pi_xhigh_sha && m.path==adapters.front().first)
+                return get(s,i)==100;
+        }
+        return false;
     }
     // Resolve the runtime parameters and the Ready snapshot identically.
     // The menu keeps its original values for signatures and future loads.
@@ -194,7 +204,7 @@ struct PrefixHint244 {
     std::atomic<uint64_t> warm_tokens{0};
     std::atomic<const char *> warm_status{"off"};
     template<class Entries> void remember(const Entries &entries){
-        if(!trial.persistent_agent)return;
+        if(!trial.warm_prefix)return;
         PrefixFiles244 best;
         uint64_t last=0;
         for(const auto &e:entries){
