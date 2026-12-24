@@ -7,12 +7,15 @@ import app
 import cache
 import network
 import persistence
+import sampling244
 import stream
 
 HERE = Path(__file__).resolve().parent
 TRANSFORMS = {
     'tools/server/ps5lm-identity232.hpp': cache.identity,
-    'tools/server/server-context.cpp': cache.server,
+    'tools/server/server-context.cpp': lambda s: sampling244.server(cache.server(s)),
+    'common/common.h': sampling244.params,
+    'common/sampling.cpp': sampling244.sampler,
     'tools/server/server-slot-sched.h': cache.header,
     'tools/server/server-slot-sched.cpp': cache.scheduler,
     'tools/server/server-http.cpp': network.http,
@@ -22,7 +25,7 @@ TRANSFORMS = {
     'src/llama-moe-cache.h': stream.moe_h,
     'src/llama-moe-cache.cpp': stream.moe,
     'src/models/qwen4exp.cpp': stream.ple,
-    'src/llama-context.cpp': stream.context,
+    'src/llama-context.cpp': lambda s: sampling244.context(stream.context(s)),
 }
 
 

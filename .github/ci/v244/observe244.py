@@ -36,6 +36,7 @@ def measured(t,c):
     # End-to-end interval after first token, including finalization.
     return dict(consistent=valid and aligned,input=inp,cached=cached,fresh=fresh,output=out,
                 backend_selected=bool(backend) if backend in (0,1) else None,
+                dflash_sampling=single('sample244') or None,
                 writer_wait_us=joined,writer_traced_us=traced,writer_unattributed_us=residual,
                 coalesced=t.get('coalesce244',[]),read_overlaps=sum(x.get('overlap')==1 for x in waits),
                 timed=timed,timing=timing,after_first_us=window if timed else None,
@@ -200,6 +201,8 @@ def task_report(t,c,linked):
     pool=[x for x in t.get('pool23',[]) if x.get('complete')==x.get('valid')==1 and
           x.get('rc')==0 and 0<=x.get('largest_B',-1)<=x.get('free_B',-1)<=x.get('pool_B',-1)]
     issues=[]
+    if len(t.get('sample244',[]))>1:issues.append('sampling_ambiguous')
+    if any(x.get('mismatch',0)>0 for x in t.get('sample244',[])):issues.append('sampling_mismatch')
     try:
         readiness=expert_tail(t)
         if any(row['failed'] for row in readiness):issues.append('expert_copy_incomplete')

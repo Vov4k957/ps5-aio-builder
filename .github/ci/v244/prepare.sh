@@ -27,7 +27,7 @@ python3 - "$GITHUB_WORKSPACE/PS5LM-Link-interface.zip" <<'PYTHON'
 import hashlib,json,pathlib,sys,zipfile
 schema=pathlib.Path('schema.tsv').read_bytes()
 sha=hashlib.sha256(schema).hexdigest()
-if sha!='3c9869e75a38975118f7697e7880fb8f5576f653de0a405e365c611ebc67b6c8':raise SystemExit("Link menu differs from the paired Windows build")
+if sha!='f228c4da63546fe17f41d43fd4bcf798dd81492d67d288780e3485ada8fbc8b0':raise SystemExit("Link menu differs from the paired Windows build")
 with zipfile.ZipFile(sys.argv[1],"x",zipfile.ZIP_DEFLATED) as z:
     z.write("schema.tsv")
     z.write("owner.pub")

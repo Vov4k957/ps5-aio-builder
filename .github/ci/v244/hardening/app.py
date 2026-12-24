@@ -2,6 +2,7 @@
 from pathlib import Path
 from edit import once
 from cache import package
+import sampling244
 
 
 def settings(s):
@@ -78,7 +79,9 @@ def title(s):
 
 def install(app):
     sources = {"main.cpp":title, "market.cpp":market, "settings.cpp":settings,
-               "profile11.inc":profile, "package.hpp":package}
+               "profile11.inc":profile, "package.hpp":package,
+               "profile11.hpp":sampling244.menu, "dashboard.cpp":sampling244.dashboard,
+               "groups.inc":sampling244.groups}
     changed = {f:op((app/f).read_text()) for f,op in sources.items()}
     with (app/'save244.hpp').open('x') as out:
         out.write(Path(__file__).with_name('save.hpp').read_text())
