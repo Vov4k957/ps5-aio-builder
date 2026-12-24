@@ -232,7 +232,7 @@ def dashboard(s):
             enabled244_=true;
         }else{
             const int n=ltrial::get(preview244_,index);
-            const int pct=ok?(n?0:100):std::clamp(n+delta*(fine244_?1:5),0,100);
+            const int pct=ok?(n?0:100):std::clamp(n+delta*(fine244_?1:5),0,ltrial::max_lora_pct);
             ltrial::set(preview244_,index,pct);
         }
         feedback.play(Cue::toggle);return;
@@ -253,7 +253,7 @@ def dashboard(s):
         const int count=int(ltrial::modules.size())+2;
         const int first=std::clamp(module244_-3,0,std::max(0,count-page11));
         put(l,f.semibold,"DFlash2, DSpine2 и LoRA",kLeft,kTitleY,44,kInk);
-        put(l,f.regular,"X   Выбор     Влево / вправо   Доля LoRA     Треугольник   Шаг "+
+        put(l,f.regular,"X   Выбор     Влево / вправо   Вес LoRA     Треугольник   Шаг "+
             std::string(fine244_?"1%":"5%")+"     O   Отмена",kLeft,kListY-30,22,kInk2);
         put(l,f.regular,std::to_string(module244_+1)+" / "+std::to_string(count),
             kRight-28,kListY-30,22,kInk2,gfx::Align::right);

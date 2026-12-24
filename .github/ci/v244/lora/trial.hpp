@@ -26,6 +26,8 @@ struct Module {
 inline std::vector<Module> modules;
 inline std::string catalog,defaults;
 constexpr size_t max_modules=256;
+constexpr int max_lora_pct=200;
+static_assert(max_lora_pct<=255,"LoRA weight must fit in the module byte");
 inline const char hex[]="0123456789abcdef";
 inline int get(const std::string &s,size_t i){
     auto digit=[](char c){return c<='9'?c-'0':c-'a'+10;};
@@ -35,7 +37,7 @@ inline void set(std::string &s,size_t i,int n){
     s.at(2*i+1)=hex[n/16];s.at(2*i+2)=hex[n%16];
 }
 // Per-module byte. Draft: 0 off, 1 automatic, 2 attn_mix, 3 hc_mean.
-// Adapter: 0 off, 1..100 percent. Existing automatic profiles keep code 1.
+// Adapter: 0 off, 100 is unit scale. Larger percentages amplify the adapter.
 inline const char *mode(int code){
     return code==3?"hc_mean":code==2?"attn_mix":code==1?"auto":"off";
 }
@@ -49,7 +51,10 @@ inline bool valid(const std::string &s){
     for(size_t i=0;i<modules.size();++i){
         const auto &m=modules[i];const int n=get(s,i);
         if(!n)continue;
-        if((m.spine&&n!=1)||!m.reason.empty()||n>100||(m.draft&&(n>3||++drafts>1)))return false;
+        if((m.spine&&n!=1)||!m.reason.empty())return false;
+        if(m.draft){
+            if(n>3||++drafts>1)return false;
+        }else if(n>max_lora_pct)return false;
         // A deliberate mismatch with a declared tap is diagnostic-only.
         if(m.draft&&n>1&&m.origin!="default"&&m.tap!=mode(n)&&s[0]<'2')return false;
     }

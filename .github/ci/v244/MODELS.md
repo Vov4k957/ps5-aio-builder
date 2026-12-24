@@ -76,7 +76,7 @@ Hermes XHigh F16 и F32 сравнивайте по отдельности. Вы
 | Pi-Agent без номера · дубль v5 | [Qwen4-35B-A3B-Pi-Agent-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
 | Pi-Agent KL-DPOP | [Qwen4-35B-A3B-Pi-Agent-KL-DPOP-LoRA-F16.gguf](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/resolve/main/Qwen4-35B-A3B-Pi-Agent-KL-DPOP-LoRA-F16.gguf?download=true) | [Файлы](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-LoRA/tree/main) |
 
-Варианты точности одной LoRA лучше сравнивать по очереди. В меню у каждого адаптера собственный множитель от 0 до 100 %. 100 % даёт коэффициент 1 поверх масштаба адаптера. 0 % исключает загрузку. Сумма не нормируется. Начните с одного адаптера, затем проверьте сочетания.
+Варианты точности одной LoRA лучше сравнивать по очереди. В меню у каждого адаптера свой вес от 0 до 200 %. Значение 0 % исключает загрузку, 100 % сохраняет исходный масштаб адаптера, 125 % умножает его на 1,25, 200 % удваивает. Сумма не нормируется. Начните с одного адаптера, затем проверьте сочетания.
 
 ## DFlash2
 

@@ -144,6 +144,7 @@ static bool state(''')
     return sub(s,'{"build244","A"}','''{"build244","A"},{"linkSettings",{{"version",1},{"schema","A3"},{"settings",70},{"lease",true}}},
                       {"warmPrefix244",phase=="ready" && selected==active && selected244==active244 && ltrial::trial.persistent_agent},
                       {"catalog244",ltrial::catalog},{"modules244",inventory244()},
+                      {"loraMaxPct244",ltrial::max_lora_pct},
                       {"tap244",tap244(selected244,selected.at("--spec-type")=="draft-dflash2")},
                       {"runningTap244",tap244(active244,active.at("--spec-type")=="draft-dflash2")},
                       {"weights244",selected244},{"running244",active244},{"saved244",confirmed244}''')
