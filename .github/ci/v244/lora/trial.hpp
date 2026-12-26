@@ -28,6 +28,13 @@ inline std::string catalog,defaults;
 constexpr size_t max_modules=256;
 constexpr int max_lora_pct=200;
 static_assert(max_lora_pct<=255,"LoRA weight must fit in the module byte");
+// Only the dashboard uses the grid. Saved mixes and Link can use every percent.
+constexpr int lora_step(int weight,int direction,int step,bool confirm){
+    if(confirm && weight==max_lora_pct)return 0;
+    if(confirm)step=25;
+    if(!confirm && direction<0)return weight>0?(weight-1)/step*step:0;
+    return std::min(max_lora_pct,(weight/step+1)*step);
+}
 inline const char hex[]="0123456789abcdef";
 inline int get(const std::string &s,size_t i){
     auto digit=[](char c){return c<='9'?c-'0':c-'a'+10;};

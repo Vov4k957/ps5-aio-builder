@@ -8,6 +8,8 @@ start = block.index("auto dump=[]", block.index("void trace(int il,"))
 end = block.index("dump(miss);", start)
 program = r'''
 #include "ps5lm-expert244.hpp"
+#include "ps5lm-lora1.hpp"
+#include "context244.hpp"
 #include <cassert>
 #include <cstring>
 #include <vector>
@@ -69,7 +71,34 @@ namespace ps5lm22 {
 
 struct Source { unsigned file; uint64_t offs,step244; };
 struct Tensor { int ne[4]; uint64_t nb[3]; };
+void check_controls(){
+    std::string mix="000";
+    for(int pct=0;pct<=200;pct+=25){
+        const int n=ltrial::get(mix,0);
+        assert(n==pct);
+        assert(ltrial::lora_step(n,1,25,false)==std::min(200,n+25));
+        assert(ltrial::lora_step(n,-1,25,false)==std::max(0,n-25));
+        ltrial::set(mix,0,ltrial::lora_step(n,0,25,true));
+    }
+    assert(ltrial::get(mix,0)==0);
+    assert(ltrial::lora_step(37,-1,25,false)==25);
+    assert(ltrial::lora_step(37,1,25,false)==50);
+    assert(ltrial::lora_step(37,0,1,true)==50);
+    assert(ltrial::lora_step(37,1,5,false)==40);
+    assert(ltrial::lora_step(37,-1,1,false)==36);
+    using context244::usage;
+    for(const auto *bad:{"","{}","[]","[null]","[{}]",R"([{"n_ctx":0,"n_prompt_tokens":4}])",
+                         R"([{"n_ctx":50,"n_prompt_tokens":-1}])"})assert(usage(bad)=="—");
+    assert(usage(R"([{"n_ctx":131072,"n_prompt_tokens":0}])")=="0%");
+    assert(usage(R"([{"n_ctx":131072,"n_prompt_tokens":13}])")=="<1%");
+    assert(usage(R"([{"n_ctx":131072,"n_prompt_tokens":65536,"n_decoded":8000}])")=="50%");
+    assert(usage(R"([{"n_ctx":128,"n_prompt_tokens":130}])")=="100%");
+    assert(usage(R"([{"n_ctx":100,"n_prompt_tokens":99},
+                     {"n_ctx":200,"n_prompt_tokens":80,"is_processing":true},
+                     {"n_ctx":400,"n_prompt_tokens":100,"is_processing":true}])")=="40%");
+}
 int main(){
+    check_controls();
     b2310::check_tail();
     @DUMP@
     for(int n:{0,1,255,256,257,2048,4096}){
@@ -84,31 +113,62 @@ int main(){
     assert(ps5lm22::dropped==1);
     using namespace expert244;
     integrated=true;
-    main244.data=8u*1024u*1024u;
-    attached.store(true);
-    apr_ready.store(true);
-    assert(!ready());
-    uint64_t position=main244.data;
-    for(unsigned layer=0;layer<40;++layer){
-        Source src[3]{};
-        for(unsigned p=0;p<3;++p){
-            Tensor t{{p==2?512:2048,p==2?2048:512,256,1},{0,0,width(layer,p)}};
-            src[p].offs=original[layer][p];
-            map(layer,p,src[p],&t);
-            assert(src[p].file==0);
-            bool rejected=false;
-            try { map(layer,p,src[p],&t); }
-            catch(const std::runtime_error &) { rejected=true; }
-            assert(rejected);
+    // Canonical first-shard offsets from the pinned IQ4_XS directory.
+    constexpr uint64_t down[40]={
+        799609504ULL,1275782560ULL,1794062496ULL,2281903008ULL,2751514528ULL,
+        3227687584ULL,3703860640ULL,4191701152ULL,4661312672ULL,5137485728ULL,
+        5613658784ULL,6101499296ULL,6571110816ULL,7047283872ULL,7523456928ULL,
+        8011297440ULL,8480908960ULL,8957082016ULL,9433255072ULL,9921095584ULL,
+        10390707104ULL,10866880160ULL,11343053216ULL,11830893728ULL,12300505248ULL,
+        12776678304ULL,13252851360ULL,13740691872ULL,14210303392ULL,14686476448ULL,
+        15162649504ULL,15650490016ULL,16120101536ULL,16596274592ULL,17072447648ULL,
+        17560288160ULL,18029899680ULL,18506072736ULL,18982245792ULL,19470086304ULL,
+    };
+    constexpr uint64_t delta[3]={152109056,297934848,0};
+    for(const auto &layout:{iq2_s,iq4_xs}){
+        for(auto &bits:mapped)bits.store(0);
+        main244.layout=layout;
+        main244.data=layout.iq4?11067392ULL:8u*1024u*1024u;
+        attached.store(true);
+        apr_ready.store(true);
+        assert(!ready());
+        uint64_t position=main244.data;
+        for(unsigned layer=0;layer<40;++layer){
+            Source src[3]{};
+            for(unsigned p=0;p<3;++p){
+                Tensor t{{p==2?512:2048,p==2?2048:512,256,1},{0,0,layout.width(layer,p)}};
+                // IQ4 offsets come from its authenticated GGUF, not the IQ2 table.
+                main244.original[layer][p]=layout.iq4?down[layer]+delta[p]:iq2_offsets[layer][p];
+                src[p].offs=main244.original[layer][p];
+                Source shifted=src[p];
+                shifted.offs+=32;
+                bool bad_offset=false;
+                try { map(layer,p,shifted,&t); }
+                catch(const std::runtime_error &) { bad_offset=true; }
+                assert(bad_offset && !shifted.step244);
+                Tensor wrong=t;
+                wrong.nb[2]=(layout.iq4?iq2_s:iq4_xs).width(layer,p);
+                bool mismatch=false;
+                try { map(layer,p,src[p],&wrong); }
+                catch(const std::runtime_error &) { mismatch=true; }
+                assert(mismatch && !src[p].step244);
+                map(layer,p,src[p],&t);
+                assert(src[p].file==0);
+                bool rejected=false;
+                try { map(layer,p,src[p],&t); }
+                catch(const std::runtime_error &) { rejected=true; }
+                assert(rejected);
+            }
+            for(unsigned e=0;e<256;++e)for(unsigned p=0;p<3;++p){
+                assert(src[p].offs+e*src[p].step244==position);
+                position+=1024*(layout.iq4?(p==2?576:544):
+                                p==2?(layer<24?392:440):(layer<32?328:392));
+            }
         }
-        for(unsigned e=0;e<256;++e)for(unsigned p=0;p<3;++p){
-            assert(src[p].offs+e*src[p].step244==position);
-            position+=1024*(p==2?(layer<24?392:440):(layer<32?328:392));
-        }
+        assert(position==main244.data+(layout.iq4?17448304640ULL:11458838528ULL) && ready());
+        apr_ready.store(false);
+        assert(!ready());
     }
-    assert(position==main244.data+11458838528ULL && ready());
-    apr_ready.store(false);
-    assert(!ready());
 }
 '''
 with Path("smoke.cpp").open("x") as f:

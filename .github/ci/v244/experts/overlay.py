@@ -1,7 +1,7 @@
 """Overlay on the pinned model and cache after the #60 changes."""
 from pathlib import Path
 import re
-from . import layout
+from . import layout, iq4_layout
 
 HERE = Path(__file__).resolve().parent
 
@@ -12,11 +12,17 @@ def once(s, old, new):
     return s.replace(old, new)
 
 
+def constants(s):
+    values = dict(SOURCE_SHA=layout.SOURCE_SHA, IQ2_BYTES=layout.SOURCE_BYTES,
+                  IQ2_PAYLOAD=layout.PAYLOAD)
+    values.update((key, value) for key, value in vars(iq4_layout).items() if key.isupper())
+    return re.sub(r'@([A-Z0-9_]+)@', lambda m: str(values[m[1]]), s)
+
+
 def header():
     s = (HERE / 'expert.hpp').read_text(encoding='utf8')
     arrays = ',\n'.join('    {'+','.join(f'{v}ULL' for v in group)+'}' for group in layout.OFFSETS)
-    return (s.replace('@OFFSETS@', arrays)
-            .replace('@SOURCE_SHA@', layout.SOURCE_SHA))
+    return constants(once(s,'@OFFSETS@',arrays))
 
 
 def model_plan(s):
@@ -61,14 +67,15 @@ def loader(s):
 
 def package(s):
     anchor = 'inline Inventory inventory;'
-    s = once(s, anchor, anchor + '\n' + (HERE/'check.inc').read_text(encoding='utf8'))
+    checks = '\n'.join((HERE/f).read_text(encoding='utf8') for f in ('iq4.inc','check.inc'))
+    s = once(s, anchor, anchor + '\n' + constants(checks))
     s = once(s, 'if(full&&!inventory.full_scan){', '''if(full&&!inventory.full_scan){
         if(expert244::integrated){
             inventory.full_scan=true;
             if(!verify_main244(expert244::source_path,expert244::ple_path))return false;
         }''')
     return once(s, 'if(!trial.test)return true;', '''if(expert244::integrated){
-        trial.id+=":swift-main-packed-v1:"+std::string(expert244::source_hash);
+        trial.id+=":swift-main-packed-v1:"+expert244::main244.source_hash;
         trial.test=true;
     }
     if(!trial.test)return true;''')
@@ -82,6 +89,9 @@ def app(s):
             notify("PS5LM · Ошибка Swift Packed v1 или PLE. Проверьте обе части в models.");
             return 1;
         }
+        ps5lm13::log("swift244 packed=v1 quant=%s bytes=%llu source_sha256=%s",
+            expert244::main244.layout.iq4?"IQ4_XS":"IQ2_S",(unsigned long long)expert244::main244.bytes,
+            expert244::main244.source_hash.c_str());
     }else if(initial18.model.arch=="qwen4exp" && initial18.model.n_embd==2048 &&
              initial18.model.pkg_tensors==912){
         notify("PS5LM · Замените первую часть Swift в models на Packed v1. Оставьте PLE.");
@@ -152,7 +162,7 @@ def model(s):
         for(const auto &item:ml.stream_srcs){
             if(item.second.idx!=0)continue;
             for(unsigned il=0;il<40;++il)for(unsigned p=0;p<3;++p){
-                if(item.second.offs!=expert244::original[il][p])continue;
+                if(item.second.offs!=expert244::main244.original[il][p])continue;
                 if(seen244[il][p])throw std::runtime_error("Swift Packed duplicate stream");
                 seen244[il][p]=true;
                 ++found244;

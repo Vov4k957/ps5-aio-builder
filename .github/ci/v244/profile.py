@@ -53,17 +53,21 @@ def page(s):
     s=sub(s,'Map effective,edit;', 'Map effective,edit;\n    std::string weights244{};')
     s=sub(s,'Map confirmed, active, selected;', 'Map confirmed, active, selected;\n    std::string confirmed244,active244,selected244;')
     s=sub(s,'return Page{active,{}};', 'return Page{active,{},selected244};')
-    s=sub(s,'struct Profile {', 'bool full_read244(const std::string &root);\nstruct Profile {')
+    s=sub(s,'struct Profile {', 'bool full_read244(const std::string &root,bool &menu);\nstruct Profile {')
     return s
 
 def modules(s):
     s='#include "ps5lm-lora1.hpp"\n'+s
     s=s.replace('n>16384','n>262144').replace('body.size()>16384','body.size()>262144')
-    s=sub(s,'static bool state(','''bool full_read244(const std::string &root){
+    s=sub(s,'static bool state(','''bool full_read244(const std::string &root,bool &menu){
+    // A hint for the early notification only. Profile::open still owns startup.
+    menu=false;
     try{
         const auto raw=read_menu(root+"/menu-state.json");
         if(raw.empty())return false;
         auto j=Json::parse(raw);
+        for(auto key:{"confirmed","pending"})if(j.contains(key)&&j.at(key).is_object()&&
+            j.at(key).contains("PS5LM_HEADLESS"))menu=j.at(key).at("PS5LM_HEADLESS")=="off";
         for(auto key:{"confirmed","pending"})if(j.contains(key)&&
             j.at(key).value("PS5LM_FILE_CHECK",std::string("Быстрый"))!="Быстрый")return true;
     }catch(...){return true;}

@@ -119,14 +119,22 @@ def apply_app(root):
          'groups.inc':(app/'groups.inc').read_text().replace('Генерация и DFlash2','Генерация и модули').replace('Использовать черновую модель для предложения токенов.','X   Черновик DFlash2 или DSpine2 и доли LoRA.'),
          'dashboard.cpp':lt.dashboard((app/'dashboard.cpp').read_text()),
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
+         'context244.hpp':(here/'context244.hpp').read_text(),
+         'stats.cpp':lt.stats((app/'stats.cpp').read_text()),
+         'stats.hpp':lt.sub((app/'stats.hpp').read_text(),'    uint32_t ctx_used  = 0;',
+                            '    std::string context244="—";\n    uint32_t ctx_used  = 0;'),
          'storage244.hpp':(here/'storage244.hpp').read_text(),
          'cache-writer244.hpp':(here/'cache-writer244.hpp').read_text(),
          'prompt_cache_writer.cpp':latency.writer(reliability.writer(cache_writer((app/'prompt_cache_writer.cpp').read_text()))),
          'link-settings.hpp':(here/'link-settings.hpp').read_text()}
     out['groups.inc']=lt.sub(out['groups.inc'],'Как обрабатывать повторяющиеся строки входа.',
         'PLE. mask — читать при подготовке маски. keep — удерживать повторные строки. keep-mask — оба режима.')
-    out['groups.inc']=out['groups.inc'].replace('Порядок чтения экспертов из банка APR.',
-        'Swift Packed v1. Эксперты встроены в первую часть модели.').replace(
+    # Keep packed in the signed profile. Exclude the fixed APR option from the
+    # actual catalogue so navigation, group totals and rendering stay in sync.
+    out['groups.inc']=lt.sub(out['groups.inc'],
+        '    option2(4,"PS5LM_APR236","Порядок чтения экспертов из банка APR."),\n','')
+    out['groups.inc']=lt.sub(out['groups.inc'],'nCatalog2==profile11::count+5+nGroups2',
+        'nCatalog2==(profile11::count-1)+5+nGroups2').replace(
         'Разбивка расчёта и совмещение с чтением.',
         'Для 256 токенов overlap совмещает чтение с общим экспертом, slice делит FFN, both вычисляет попадания заранее.')
     out['auto24.hpp']=ex.once((app/'auto24.hpp').read_text(),'set("PS5LM_APR236","expert",',

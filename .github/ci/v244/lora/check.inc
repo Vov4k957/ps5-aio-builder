@@ -7,7 +7,6 @@
 #include <cstring>
 #include <cerrno>
 #include <fstream>
-#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include "../../third_party/llama.cpp/vendor/hash/sha256/sha256.h"

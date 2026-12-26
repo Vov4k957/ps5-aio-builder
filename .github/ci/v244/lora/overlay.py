@@ -23,6 +23,15 @@ def package(s):
     s=sub(s,'pkg.drafts.size()!=1','ltrial::draft(ltrial::selected).empty()')
     return sub(s,'pkg.drafts.front()','ltrial::draft(ltrial::selected)')
 
+def stats(s):
+    # Parse outside the collector lock, even on a failed poll so we cannot
+    # display an old slot as current after an erase, a reload or an HTTP error.
+    s='#include "context244.hpp"\n'+s
+    a='        double pool = 0, free = 0, heap = 0;'
+    s=sub(s,a,'        const auto usage244=context244::usage(slots);\n'+a)
+    a='        live_.uptime_s = wall - start;'
+    return sub(s,a,a+'\n        live_.context244=usage244;')
+
 def app(s):
     # Keep Link's live log contract. Only a rotated generation moves.
     a='const bool saved_llama = profile11::keep_previous_log(g_files.llama_log);'
@@ -54,7 +63,11 @@ def app(s):
     start='    auto initial18=package10::discover(sandbox_path("/app0/models"));'
     s=sub(s,start,'')
     s=sub(s,'    profile11::Profile profile;','''    const auto scanning244=ps5lm13::us();
-    ltrial::inventory.begin(sandbox_path("/app0/models"),data_root(),profile11::full_read244(data_root()));
+    bool menu_hint244=false;
+    const bool full244=profile11::full_read244(data_root(),menu_hint244);
+    const bool announced244=local_screen && !screen_final::menu_only(choice,menu_hint244) &&
+        notify("PS5LM · Загрузка модели. Проверяем файлы…","loading");
+    ltrial::inventory.begin(sandbox_path("/app0/models"),data_root(),full244);
 '''+start+'''
     if(ltrial::inventory.overflow)notify("PS5LM · В PKG больше 256 дополнительных модулей");
     ltrial::inventory.complete(initial18.error.empty()&&initial18.model.arch=="qwen4exp"&&initial18.model.n_embd==2048);
@@ -64,6 +77,18 @@ def app(s):
         entered244,scanning244-entered244,scanned244-scanning244,timing244.hashed,timing244.reused,
         timing244.scan_bytes,timing244.read_us,timing244.hash_us);
     profile11::Profile profile;''')
+    s=sub(s,'void notify(const char * text,const char * kind="app") {',
+            'bool notify(const char * text,const char * kind="app") {')
+    a='ps5lm13::log("notify2 kind=%s rc=%d elapsed_us=%llu",kind,rc2,ps5lm13::us()-started2);'
+    s=sub(s,a,a+'\n    return rc2==0;')
+    s=sub(s,'StatsCollector & stats, const Live & model_part) {',
+            'StatsCollector & stats, const Live & model_part, bool announced244) {')
+    s=sub(s,'models.start(path, args, stats, model_part);',
+            'models.start(path, args, stats, model_part, announced244);')
+    s=sub(s,'notify("PS5LM: loading the model onto the GPU","loading");',
+            'if(!announced244)notify("PS5LM · Загрузка модели","loading");')
+    s=sub(s,'X — память и статус. X 5 с — остановить модель и открыть меню',
+            'X — память, статус и контекст. X 5 с — остановить модель и открыть меню')
     s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
                      data_root(),linkSettings.active()?linkSettings.owner+"-"+linkSettings.run:std::string{},
                      profile.active.at("PS5LM_FILE_CHECK")!="Быстрый",
@@ -82,13 +107,22 @@ def app(s):
     s=s.replace('put one Qwen4 35B DFlash2 GGUF in the package models folder.', 'выберите совместимый черновик из PKG.')
     s=s.replace('profile.selected!=profile.active','(profile.selected!=profile.active||profile.selected244!=profile.active244)')
     s=sub(s,'const profile11::Page boot11{plan24.live,{}};', 'const profile11::Page boot11{plan24.live,{},profile.active244};')
-    a='screen_final::memory_message(text,m,status,warn);'
-    return sub(s,a,a+r'''
-        if(local_screen && headless && std::strcmp(status,"Генерация ответа")==0){
-            const size_t used=std::strlen(text);
-            const double rate=ltrial::speed.rate(ps5lm13::stats().task.load(),ps5lm13::us());
-            std::snprintf(text+used,sizeof text-used,"\nСкорость — %.1f ток/с",rate);
-        }''')
+    s=sub(s,'auto announce=[&](const pool23::View &m,int64_t now,ServerState state){',
+            'auto announce=[&](const pool23::View &m,int64_t now,ServerState state,const Live *sample244=nullptr){')
+    s=sub(s,'announce(poolView23,now,warned13?ServerState::failed:live.state);',
+            'announce(poolView23,now,warned13?ServerState::failed:live.state,&live);')
+    return sub(s,'char text[192];\n        screen_final::memory_message(text,m,status,warn);',r'''char summary244[192],text[320];
+        screen_final::memory_message(summary244,m,status,warn);
+        if(local_screen && headless){
+            const bool running244=state==ServerState::ready||state==ServerState::generating;
+            const char *usage244=sample244&&running244?sample244->context244.c_str():"—";
+            std::snprintf(text,sizeof text,"%s\nКонтекст — %s",summary244,usage244);
+            if(std::strcmp(status,"Генерация ответа")==0){
+                const size_t used=std::strlen(text);
+                const double rate=ltrial::speed.rate(ps5lm13::stats().task.load(),ps5lm13::us());
+                std::snprintf(text+used,sizeof text-used," · Скорость — %.1f ток/с",rate);
+            }
+        }else std::snprintf(text,sizeof text,"%s",summary244);''')
 
 def capture(s):
     # Patch the 0112 paired target only. Other models retain their upstream path.
@@ -185,8 +219,8 @@ def view(s):
 
 def dash_header(s):
     return sub(s,'int   setting_row_ = 0;', '''int   setting_row_ = 0;
-    bool mix244_=false, fine244_=false, enabled244_=false;
-    int module244_=0;
+    bool mix244_=false, enabled244_=false;
+    int module244_=0, step244_=25;
     std::string preview244_;''')
 
 def dashboard(s):
@@ -199,7 +233,8 @@ def dashboard(s):
             mix244_=false;feedback.play(Cue::back);return;
         }
         if(input.is_pressed(Action::north)){
-            fine244_=!fine244_;feedback.play(Cue::toggle);return;
+            step244_=step244_==25?5:step244_==5?1:25;
+            feedback.play(Cue::toggle);return;
         }
         walk(input,module244_,int(ltrial::modules.size())+2,feedback);
         const bool ok=input.is_pressed(Action::confirm);
@@ -232,7 +267,7 @@ def dashboard(s):
             enabled244_=true;
         }else{
             const int n=ltrial::get(preview244_,index);
-            const int pct=ok?(n?0:100):std::clamp(n+delta*(fine244_?1:5),0,ltrial::max_lora_pct);
+            const int pct=ltrial::lora_step(n,delta,step244_,ok);
             ltrial::set(preview244_,index,pct);
         }
         feedback.play(Cue::toggle);return;
@@ -242,7 +277,7 @@ def dashboard(s):
         preview244_=settings_.config11.weights244;
         if(!ltrial::valid(preview244_))preview244_=ltrial::defaults;
         enabled244_=settings_.config11.value("--spec-type")=="draft-dflash2";
-        mix244_=true;module244_=0;fine244_=false;
+        mix244_=true;module244_=0;step244_=25;
         feedback.play(Cue::select);return;
     }
 '''+a)
@@ -253,8 +288,8 @@ def dashboard(s):
         const int count=int(ltrial::modules.size())+2;
         const int first=std::clamp(module244_-3,0,std::max(0,count-page11));
         put(l,f.semibold,"DFlash2, DSpine2 и LoRA",kLeft,kTitleY,44,kInk);
-        put(l,f.regular,"X   Выбор     Влево / вправо   Вес LoRA     Треугольник   Шаг "+
-            std::string(fine244_?"1%":"5%")+"     O   Отмена",kLeft,kListY-30,22,kInk2);
+        put(l,f.regular,"X   Выбор / LoRA +25%     Влево / вправо   Вес     Треугольник   Шаг "+
+            std::to_string(step244_)+"%     O   Отмена",kLeft,kListY-30,22,kInk2);
         put(l,f.regular,std::to_string(module244_+1)+" / "+std::to_string(count),
             kRight-28,kListY-30,22,kInk2,gfx::Align::right);
         for(int i=first;i<std::min(count,first+page11);++i){

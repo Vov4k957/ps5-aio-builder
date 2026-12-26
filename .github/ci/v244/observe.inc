@@ -10,7 +10,9 @@ struct Obs244 {
     } io[5][3]{};
     IO244 &io244(int p,unsigned file,size_t size){
         // Swift submits separate batches for routed matrices, PLE and token rows.
-        const unsigned kind=file==1?1:(size==335872 || size==401408 || size==450560)?0:2;
+        const bool expert=size==335872 || size==401408 || size==450560 ||
+                          size==544*1024 || size==576*1024;
+        const unsigned kind=file==1?1:expert?0:2;
         return io[p>=1&&p<=4?p:0][kind];
     }
     U waitBytes=0,readyBytes=0,busy=0,skip=0,issued=0,bankPeak=0,banks=0,failed=0,released=0;

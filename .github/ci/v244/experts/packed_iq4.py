@@ -14,21 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import packed_main as main
 from pack import CHUNK, Stream, require, run
 from packed_main import Header, directory_entry, enc, text
+from iq4_layout import (WHOLE_SIZE, WHOLE_SHA, HEAD_SIZE, HEAD_SHA, PLE, PLE_OFFSET,
+                        PLE_BYTES, PLE_SHA, PLE_HEAD_SHA, FIRST_SIZE, FIRST_HEADER_SHA,
+                        PACKED_SIZE, PAYLOAD as EXPERT_BYTES)
 
 MODEL = "Swift-Qwen4-35B-A3B-Abliterated"
 REVISION = "283ac72fc536cc976e976cabead66300469597ad"
 URL = f"https://huggingface.co/andrewting/{MODEL}-GGUF/resolve/{REVISION}/{MODEL}-IQ4_XS.gguf"
 OUTPUT = f"packed-v1/{MODEL}-v2-IQ4_XS-00001-of-00002.gguf"
-WHOLE_SIZE = 32_036_540_544
-WHOLE_SHA = "674981d0147b60277b738143ee4ab6c15d4e9ba8b36788b4b89c831291855491"
-HEAD_SIZE = 11_006_592
-HEAD_SHA = "831ce4b48f76adb3a63dc937ee4e51d530cc0219e4d3c79d8fac355ebc8092cf"
-PLE = "per_layer_token_embd.weight"
-PLE_BYTES = 11_520_258_048
-PLE_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
-FIRST_SIZE = 20_516_282_528
-FIRST_HEADER_SHA = "1834bf39becd41f7839dbf8c1619af6911690d7a32475663ede22bdf640915b4"
-PACKED_SIZE = 20_516_343_296
 PROJECTIONS = ("gate", "up", "down")
 
 
@@ -37,7 +30,7 @@ class IQ4:
     OFFSETS: tuple
     SOURCE_SHA: str
     SOURCE_BYTES = FIRST_SIZE
-    PAYLOAD = 17_448_304_640
+    PAYLOAD = EXPERT_BYTES
 
     @staticmethod
     def widths(layer):
@@ -62,10 +55,9 @@ def split_headers(raw):
     require(whole.start == HEAD_SIZE and list(whole.tensors) == whole.ordered, "noncanonical source order")
     dims, kind, offset = whole.tensors[PLE]
     require(dims == (128, 160003584) and kind == 20 and whole.spans[PLE] == PLE_BYTES and
-            whole.start + offset == 432_673_408, "unexpected IQ4_NL PLE")
+            whole.start + offset == PLE_OFFSET, "unexpected IQ4_NL PLE")
     second = aligned(enc("4sIQQ", b"GGUF", 3, 1, 3) + split_fields(1) + directory_entry(PLE, dims, kind, 0))
-    require(len(second) == 192 and sha256(second).hexdigest() ==
-            "32f2c96b5a92756a497112459f901baf16d8f3d27729c412b6cbd9b8dfd114ad", "PLE header")
+    require(len(second) == 192 and sha256(second).hexdigest() == PLE_HEAD_SHA, "PLE header")
     # Keep every remaining byte, including arbitrary tokenizer metadata and
     # the complete NextN layer. Only the directory offsets after PLE change.
     entries = []

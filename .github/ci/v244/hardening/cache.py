@@ -44,6 +44,11 @@ def package(s):
     a = 'const auto stamp=hash("swift-main-v1:"+inventory.seal+":"+hash(name)+":"+'
     s = once(s,a,'''std::string sampled244;
     if(!weights244::pages(name,m.bytes,sampled244))return false;
+    if(layout.iq4){
+        std::string table_pages244;
+        if(!weights244::pages(ple,uint64_t(table.st_size),table_pages244))return false;
+        table_stamp+=":"+hash(table_pages244);
+    }
     const auto stamp=hash("swift-main-v2:"+inventory.seal+":"+hash(sampled244)+":"+hash(name)+":"+''')
     # Never bind an adapter to a persisted KV state on a sampled hash alone.
     # A fresh inventory has no previous hash table, so this is a full SHA.

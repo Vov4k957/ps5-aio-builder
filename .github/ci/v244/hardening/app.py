@@ -54,7 +54,7 @@ def profile(s):
 def title(s):
     # Keep the 70-entry signed menu and the user-selected Windows environment.
     a = 'if (settings.tools && std::find(args.begin(), args.end(), "--tools") == args.end()) {'
-    s = '#include <unistd.h>\n'+once(s,a,'''// Require same-origin browser requests even with scratch tools disabled.
+    s = once(s,a,'''// Require same-origin browser requests even with scratch tools disabled.
         args.insert(args.end(), {"--cors-origins", "localhost"});
         '''+a)
     a = 'int64_t  trim_due = 0, last_trim = last, last_figures = last;'

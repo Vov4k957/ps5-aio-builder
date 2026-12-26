@@ -15,7 +15,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 # Exercise the exact R6 writer and address map emitted by this build.
 python3 "$ci/experts/smoke.py" "$llama/ggml/include"
-g++ -std=c++20 -O1 -I"$llama/ggml/include" smoke.cpp -o check-experts
+g++ -std=c++20 -O1 -I"$llama/ggml/include" -I"$app" smoke.cpp -o check-experts
 ./check-experts
 g++ -std=c++20 -O1 -I"$llama/ggml/include" -I"$tmp" "$ci/ple-check.cpp" -o check-ple
 ./check-ple
