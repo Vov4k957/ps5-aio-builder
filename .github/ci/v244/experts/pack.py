@@ -21,14 +21,15 @@ def require(ok, message):
 
 
 class Stream:
-    def __init__(self, chunks):
+    def __init__(self, chunks, limit=L.SOURCE_BYTES):
         self.chunks = iter(chunks)
+        self.limit = limit
         self.data = memoryview(b"")
         self.used = 0
         self.digest = sha256()
 
     def take(self, count, save):
-        require(0 <= count <= L.SOURCE_BYTES - self.used, "invalid source span")
+        require(0 <= count <= self.limit - self.used, "invalid source span")
         buf = bytearray(count if save else 0)
         pos = 0
         while pos < count:
@@ -119,7 +120,7 @@ def verify(path, expected):
     return total.hexdigest()
 
 
-def publish(remote_path, convert, validate, max_size, title):
+def publish(remote_path, convert, validate, max_size, title, *, public_source=None):
     import httpx
     from huggingface_hub import HfApi, hf_hub_url
     api = HfApi(endpoint="https://huggingface.co", token=os.environ["HF_TOKEN"])
@@ -130,8 +131,9 @@ def publish(remote_path, convert, validate, max_size, title):
         info = api.model_info(repo, files_metadata=True)
         require(info.private is True and info.id.lower() == repo.lower() and info.sha, "not private")
         files = {f.rfilename: f for f in info.siblings}
-        src = files[L.INPUT]
-        require(src.size == L.SOURCE_BYTES and src.lfs and src.lfs.sha256 == L.SOURCE_SHA, "wrong source")
+        if public_source is None:
+            src = files[L.INPUT]
+            require(src.size == L.SOURCE_BYTES and src.lfs and src.lfs.sha256 == L.SOURCE_SHA, "wrong source")
         return info.sha, files.get(remote_path)
 
     def check(file, digest):
@@ -141,15 +143,19 @@ def publish(remote_path, convert, validate, max_size, title):
     rev, _ = snapshot()
     api.auth_check(repo, repo_type="model", write=True)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
-        # No local source shard or upload copy. A 14 GiB runner must fit the main shard.
+        # No local source shard or upload copy.
         margin = (768 << 20) if max_size > L.SOURCE_BYTES else (2 << 30)
         require(shutil.disk_usage(folder).free >= max_size + margin, "insufficient disk")
         output = Path(folder) / Path(remote_path).name
-        url = hf_hub_url(repo, L.INPUT, revision=rev, endpoint="https://huggingface.co")
         headers = {"Authorization": "Bearer " + os.environ["HF_TOKEN"], "Accept-Encoding": "identity"}
-        with httpx.stream("GET", url, headers=headers, timeout=180, follow_redirects=True) as response:
-            require(response.status_code == 200 and response.url.scheme == "https", "source unavailable")
-            expected = convert(response.iter_bytes(chunk_size=CHUNK), output)
+        if public_source is None:
+            url = hf_hub_url(repo, L.INPUT, revision=rev, endpoint="https://huggingface.co")
+            with httpx.stream("GET", url, headers=headers, timeout=180, follow_redirects=True) as response:
+                require(response.status_code == 200 and response.url.scheme == "https", "source unavailable")
+                expected = convert(response.iter_bytes(chunk_size=CHUNK), output)
+        else:
+            # Public upstream gets neither a token nor the private repository name.
+            expected = convert(public_source(), output)
         digest = validate(output, expected)
         size = output.stat().st_size
         require(0 < size <= max_size, "unexpected file size")
@@ -177,10 +183,10 @@ def publish(remote_path, convert, validate, max_size, title):
                   f"SHA-256 `{digest}` · revision `{final}` · 30,720 projections", file=out)
 
 
-def run(remote_path, convert, validate, max_size, title):
+def run(remote_path, convert, validate, max_size, title, *, public_source=None):
     logging.disable(logging.CRITICAL)
     try:
-        publish(remote_path, convert, validate, max_size, title)
+        publish(remote_path, convert, validate, max_size, title, public_source=public_source)
     except Exception as exc:
         # Remote exception strings can contain credentials and temporary URLs.
         print("Private transfer stopped:", type(exc).__name__, file=sys.stderr)

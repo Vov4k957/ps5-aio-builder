@@ -1,4 +1,4 @@
-"""PS5LM Swift packed v1: convert the pinned first shard only. Never fetch PLE."""
+"""Swift Packed v1 common writer and verifier. The IQ2_S entry reads only shard 1."""
 import hashlib
 from pathlib import Path
 import struct
@@ -39,7 +39,7 @@ def directory_entry(name, dims, kind, offset):
 
 class Header:
     """Bounded, lossless GGUF v3 reader. Keep token strings and other arrays opaque."""
-    def __init__(self, data, packed=False, file_size=L.SOURCE_BYTES):
+    def __init__(self, data, packed=False, file_size=L.SOURCE_BYTES, *, whole=False):
         pos = 0
         data = memoryview(data)
 
@@ -73,7 +73,9 @@ class Header:
             raw = take(count * struct.calcsize("<"+numeric(item)))
             return bytes(raw) if item == U8 else None
 
-        require(bytes(take(4)) == b"GGUF" and number("I") == 3 and number("Q") == NT, "first shard")
+        count = NT + int(whole)
+        require(not (packed and whole) and bytes(take(4)) == b"GGUF" and
+                number("I") == 3 and number("Q") == count, "GGUF model header")
         nk = number("Q")
         require(0 < nk < 100000, "metadata count")
         self.raw, self.meta = {}, {}
@@ -86,18 +88,21 @@ class Header:
         m = self.meta
         require(m["general.architecture"] == (ARCH if packed else "qwen4exp") and
                 m.get("general.alignment",32) == 32 and m["qwen4exp.block_count"] == 41 and
-                m["qwen4exp.nextn_predict_layers"] == 1 and
-                (m["split.no"],m["split.count"],m["split.tensors.count"]) == (0,2,912), "wrong model")
+                m["qwen4exp.nextn_predict_layers"] == 1, "wrong model")
+        if whole:
+            require(not any(k.startswith("split.") for k in m), "expected single-file model")
+        else:
+            require((m["split.no"],m["split.count"],m["split.tensors.count"]) == (0,2,912), "wrong split")
         start = pos
         self.tensors = {}
-        for _ in range(NT):
+        for _ in range(count):
             name, nd = string(), number("I")
             require(name not in self.tensors and 1 <= nd <= 4, "tensor directory")
             dims = tuple(number("Q") for _ in range(nd))
             typ, off = number("I"), number("Q")
             require(all(dims) and off % 32 == 0, "tensor geometry")
             self.tensors[name] = (dims, typ, off)
-        require("per_layer_token_embd.weight" not in self.tensors, "PLE must remain separate")
+        require(("per_layer_token_embd.weight" in self.tensors) == whole, "incorrect PLE placement")
         take((-pos) % 32)
         self.directory = bytes(data[start:pos])
         self.start = pos
@@ -117,27 +122,28 @@ class Header:
         return len(values), b"".join(values)
 
 
-def source_plan(source):
+def source_plan(source, profile=L):
     index = {source.start+off:k for k,(_,_,off) in source.tensors.items()}
     plan = {}
-    for layer, offsets in enumerate(L.OFFSETS):
+    for layer, offsets in enumerate(profile.OFFSETS):
         for part, off in enumerate(offsets):
             name = index[off]
             dims, kind, _ = source.tensors[name]
-            size = L.widths(layer)[part] * 256
+            size = profile.widths(layer)[part] * 256
             expected = (512,2048,256) if part == 2 else (2048,512,256)
-            require(name.startswith(f"blk.{layer}.") and dims == expected and
-                    kind == {328:22,392:18,440:21}[size//(256*1024)] and
+            projection = ("gate", "up", "down")[part]
+            require(name == f"blk.{layer}.ffn_{projection}_exps.weight" and dims == expected and
+                    kind == {328:22,392:18,440:21,544:23,576:12}[size//(256*1024)] and
                     source.spans[name] == size, "wrong routed projection")
             plan[layer,part] = name
     require(len(set(plan.values())) == 120, "routed tensor count")
     return plan
 
 
-def make_header(source, plan):
+def make_header(source, plan, profile=L):
     require(not set(FIELDS).intersection(source.meta), "already packed")
     nk, raw = source.ordinary_meta(ARCH)
-    private = ("qwen4exp", L.SOURCE_SHA, LAYOUT, source.directory)
+    private = ("qwen4exp", profile.SOURCE_SHA, LAYOUT, source.directory)
     head = (enc("4sIQQ",b"GGUF",3,NT,nk+len(FIELDS)) + raw +
             b"".join(field(k,v) for k,v in zip(FIELDS[:-1],private)))
     entries = []
@@ -148,7 +154,7 @@ def make_header(source, plan):
         n = source.spans[name]
         entries.append(directory_entry("ps5lm."+name,(n,),I8,offset))
         offset += n
-    require(offset == L.PAYLOAD, "packed size")
+    require(offset == profile.PAYLOAD, "packed size")
     skip = set(plan.values())
     for name in source.ordered:
         if name in skip:
@@ -156,7 +162,7 @@ def make_header(source, plan):
         dims, kind, _ = source.tensors[name]
         entries.append(directory_entry(name,dims,kind,offset))
         offset += source.spans[name]
-    require(offset == L.SOURCE_BYTES-source.start, "body size")
+    require(offset == profile.SOURCE_BYTES-source.start, "body size")
     directory = b"".join(entries)
     padding = -(len(head)+len(field(FIELDS[-1],""))+len(directory)) % L.PAGE
     result = head + field(FIELDS[-1],"."*padding) + directory
@@ -165,19 +171,26 @@ def make_header(source, plan):
 
 
 def pack(chunks, dest):
-    src = Stream(chunks)
+    header, digest = write_main(chunks, dest, L)
+    require(digest == L.SOURCE_SHA, "wrong IQ2_S first shard")
+    return header
+
+
+def write_main(chunks, dest, profile):
+    """Write from one logical first-shard stream. Caller authenticates its digest."""
+    src = Stream(chunks, profile.SOURCE_BYTES)
     first = src.take(LIMIT, True)
-    source = Header(first)
-    plan = source_plan(source)
-    header = make_header(source,plan)
-    require(source.start < LIMIT < min(L.OFFSETS[0]), "prefix extent")
+    source = Header(first, file_size=profile.SOURCE_BYTES)
+    plan = source_plan(source, profile)
+    header = make_header(source, plan, profile)
+    require(source.start < LIMIT < min(profile.OFFSETS[0]), "prefix extent")
     with dest.open("xb") as f:
         def write(buf):
             require(f.write(buf) == len(buf), "short write")
 
         write(header)
         routed = f.tell()
-        f.seek(routed+L.PAYLOAD)
+        f.seek(routed+profile.PAYLOAD)
         write(first[source.start:])
         del first
 
@@ -186,10 +199,10 @@ def pack(chunks, dest):
             while src.used < end:
                 write(src.take(min(CHUNK,end-src.used),True))
 
-        for layer, offsets in enumerate(L.OFFSETS):
-            widths = L.widths(layer)
+        for layer, offsets in enumerate(profile.OFFSETS):
+            widths = profile.widths(layer)
             parts = {}
-            for p in (2,0,1):
+            for p in sorted(range(3), key=offsets.__getitem__):
                 copy_to(offsets[p])
                 parts[p] = src.take(256*widths[p],True)
             resume = f.tell()
@@ -200,15 +213,14 @@ def pack(chunks, dest):
             parts.clear()
             routed = f.tell()
             f.seek(resume)
-        copy_to(L.SOURCE_BYTES)
-        require(not src.data and next(src.chunks,None) is None and
-                src.digest.hexdigest() == L.SOURCE_SHA, "wrong or partial source")
-        require(routed == len(header)+L.PAYLOAD and
-                f.tell() == len(header)+L.SOURCE_BYTES-source.start, "output size")
-    return header
+        copy_to(profile.SOURCE_BYTES)
+        require(not src.data and next(src.chunks,None) is None, "trailing source data")
+        require(routed == len(header)+profile.PAYLOAD and
+                f.tell() == len(header)+profile.SOURCE_BYTES-source.start, "output size")
+    return header, src.digest.hexdigest()
 
 
-def verify(path, expected):
+def verify(path, expected, profile=L):
     """Rebuild the original SHA-256 from the GGUF alone, including interleaved gaps."""
     size = path.stat().st_size
     with path.open("rb") as f:
@@ -217,26 +229,29 @@ def verify(path, expected):
         packed = Header(header, packed=True, file_size=size)
         m = packed.meta
         require(packed.start == len(header) and packed.start % 4096 == 0 and
-                m["ps5lm.layout"] == LAYOUT and m["ps5lm.source_sha256"] == L.SOURCE_SHA and
+                m["ps5lm.layout"] == LAYOUT and m["ps5lm.source_sha256"] == profile.SOURCE_SHA and
                 m["ps5lm.source_architecture"] == "qwen4exp", "packed metadata")
         nk, raw = packed.ordinary_meta(m["ps5lm.source_architecture"])
         original = enc("4sIQQ",b"GGUF",3,NT,nk)+raw+m["ps5lm.source_directory"]
-        src = Header(original)
-        require(len(original) == src.start and size-packed.start == L.SOURCE_BYTES-len(original),
+        src = Header(original, file_size=profile.SOURCE_BYTES)
+        require(len(original) == src.start and size-packed.start == profile.SOURCE_BYTES-len(original),
                 "source directory")
-        plan = source_plan(src)
+        plan = source_plan(src, profile)
         routed = {name:(i,p) for (i,p),name in plan.items()}
         offsets = {}
         cursor = 0
         for il in range(40):
             offsets[il] = packed.start+cursor
-            lens = (328,328,392) if il < 24 else (328,328,440) if il < 32 else (392,392,440)
+            if profile is L:
+                lens = (328,328,392) if il < 24 else (328,328,440) if il < 32 else (392,392,440)
+            else:
+                lens = (544,544,576)
             for p,kib in enumerate(lens):
                 length = kib*1024*256
                 item = packed.tensors["ps5lm."+plan[il,p]]
                 require(item == ((length,),I8,cursor), "physical expert map")
                 cursor += length
-        require(cursor == 11_458_838_528, "expert section")
+        require(cursor == profile.PAYLOAD, "expert section")
         digest = hashlib.sha256(original)
         layer = None
         buf = None
@@ -269,7 +284,7 @@ def verify(path, expected):
                     digest.update(data)
                     length -= len(data)
         require(projections == 30720 and cursor+packed.start == size and
-                digest.hexdigest() == L.SOURCE_SHA, "round trip failed")
+                digest.hexdigest() == profile.SOURCE_SHA, "round trip failed")
         f.seek(0)
         return hashlib.file_digest(f,"sha256").hexdigest()
 

@@ -1,0 +1,44 @@
+name: Swift IQ4_XS v2 Packed main GGUF (private)
+on:
+  push:
+    branches: ['ci/swift-packed-iq4-244']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: swift-experts-private-244
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Vov4k957/ps5-aio-builder' && github.ref == 'refs/heads/ci/swift-packed-iq4-244'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/v244/experts
+      - name: Reserve space for one 20.52 GB output on the disposable hosted VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          for sdk in /usr/local/lib/android /usr/share/dotnet /opt/ghc; do
+            if (( $(df -B1 --output=avail "$RUNNER_TEMP" | tail -1) >= 24000000000 )); then break; fi
+            sudo rm -rf -- "$sdk"
+          done
+          df -h "$RUNNER_TEMP"
+          (( $(df -B1 --output=avail "$RUNNER_TEMP" | tail -1) >= 22500000000 ))
+      - name: Prepare isolated Hub client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/hub"
+          "$RUNNER_TEMP/hub/bin/python" -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: huggingface-hub==1.12.1 hf-xet==1.4.3
+      - name: Verify the source and PLE, pack 40 layers, reverse-check and publish only shard 1
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_VERBOSITY: error
+          HF_XET_CHUNK_CACHE_SIZE_BYTES: '0'
+          HF_HOME: ${{ runner.temp }}/private-swift
+        run: '"$RUNNER_TEMP/hub/bin/python" -B -I .github/ci/v244/experts/packed_iq4.py'
