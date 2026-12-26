@@ -1,0 +1,83 @@
+{
+  "upstream": "cobanov/PS5LM@cbc5715079b30df465f99d197e350bf3cbdbf88a",
+  "purpose": "Manual comparison from matched Qwen Code captures only. No generator or launch settings.",
+  "reference": {
+    "source": "CPU fixture",
+    "prompt": "abcabcabc",
+    "seed": 42,
+    "output_tokens": 16,
+    "temperature": 0,
+    "expected_same": [
+      "token_ids"
+    ]
+  },
+  "pairs": [
+    {
+      "draft": "none",
+      "control": "base",
+      "candidate": "verify",
+      "evidence": "counts.backend_selected"
+    },
+    {
+      "draft": "draft-dflash2",
+      "control": "base",
+      "candidate": "dflash2-verify",
+      "evidence": "counts.dflash_sampling"
+    }
+  ],
+  "fixed": [
+    "Swift shard hashes",
+    "LoRA identities and weights",
+    "draft identity and depth",
+    "context",
+    "tool schema",
+    "input tokens",
+    "cache state",
+    "reasoning budget",
+    "seed"
+  ],
+  "cases": [
+    {
+      "name": "probabilities_before_sampling",
+      "parameters": {
+        "n_probs": 3,
+        "post_sampling_probs": false
+      },
+      "compare": [
+        "token_ids",
+        "three pre-sampling top_logprobs per output position"
+      ],
+      "expect": "full logits"
+    },
+    {
+      "name": "penalties",
+      "parameters": {
+        "repeat_penalty": 1.4,
+        "presence_penalty": 0.6,
+        "frequency_penalty": 0.2
+      },
+      "compare": [
+        "token_ids"
+      ],
+      "expect": "full logits when penalties precede top-k"
+    },
+    {
+      "name": "eligible_top_k",
+      "parameters": {
+        "temperature": 0.7,
+        "top_k": 20,
+        "n_probs": 0,
+        "repeat_penalty": 1,
+        "presence_penalty": 0,
+        "frequency_penalty": 0
+      },
+      "compare": [
+        "token_ids",
+        "finish_reason",
+        "tool_calls"
+      ],
+      "expect": "verified > 0 and mismatch = 0 on the DFlash2 verification path"
+    }
+  ],
+  "unavailable": "If the client omits the parameters or evidence, mark the case unverified. A CPU fallback does not verify a GPU row."
+}

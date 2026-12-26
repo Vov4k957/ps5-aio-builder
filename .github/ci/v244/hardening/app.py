@@ -3,6 +3,7 @@ from pathlib import Path
 from edit import once
 from cache import package
 import sampling244
+import stability
 
 
 def settings(s):
@@ -52,6 +53,10 @@ def profile(s):
 
 
 def title(s):
+    s = stability.requests(s)
+    # The menu-only boot also moves initial18 but has no Vulkan budget.
+    a = '        models.rows=models.plan_rows(models.settings,models.budget_gib,models.running);'
+    s = once(s, a, Path(__file__).with_name('budget244.inc').read_text()+'\n'+a)
     # Keep the 70-entry signed menu and the user-selected Windows environment.
     a = 'if (settings.tools && std::find(args.begin(), args.end(), "--tools") == args.end()) {'
     s = once(s,a,'''// Require same-origin browser requests even with scratch tools disabled.
@@ -78,7 +83,9 @@ def title(s):
 
 
 def install(app):
-    sources = {"main.cpp":title, "market.cpp":market, "settings.cpp":settings,
+    sources = {"main.cpp":title, "activity.cpp":stability.activity,
+               "model_plan.cpp":stability.model_costs, "model_plan.hpp":stability.model_info,
+               "market.cpp":market, "settings.cpp":settings,
                "profile11.inc":profile, "package.hpp":package,
                "profile11.hpp":sampling244.menu, "dashboard.cpp":sampling244.dashboard,
                "groups.inc":sampling244.groups}

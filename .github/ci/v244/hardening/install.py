@@ -8,6 +8,7 @@ import cache
 import network
 import persistence
 import sampling244
+import stability
 import stream
 
 HERE = Path(__file__).resolve().parent
@@ -17,7 +18,8 @@ TRANSFORMS = {
     'common/common.h': sampling244.params,
     'common/sampling.cpp': sampling244.sampler,
     'tools/server/server-slot-sched.h': cache.header,
-    'tools/server/server-slot-sched.cpp': cache.scheduler,
+    'tools/server/server-slot-sched.cpp': lambda s: stability.scheduler(cache.scheduler(s)),
+    'common/chat.cpp': stability.chat,
     'tools/server/server-http.cpp': network.http,
     'src/llama-mmap.cpp': stream.mmap,
     'src/llama-model.h': stream.model_h,
