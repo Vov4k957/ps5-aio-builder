@@ -5,6 +5,7 @@ import sys
 
 import app
 import cache
+import history
 import network
 import persistence
 import sampling244
@@ -14,11 +15,12 @@ import stream
 HERE = Path(__file__).resolve().parent
 TRANSFORMS = {
     'tools/server/ps5lm-identity232.hpp': cache.identity,
-    'tools/server/server-context.cpp': lambda s: sampling244.server(cache.server(s)),
+    'tools/server/server-context.cpp': lambda s: history.server(sampling244.server(cache.server(s))),
     'common/common.h': sampling244.params,
     'common/sampling.cpp': sampling244.sampler,
     'tools/server/server-slot-sched.h': cache.header,
-    'tools/server/server-slot-sched.cpp': lambda s: stability.scheduler(cache.scheduler(s)),
+    'tools/server/server-slot-sched.cpp': lambda s: history.scheduler(stability.scheduler(cache.scheduler(s))),
+    'tools/server/ps5lm-ssd.hpp': history.ssd,
     'common/chat.cpp': stability.chat,
     'tools/server/server-http.cpp': network.http,
     'src/llama-mmap.cpp': stream.mmap,

@@ -86,22 +86,30 @@ static bool name244(const std::string &x){
     a='bool server_prompt_cache::save_manifest(std::unordered_set<uint64_t> * persisted_ids) {'
     s=sub(s,a,a+'''
     std::vector<std::shared_ptr<ps5lm_ssd::Ticket>> retain244;
-    if(index244())writer11.finish();''')
+    const bool paired_index244=index244() || history_cap244>0;
+    if(paired_index244)writer11.finish();''')
     s=s.replace('std::filesystem::remove(manifest_path, rm_ec);','''std::filesystem::remove(manifest_path, rm_ec);
         if(index244())std::filesystem::remove(manifest_path+".previous",rm_ec);''')
     a='pmf1_append_pod(payload, is_seq);\n        }'
     s=sub(s,a,a+'''
-        if(index244()){
+        if(paired_index244){
             std::vector<std::shared_ptr<ps5lm_ssd::Ticket>> row;
             int64_t last=0;
-            if(!ss.has_mtmd && st->prompt.lora.empty())
+            const size_t cap=history_cap244 ? size_t(history_cap244) : size_t(16);
+            if(!ss.has_mtmd && (index244() ? st->prompt.lora.empty() :
+                    st->disk_is_seq_file && st->disk_size_tgt && st->disk_size_dft &&
+                    !st->disk_ckpt_size && ltrial::trial.valid_list(st->prompt.lora)))
             for(const auto &p:st->prompt.checkpoints){
-                if(!p || !p->ssd11 || row.size()>=16)continue;
+                if(!p || !p->ssd11 || row.size()>=cap)continue;
                 const auto &t=p->ssd11;
-                if(t->state.load()!=1 || t->cancelled() || !t->hash || !t->sizes[0] || !t->sizes[1] ||
+                if(t->state.load()!=1 || t->cancelled() || !t->owns_file || t->meter!=writer11.meter ||
+                   !t->hash || !t->sizes[0] || !t->sizes[1] ||
                    t->n13<=last || t->n13!=p->n_tokens || t->n13>int64_t(st->prompt.tokens.size()) ||
                    p->pos_min!=p->pos_max || int64_t(p->pos_max)+1!=t->n13 ||
                    !name244(std::filesystem::path(t->path).filename().string()))continue;
+                std::error_code err;
+                if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(t->path,err)) ||
+                   std::filesystem::file_size(t->path,err)!=t->bytes() || err)continue;
                 row.push_back(t);last=t->n13;
             }
             pmf1_append_pod(payload,uint32_t(row.size()));
@@ -114,11 +122,12 @@ static bool name244(const std::string &x){
             }
         }''')
     s=sub(s,'hdr.next_disk_id  = next_disk_id;', '''if(index244())hdr.version=244;
+    else if(history_cap244)hdr.version=245;
     if(payload.size()>(64u<<20)-sizeof(hdr)-4)return false;
     hdr.next_disk_id  = next_disk_id;''')
     # Keep the previous metadata only, never assume its referenced files survived.
     a='if (!writer.open(manifest_path)) {'
-    s=sub(s,a,'''if(index244()){
+    s=sub(s,a,'''if(paired_index244){
         std::error_code ec;
         auto prev=manifest_path+".previous",temp=prev+".part";
         if(std::filesystem::is_regular_file(manifest_path,ec)){
@@ -128,7 +137,7 @@ static bool name244(const std::string &x){
     }
     '''+a)
     a='metrics_.bytes_written.fetch_add(image.size(), std::memory_order_relaxed);'
-    s=sub(s,a,'''if(index244()){
+    s=sub(s,a,'''if(paired_index244){
         for(auto &t:retain244)t->retain244=true;
         ps5lm13::log("index244 save=1 entries=%zu paired=%zu bytes=%zu",ser_states.size(),retain244.size(),image.size());
     }
@@ -140,12 +149,20 @@ static bool name244(const std::string &x){
     s=sub(s,a,'''const auto original244=(std::filesystem::path(disk_dir) / kPmf1ManifestName).string();
     auto read244=[&](const std::string &manifest_path)->bool{
     std::map<std::string,std::shared_ptr<ps5lm_ssd::Ticket>> cache244;
+    std::map<const ps5lm_ssd::Ticket *,const server_tokens *> owners244;
     uint64_t total244=0;''')
-    s=sub(s,'hdr.version != 1 ||','hdr.version != (index244()?244:1) ||')
+    # Existing base/guard snapshots have no per-entry rows. They remain
+    # readable. Never accept an experimental index in the regular directory.
+    s=sub(s,'hdr.version != 1 ||','''(index244() ? hdr.version!=244 :
+            (hdr.version!=1 && !(history_cap244 && hdr.version==245))) ||
+        !hdr.next_disk_id || hdr.next_disk_id==UINT64_MAX ||''')
     a='if (entry_ok) {\n            st.id = next_state_id_++;'
-    s=sub(s,a,'''if(index244()){
+    s=sub(s,a,'''if(hdr.version==244 || hdr.version==245){
             uint32_t count=0;
-            if(!cur.read_pod(count)||count>16||(count&&(has_mtmd||n_lora_refs)))return false;
+            if(!cur.read_pod(count)||count>16||(count && (has_mtmd ||
+               (hdr.version==244 ? n_lora_refs!=0 :
+                   !st.disk_is_seq_file || !st.disk_size_tgt || !st.disk_size_dft ||
+                   st.disk_ckpt_size || !ltrial::trial.valid_list(st.prompt.lora)))))return false;
             int64_t last=0;
             for(uint32_t j=0;j<count;++j){
                 std::string base;
@@ -157,8 +174,15 @@ static bool name244(const std::string &x){
                     if(!cur.read_pod(size)||size>uint64_t(limit_disk_size)-bytes)return false;
                     bytes+=size;
                 }
-                if(!sizes[0]||!sizes[1]||!cur.read_pod(hash)||!hash)return false;
-                if(!entry_ok)continue;
+                if(!sizes[0]||!sizes[1]||sizes[1]>ps5lm_pair::max_draft_bytes ||
+                   !cur.read_pod(hash)||!hash)return false;
+                if(!entry_ok || (history_cap244 && count-j>uint32_t(history_cap244)))continue;
+                // Only names allocated before this publication can be owned.
+                const auto digits=base.substr(sizeof("ps5lm_ckpt_v11_")-1,
+                    base.size()-(sizeof("ps5lm_ckpt_v11_")-1)-4);
+                const auto cursor=std::to_string(hdr.next_disk_id);
+                if(digits.front()=='0' || digits.size()>cursor.size() ||
+                   (digits.size()==cursor.size() && digits>=cursor))return false;
                 const auto file=(std::filesystem::path(disk_dir)/base).string();
                 std::error_code err;
                 if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(file,err))||
@@ -170,8 +194,13 @@ static bool name244(const std::string &x){
                     t->n13=n;t->hash=hash;t->path=file;t->task13=-1;
                     for(int k=0;k<3;++k)t->sizes[k]=size_t(sizes[k]);
                     t->state.store(1);
-                }else if(t->hash!=hash||t->n13!=n||t->sizes[0]!=sizes[0]||
-                         t->sizes[1]!=sizes[1]||t->sizes[2]!=sizes[2])return false;
+                }else{
+                    if(t->hash!=hash||t->n13!=n||t->sizes[0]!=sizes[0]||
+                       t->sizes[1]!=sizes[1]||t->sizes[2]!=sizes[2])return false;
+                    const auto owner=owners244.find(t.get());
+                    if(owner==owners244.end() ||
+                       owner->second->get_common_prefix(st.prompt.tokens)<n)return false;
+                }
                 auto p=std::make_shared<common_prompt_checkpoint>();
                 p->n_tokens=n;p->pos_min=p->pos_max=int32_t(n-1);p->id_task=-1;
                 p->pinned=false;p->ssd11=t;
@@ -179,10 +208,17 @@ static bool name244(const std::string &x){
             }
         }
         '''+a)
+    # List nodes have stable addresses. A shared file can only represent
+    # the exact same token prefix in every referencing conversation.
+    a='loaded_states.push_back(std::move(st));'
+    s=sub(s,a,a+'''
+            const auto &saved=loaded_states.back().prompt;
+            for(const auto &cp:saved.checkpoints)
+                if(cp && cp->ssd11)owners244.emplace(cp->ssd11.get(),&saved.tokens);''')
     # Attach ownership only after the complete manifest, all sizes and CRC
     # have been checked. Existing read path checks the combined content hash.
     a='states = std::move(loaded_states);'
-    s=sub(s,a,'''if(index244()){
+    s=sub(s,a,'''if(hdr.version==244 || hdr.version==245){
             for(auto &kv:cache244){
                 keep_files.insert(kv.first);
                 kv.second->owns_file=true;
@@ -198,7 +234,7 @@ static bool name244(const std::string &x){
     return true;
     };
     if(read244(original244))return true;
-    if(!index244())return false;
+    if(!index244() && !history_cap244)return false;
     keep_files.clear();
     auto previous244=original244+".previous";
     if(!read244(previous244)){

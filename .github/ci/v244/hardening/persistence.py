@@ -106,10 +106,8 @@ def scheduler(s):
 
 IDLE = r'''static bool clear_manifest244(const std::string &path) {
     std::error_code ec;
-    if (index244()) {
-        std::filesystem::remove(path + ".previous", ec);
-        if (ec) return false;
-    }
+    std::filesystem::remove(path + ".previous", ec);
+    if (ec) return false;
     std::filesystem::remove(path, ec);
     return !ec;
 }

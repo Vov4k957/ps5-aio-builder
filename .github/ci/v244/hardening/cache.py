@@ -77,7 +77,11 @@ def package(s):
 def server(s):
     s = persistence.idle(s)
     s = once(s,'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp);',
-             'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp, params_base.lora_adapters);')
+             '''params_base.cache_disk_dir, params_base.cache_disk_mib, &fp, params_base.lora_adapters,
+                paired12() && package22 && ltrial::trial.saved_dflash && params_base.n_parallel==1 &&
+                llama_state_seq_park_is_compact(ctx_tgt) && params_base.cache_disk_mib>0 &&
+                (final23::mode("PS5LM_PAIR_FINAL","base") || final23::mode("PS5LM_PAIR_FINAL","guard244"))
+                    ? params_base.n_ctx_checkpoints : 0);''')
     # Only a frozen, isolated trial may publish a prefix using active LoRA.
     # The ordinary base path remains adapter-free. aLoRA and steered requests
     # can have different state for the same token prefix.
@@ -118,14 +122,16 @@ LOAD = 'load_manifest(std::unordered_set<std::string> & keep_files)'
 def header(s):
     s = persistence.header(s)
     s = once(s,'const pmf1_fingerprint * manifest_fp = nullptr);',
-             'const pmf1_fingerprint * manifest_fp = nullptr,\n                        '+LIVE+' = {});')
+             'const pmf1_fingerprint * manifest_fp = nullptr,\n                        '+LIVE+' = {}, int history_cap = 0);')
+    s = once(s, 'bool preview232=false;', 'int history_cap244=0;\n    bool preview232=false;')
     return once(s,LOAD,LOAD[:-1]+', '+LIVE+')')
 
 
 def scheduler(s):
     s = persistence.scheduler(s)
     s = once(s,'const pmf1_fingerprint * manifest_fp) {',
-             'const pmf1_fingerprint * manifest_fp, '+LIVE+') {')
+             'const pmf1_fingerprint * manifest_fp, '+LIVE+''', int history_cap) {
+    history_cap244 = history_cap>=4 && history_cap<=16 ? history_cap : 0;''')
     s = once(s,LOAD,LOAD[:-1]+', '+LIVE+')')
     s = once(s,'load_manifest(keep_files);','load_manifest(keep_files,live244);')
     a = 'for (const auto * st : disk_states) {\n        serialized_state ss;'

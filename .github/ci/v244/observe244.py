@@ -54,6 +54,30 @@ def phases(t):
         result[key]=row
     return result
 
+def history_report(t,counts,used,src,manifest):
+    """Keep actual use separate from a planned split or a superseded load."""
+    events=t.get('history244',[])
+    if len(events)!=1:return None
+    row=events[0]
+    fields=('common','ready','used','replay','fork','edge')
+    limit=counts.get('input')
+    if (type(limit) is not int or limit<=0 or
+        any(type(row.get(k)) is not int or not 0<=row[k]<=limit for k in fields) or
+        row['used']!=used or row['replay']!=max(0,row['common']-used) or
+        max(row['ready'],row['used'],row['fork'],row['edge'])>=limit):
+        return None
+    out={k:row[k] for k in fields}
+    out['branch']=None
+    branches=t.get('branch244',[])
+    if len(branches)==1 and src=='snapshot' and manifest is not None:
+        b=branches[0]
+        keys=('saved','common','restored','manifest','restore_us')
+        if (all(type(b.get(k)) is int for k in keys) and
+            0<used==b['restored']==row['ready']<=b['common']<=min(b['saved'],limit) and
+            b['manifest']==int(manifest) and b['restore_us']>=0):
+            out['branch']={k:b[k] for k in keys}
+    return out
+
 def cache_report(t,counts):
     """I/O, verification and final reuse are separate observations."""
     reads=t.get('read',[])
@@ -80,6 +104,7 @@ def cache_report(t,counts):
     origin=picks[0].get('manifest') if len(picks)==1 else None
     manifest=bool(origin) if consistent and src=='snapshot' and origin in (0,1) else None
     return dict(plan=plan,warm=final.get('warm'),candidate=final.get('candidate'),
+                history=history_report(t,counts,used,src,manifest) if consistent else None,
                 snapshot_from_manifest=manifest,preflight=t.get('sys_preflight244',[]),
                 prefix_writes=t.get('prefix',[]),system_attempts=t.get('restore',[]),
                 attempts=len(reads),verified=len(verified),system_verified=len(checked),

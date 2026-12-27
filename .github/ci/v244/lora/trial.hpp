@@ -115,6 +115,7 @@ struct Trial {
     bool test=false,separate=false,mean=false,spine=false;
     // Independent policies: slot transport never enables prefetch or live I/O overlap.
     bool persistent_agent=false,warm_prefix=false,slot_stream_eligible=false;
+    bool saved_dflash=false;
     std::string draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;

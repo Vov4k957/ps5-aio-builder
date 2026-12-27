@@ -270,6 +270,8 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
     selected=s;
     if(!trial.select(s,on))return false;
     trial.slot_stream_eligible=trial.persistent_agent=trial.warm_prefix=false;
+    trial.saved_dflash=session.empty() && on && s[0]=='0' && !trial.separate &&
+        !trial.spine && !trial.draft_sha.empty() && trial.tap_mode=="auto";
     if(!trial.test)return true;
     if(!session.empty())trial.id+="/"+session;
     if(!storage244::resolve(base,hash(trial.id),!session.empty(),trial.root)){
