@@ -27,10 +27,20 @@ def context(s):
     call='const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);'
     return sub(s,call,'''const auto stamp244=b2310::work.obs.on&&b2310::active()?b2310::us():0;
         '''+call+'''
-        if(stamp244)b2310::work.obs.micro(model.arch==LLM_ARCH_DFLASH,ubatch.n_tokens,
-             n_outputs,b2310::us()-stamp244,res!=nullptr);''')
+        if(stamp244){
+            const auto finish244=b2310::us();
+            b2310::work.obs.micro(model.arch==LLM_ARCH_DFLASH,ubatch.n_tokens,
+                 n_outputs,finish244-stamp244,res!=nullptr);
+            b2310::work.obs.span(b2310::Obs244::host,stamp244,finish244);
+        }''')
 
 def server(s):
+    s=after(s,'b2310::begin();',
+            '            if(b2310::work.obs.on)b2310::work.obs.entered=slot.task->entered2311;\n            ')
+    marker='ps5lm13::log("restore task=%d n=%zu ok=%d reason=%s ms=%llu",slot.task->id,'
+    s=sub(s,marker,'''if(b2310::work.obs.on && b2310::active() && ps5lm23::request.task==slot.task->id)
+                                                b2310::work.obs.span(b2310::Obs244::system_load,before13,ps5lm13::us());
+                                            '''+marker)
     # Capture only the target invocation in process_batch. Exclude queueing
     # and expensive serialization outside the measured synchronization.
     pos=s.index('const bool verifying13=')
@@ -39,7 +49,11 @@ def server(s):
     if i>s.index('window13.target+=dt13;',pos):raise ValueError('target synchronization site moved')
     s=s[:i]+'''const auto sync244=trace244?ps5lm13::us():0;
                     llama_synchronize(ctx_tgt);
-                    if(sync244)wait244=ps5lm13::us()-sync244;'''+s[i+len(a):]
+                    if(sync244){
+                        const auto finish244=ps5lm13::us();
+                        wait244=finish244-sync244;
+                        b2310::work.obs.span(b2310::Obs244::sync_host,sync244,finish244);
+                    }'''+s[i+len(a):]
     s=after(s,'const bool verifying13=paired12() && batch.slot_batched && !batch.slot_batched->spec_draft.empty();','''            const bool trace244=b2310::work.obs.on&&b2310::active();
             uint64_t wait244=0;''')
     s=after(s,'window13.target+=dt13;','''                if(trace244){

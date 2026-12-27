@@ -2,6 +2,36 @@
 struct Obs244 {
     bool on=false;
     Tail244 tail;
+    // At most one measured interval per operation and phase. All timestamps
+    // come from ps5lm13::us(), never from a GPU clock or a log flush.
+    enum Op { host, sync_host, apr_wait, pf_wait, copier, fallback, checkpoint, system_load, ops };
+    struct Peak { U start=0,end=0,n=0; };
+    Peak spans[5][ops]{};
+    static_assert(sizeof(spans)<=1024, "review timeline storage budget");
+    U entered=0;
+    void span(Op op,U start,U end){
+        if(!on || !entered || start<entered || end<start)return;
+        auto &v=spans[ps5lm22::index()][op];
+        if(!v.n || end-start>v.end-v.start){v.start=start;v.end=end;}
+        ++v.n;
+    }
+    void timeline(int task)const{
+        if(!entered)return;
+        static constexpr const char *names[]={
+            "host","sync","apr","prefetch","copy","fallback","checkpoint","system"
+        };
+        static_assert(sizeof(names)/sizeof(*names)==ops,"timeline operation mismatch");
+        unsigned rows=0;
+        for(unsigned p=0;p<5;++p)for(unsigned k=0;k<ops;++k){
+            const auto &v=spans[p][k];
+            if(!v.n)continue;
+            ps5lm13::log("span244 task=%d phase=%u op=%s count=%llu start_us=%llu end_us=%llu",
+                task,p,names[k],v.n,v.start,v.end);
+            ++rows;
+        }
+        ps5lm13::log("timeline244 task=%d epoch=%llu entered_us=%llu spans=%u",
+            task,ps5lm23::epoch(),entered,rows);
+    }
     U ffn_total=0,ffn_begin=0,ffn_both=0,ffn_shared=0,ffn_prefill=0;
     ple244::Counts ple[5]{};
     struct IO244 {
@@ -51,6 +81,7 @@ struct Obs244 {
     }
     void report(int task)const{
         if(!on)return;
+        timeline(task);
         tail.report(task);
         using ps5lm13::log;
         if(ffn_total)log("ffn244 task=%d rows=256 layers=%llu begin=%llu shared=%llu both=%llu prefill=%llu",

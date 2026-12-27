@@ -5,6 +5,8 @@ struct Tail244 {
         U layers=0,partial=0,hot=0,need=0,ready=0,need_B=0,ready_B=0;
         U measured=0,unknown=0,failed=0,covered=0,lo=0,hi=0,peak=0,span=0;
         U partial_measured=0,partial_lo=0,partial_hi=0;
+        U start=0,last=0,earliest=0,latest=0;
+        int layer=-1;
     } by[5][2]{};
     struct Pending {
         int layer=-1,phase=0;
@@ -82,11 +84,18 @@ struct Tail244 {
         ++c.measured;c.lo+=lo;c.hi+=hi;c.span+=x.last-x.start;
         if(x.hits){++c.partial_measured;c.partial_lo+=lo;c.partial_hi+=hi;}
         if(!hi)++c.covered;
-        if(c.peak<hi)c.peak=hi;
+        // Keep the witness for the largest upper bound, including a fully
+        // hidden copy. Never retain a driver pointer beyond this layer.
+        if(c.layer<0 || c.peak<hi){
+            c.peak=hi;c.layer=x.layer;c.start=x.start;c.last=x.last;
+            c.earliest=x.earliest;c.latest=x.latest;
+        }
     }
     void report(int task)const{
         for(int phase=1;phase<=4;++phase)for(int split=0;split<2;++split){
             const auto &c=by[phase][split];if(!c.layers)continue;
+            if(c.layer>=0)ps5lm13::log("tailspan244 task=%d phase=%d split=%d layer=%d start_us=%llu end_us=%llu earliest_us=%llu latest_us=%llu",
+                task,phase,split,c.layer,c.start,c.last,c.earliest,c.latest);
             ps5lm13::log("last244 task=%d phase=%d split=%d layers=%llu partial=%llu hot=%llu need=%llu ready=%llu need_B=%llu ready_B=%llu",
                 task,phase,split,c.layers,c.partial,c.hot,c.need,c.ready,c.need_B,c.ready_B);
             ps5lm13::log("gap244 task=%d phase=%d split=%d measured=%llu unknown=%llu failed=%llu covered=%llu lo_us=%llu hi_us=%llu peak_hi_us=%llu span_us=%llu",

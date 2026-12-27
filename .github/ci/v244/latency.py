@@ -56,7 +56,11 @@ def server(s):
             ps5lm13::log("writer_wait task=%d n=%lld role=read source_task=%d source_n=%lld wait_us=%lld overlap=%d",
                 task12,(long long)cp->n_tokens,source244->task13,source244->n13,
                 (long long)(start-t_wait),int(overlap244));''')
-    part=sub(part,'writer11.read(cp,task12,&scratch)','writer11.read(cp,task12,&scratch,overlap244)')
+    part=sub(part,'auto temp=prompt_cache->writer11.read(cp,task12,&scratch);',
+        '''const auto read_start244=b2310::work.obs.on && b2310::active() &&
+            ps5lm23::request.task==task12 ? ps5lm13::us() : 0;
+        auto temp=prompt_cache->writer11.read(cp,task12,&scratch,overlap244);
+        if(read_start244)b2310::work.obs.span(b2310::Obs244::checkpoint,read_start244,ps5lm13::us());''')
     s=s[:i]+part+s[j:]
     a='if (!existing && !merged16) {'
     # The points loop just pruned later boundaries. Do not relax

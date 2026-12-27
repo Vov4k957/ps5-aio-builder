@@ -41,9 +41,12 @@ namespace b2310 {
         open();submit();tick=20;t.sample();tick=25;fence=1;t.sample();
         tick=35;t.copied(512);tick=40;t.copied(512);t.finish(7,1,true);
         assert(split.measured==1 && split.lo==15 && split.hi==20 && split.ready_B==7168);
+        assert(split.layer==7 && split.start==10 && split.last==40);
+        assert(split.earliest==20 && split.latest==25);
         assert(split.partial_measured==1 && split.partial_hi==20);
         open();submit();tick=30;fence=0;t.copied(1024);t.finish(7,1,true);
         assert(split.covered==1 && split.measured==2 && split.lo==15 && split.hi==20);
+        assert(split.peak==20 && split.last==40 && split.latest==25);
         open();tick=25;t.copied(1024);t.finish(7,1,true);
         assert(split.unknown==1 && split.measured==2);
         open();submit();tick=30;t.copied(512);t.finish(7,1,true);
@@ -53,6 +56,7 @@ namespace b2310 {
         t.start(2,8,1,false,&fence,8,0,512);
         tick=50;t.demand(8);tick=80;t.copied(4096);t.finish(8,2,true);
         assert(t.by[1][0].lo==30 && t.by[1][0].hi==30);
+        assert(t.by[1][0].layer==8 && t.by[1][0].start==50 && t.by[1][0].last==80);
         t.start(2,8,1,false,&fence,8,8,512);t.finish(8,2,true);
         assert(t.by[1][0].hot==1 && t.by[1][0].measured==1);
     }

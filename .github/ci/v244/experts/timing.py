@@ -54,6 +54,20 @@ def model(s):
     # Bound a transition during the final copy as tightly as the available fence allows.
     for call in ('copier.run(copy_jobs_tmp, total_bytes);', 'copier.run(copy_jobs_tmp, pf_copy_bytes);'):
         s = once(s, call, 'if(b2310::work.obs.on && b2310::active())b2310::work.obs.tail.sample();\n            '+call)
+    # Take the clock immediately around each host call, without changing
+    # bank lifetime or waiting for the GPU. Let the original rc escape.
+    for kind, call in (
+        ('apr_wait', 'rc = sceKernelAprWaitCommandBuffer(w_ids[cur_bank]);'),
+        ('pf_wait', 'const int rc = sceKernelAprWaitCommandBuffer(pf_banks[b].cmd_id);'),
+        ('copier', 'copier.run(copy_jobs_tmp, total_bytes);'),
+        ('copier', 'copier.run(copy_jobs_tmp, pf_copy_bytes);'),
+        ('fallback', 'files[r.file]->read_at(r.offs, r.dst, r.size);'),
+        ('fallback', 'files[it.file]->read_at(it.offs, it.dst, it.size);'),
+    ):
+        stamp = kind + '_start244'
+        s = once(s, call, f'''const auto {stamp}=b2310::work.obs.on && b2310::active() ? ps5lm13::us() : 0;
+            {call}
+            if({stamp})b2310::work.obs.span(b2310::Obs244::{kind},{stamp},ps5lm13::us());''')
     return s
 
 
