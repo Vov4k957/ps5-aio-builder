@@ -49,8 +49,8 @@ def main(s):
     return s
 
 def page(s):
-    # Keep the existing small windows and the 256K endpoint after the 20K steps.
-    sizes = (16, 32, 64, 96, *range(128, 256, 20), 256)
+    # The 20K steps end at 228K. Keep 256K as the final preset.
+    sizes = (16, 32, 64, 96, 128, 148, 168, 188, 208, 228, 256)
     tokens = ' '.join(str(k * 1024) for k in sizes)
     s=sub(s,'"-c","16384 32768 65536 98304 131072 262144"',f'"-c","{tokens}"')
     s=s.replace('"DFlash2","--spec-type"','"DFlash2 и LoRA","--spec-type"')

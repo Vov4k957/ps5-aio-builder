@@ -119,7 +119,7 @@ def profile(s):
         m.at("--moe-stream")="on";''')
     return once(s, '{"build244","A"},', '''{"build244","A"},
                       {"expert244",{{"schema",2},{"verified",expert244::integrated},
-                          {"menu_sha256","e1b79e4bacae80b565765aba363034beb2935df57a577c43f9e7effdc0a7f33e"},
+                          {"menu_sha256","5500a1b5d59e3b7aca82ffbdab105369099476ae00b33351e247f1eef7945436"},
                           {"source",expert244::status()}}},
                       ''')
 
