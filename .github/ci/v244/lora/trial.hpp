@@ -143,11 +143,14 @@ struct Trial {
     }
     bool prefix_adapters(const std::string &s)const{
         if(adapters.empty())return true;
-        if(adapters.size()!=1 || pairs!=40 || adapters.front().second!=1.0f)return false;
+        if(adapters.size()!=1 || pairs!=40)return false;
         for(size_t i=0;i<modules.size();++i){
             const auto &m=modules[i];
-            if(!m.draft && m.sha==pi_xhigh_sha && m.path==adapters.front().first)
-                return get(s,i)==100;
+            if(!m.draft && m.sha==pi_xhigh_sha && m.path==adapters.front().first){
+                const int pct=get(s,i);
+                const float scale=adapters.front().second;
+                return (pct==50 && scale==0.5f) || (pct==100 && scale==1.0f);
+            }
         }
         return false;
     }
