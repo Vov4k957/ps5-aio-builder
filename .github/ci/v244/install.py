@@ -7,7 +7,7 @@ from lora import overlay as lt
 from experts import overlay as ex
 from experts import timing,overlap
 import ple
-from profile import profile,main,page,modules
+from profile import profile,main,page,modules,dashboard
 here=Path(__file__).resolve().parent
 options={'PS5LM_CACHE236':'lrfu','PS5LM_ROWS236':'mask keep keep-mask','PS5LM_PAIR_FINAL':'guard244 index244'}
 
@@ -117,7 +117,7 @@ def apply_app(root):
          'package.hpp':lt.package((app/'package.hpp').read_text()),
          'dashboard.hpp':lt.dash_header((app/'dashboard.hpp').read_text()),
          'groups.inc':(app/'groups.inc').read_text().replace('Генерация и DFlash2','Генерация и модули').replace('Использовать черновую модель для предложения токенов.','X   Черновик DFlash2 или DSpine2 и доли LoRA.'),
-         'dashboard.cpp':lt.dashboard((app/'dashboard.cpp').read_text()),
+         'dashboard.cpp':dashboard(lt.dashboard((app/'dashboard.cpp').read_text())),
          'main.cpp':lt.app(main((app/'main.cpp').read_text()))+'\n'+vendor,
          'context244.hpp':(here/'context244.hpp').read_text(),
          'stats.cpp':lt.stats((app/'stats.cpp').read_text()),

@@ -23,11 +23,12 @@ g++ -std=c++20 -O1 -I"$llama/ggml/include" -I"$tmp" "$ci/ple-check.cpp" -o check
 g++ -std=c++20 -O1 -I"$app" -I"$llama/vendor" "$ci/../v243/export-schema.cpp" -o export-schema
 ./export-schema
 cp "$ci/owner.pub" .
-python3 - "$GITHUB_WORKSPACE/PS5LM-Link-interface.zip" <<'PYTHON'
+python3 - "$GITHUB_WORKSPACE/PS5LM-Link-interface.zip" "$app/profile11.inc" <<'PYTHON'
 import hashlib,json,pathlib,sys,zipfile
 schema=pathlib.Path('schema.tsv').read_bytes()
 sha=hashlib.sha256(schema).hexdigest()
-if sha!='f228c4da63546fe17f41d43fd4bcf798dd81492d67d288780e3485ada8fbc8b0':raise SystemExit("Link menu differs from the paired Windows build")
+if f'{{"menu_sha256","{sha}"}}' not in pathlib.Path(sys.argv[2]).read_text():
+    raise SystemExit("Link menu differs from the pinned schema advertised by the title")
 with zipfile.ZipFile(sys.argv[1],"x",zipfile.ZIP_DEFLATED) as z:
     z.write("schema.tsv")
     z.write("owner.pub")

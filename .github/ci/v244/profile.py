@@ -49,12 +49,26 @@ def main(s):
     return s
 
 def page(s):
+    # Keep the existing small windows and the 256K endpoint after the 20K steps.
+    sizes = (16, 32, 64, 96, *range(128, 256, 20), 256)
+    tokens = ' '.join(str(k * 1024) for k in sizes)
+    s=sub(s,'"-c","16384 32768 65536 98304 131072 262144"',f'"-c","{tokens}"')
     s=s.replace('"DFlash2","--spec-type"','"DFlash2 и LoRA","--spec-type"')
     s=sub(s,'Map effective,edit;', 'Map effective,edit;\n    std::string weights244{};')
     s=sub(s,'Map confirmed, active, selected;', 'Map confirmed, active, selected;\n    std::string confirmed244,active244,selected244;')
     s=sub(s,'return Page{active,{}};', 'return Page{active,{},selected244};')
     s=sub(s,'struct Profile {', 'bool full_read244(const std::string &root,bool &menu);\nstruct Profile {')
     return s
+
+def dashboard(s):
+    # Format the label only. Menu state, argv and Link all use exact token counts.
+    a='static std::string menu_text_final(const std::string &key,const std::string &value){'
+    return sub(s,a,a+'''
+    if(key=="-c"){
+        const int tokens=std::atoi(value.c_str());
+        if(tokens>0 && tokens%1024==0)
+            return std::to_string(tokens/1024)+"K ("+value+")";
+    }''')
 
 def modules(s):
     s='#include "ps5lm-lora1.hpp"\n'+s
