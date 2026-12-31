@@ -90,7 +90,7 @@ def app(s):
             return 1;
         }
         ps5lm13::log("swift244 packed=v1 quant=%s bytes=%llu source_sha256=%s",
-            expert244::main244.layout.iq4?"IQ4_XS":"IQ2_S",(unsigned long long)expert244::main244.bytes,
+            expert244::main244.layout.label,(unsigned long long)expert244::main244.bytes,
             expert244::main244.source_hash.c_str());
     }else if(initial18.model.arch=="qwen4exp" && initial18.model.n_embd==2048 &&
              initial18.model.pkg_tensors==912){
@@ -131,7 +131,7 @@ def moe(s):
     if not match:
         raise ValueError("review stream_src ABI")
     s = once(s, match[0], match[0][:-2]+'''    uint64_t step244=0;
-        uint64_t at244(uint64_t e,uint64_t width)const{
+        constexpr uint64_t at244(uint64_t e,uint64_t width)const{
             if(step244 && e>=256)throw std::runtime_error("invalid expert");
             return offs+e*(step244?step244:width);
         }

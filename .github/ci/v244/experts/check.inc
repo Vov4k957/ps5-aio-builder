@@ -2,6 +2,8 @@
 // The original shard, a temporary GGUF and the old sidecar are never opened.
 inline bool verify_main244(const std::string &name,const std::string &ple){
     using namespace expert244;
+    static_assert(GGML_TYPE_IQ2_S==22 && GGML_TYPE_IQ3_XXS==18 && GGML_TYPE_IQ3_S==21 &&
+                  GGML_TYPE_IQ4_XS==23 && GGML_TYPE_Q4_K==12 && GGML_TYPE_IQ4_NL==20);
     using Meta=std::unique_ptr<gguf_context,decltype(&gguf_free)>;
     using File=std::unique_ptr<std::FILE,decltype(&std::fclose)>;
     static_assert(sizeof(long)>=8,"64-bit package offsets required");
@@ -11,20 +13,20 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
     Main244 m;
     m.bytes=uint64_t(st.st_size);
     IQ4Original whole;
-    m.layout=m.bytes==whole.packed_size?iq4_xs:iq2_s;
-    const auto &layout=m.layout;
-    const auto source_bytes=layout.source_bytes;
     constexpr size_t limit=64u<<20;
-    if(m.bytes<=source_bytes||m.bytes>source_bytes+limit)return false;
+    if(!known_size(m.bytes)||uint64_t(table.st_size)!=whole.table_header+whole.ple_bytes)return false;
     Meta packed(gguf_init_from_file(name.c_str(),{true,nullptr}),gguf_free);
     Meta second(gguf_init_from_file(ple.c_str(),{true,nullptr}),gguf_free);
     auto *g=packed.get(),*t=second.get();
     if(!g||!t||gguf_get_version(g)!=3||gguf_get_n_tensors(g)!=911||
-       gguf_get_n_tensors(t)!=1||gguf_find_tensor(t,"per_layer_token_embd.weight")!=0||
+       gguf_get_version(t)!=3||gguf_get_n_tensors(t)!=1||gguf_find_tensor(t,"per_layer_token_embd.weight")!=0||
        gguf_get_data_offset(t)>uint64_t(table.st_size)||
        gguf_get_tensor_size(t,0)>uint64_t(table.st_size)-gguf_get_data_offset(t))return false;
+    const auto *pe=gguf_get_tensor_ne(t,0);
+    if(!pe||!ple_shape(uint64_t(table.st_size),gguf_get_data_offset(t),gguf_get_tensor_offset(t,0),
+                      gguf_get_tensor_size(t,0),unsigned(gguf_get_tensor_type(t,0)),pe[0],pe[1],pe[2],pe[3]))return false;
     m.data=gguf_get_data_offset(g);
-    if(!m.data||m.data>=limit||m.data%4096)return false;
+    if(m.data!=data_start||m.data>=limit||m.data%4096)return false;
     const auto text=[&](const char *key){
         const auto i=gguf_find_key(g,key);
         return i>=0&&gguf_get_kv_type(g,i)==GGUF_TYPE_STRING?
@@ -44,7 +46,6 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
        text("general.architecture")!="ps5lm-swift-packed"||
        text("ps5lm.source_architecture")!="qwen4exp"||
        source_hash.size()!=64||source_hash.find_first_not_of(hex)!=std::string::npos||
-       (!layout.iq4&&source_hash!=iq2_hash)||
        text("ps5lm.layout")!="v1:gate,up,down:256:identity")return false;
     File f(std::fopen(name.c_str(),"rb"),std::fclose);
     std::string raw(m.data,'\0');
@@ -65,13 +66,33 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
     const uint64_t count=nk-5;
     std::memcpy(m.logical.data()+16,&count,8);
     m.logical.append(static_cast<const char*>(gguf_get_arr_data(g,dir)),gguf_get_arr_n(g,dir));
-    if(m.logical.size()>=limit||m.bytes-m.data!=source_bytes-m.logical.size())return false;
+    if(m.logical.size()>=limit)return false;
+    const auto packed_head=hash(raw);
+    // Size is a prefilter only. Authenticate the two different XL directories
+    // before consulting inventory. IQ4 still reconstructs its one-file parent.
+    if(m.bytes==whole.packed_size){
+        if(!whole.headers(m.logical,ple))return false;
+        m.layout=iq4_xs;
+    }else{
+        if(!whole.table_header_ok(ple))return false;
+        if(m.bytes==iq2_bytes){
+            if(source_hash!=iq2_hash)return false;
+            m.layout=iq2_s;
+        }else{
+            const auto *approved=xl_profile(m.bytes,source_hash,packed_head,hash(m.logical));
+            if(!approved)return false;
+            m.layout=*approved;
+        }
+    }
+    const auto &layout=m.layout;
+    const auto source_bytes=layout.source_bytes;
+    if(m.bytes<=source_bytes||m.bytes>source_bytes+limit||
+       m.bytes-m.data!=source_bytes-m.logical.size())return false;
     std::string table_stamp;
-    if(layout.iq4){
-        if(uint64_t(table.st_size)!=whole.table_header+whole.ple_bytes||
-           gguf_get_data_offset(t)!=whole.table_header||gguf_get_tensor_size(t,0)!=whole.ple_bytes||
-           !whole.headers(m.logical,ple))return false;
+    if(layout.iq4()){
         table_stamp=":iq4-whole-v1:"+hash(ple)+":"+std::to_string(table.st_mtime);
+    }else if(layout.xl()){
+        table_stamp=":q2xl-v1:@PLE_SHA@:"+hash(ple)+":"+std::to_string(table.st_mtime);
     }
     Meta original_meta(gguf_init_from_buffer(m.logical.data(),m.logical.size(),{true,nullptr}),gguf_free);
     auto *o=original_meta.get();
@@ -85,17 +106,15 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
         const auto i=gguf_find_tensor(o,n.c_str());
         const auto j=gguf_find_tensor(g,("ps5lm."+n).c_str());
         const auto width=layout.width(il,p),len=width*256;
-        const auto kind=layout.iq4?(p==2?GGML_TYPE_Q4_K:GGML_TYPE_IQ4_XS):
-                        width==328*1024?GGML_TYPE_IQ2_S:
-                        width==392*1024?GGML_TYPE_IQ3_XXS:GGML_TYPE_IQ3_S;
-        if(i<0||j!=int(il*3+p)||gguf_get_tensor_type(o,i)!=kind||gguf_get_tensor_size(o,i)!=len||
+        if(i<0||j!=int(il*3+p)||unsigned(gguf_get_tensor_type(o,i))!=layout.kind(il,p)||gguf_get_tensor_size(o,i)!=len||
            gguf_get_tensor_type(g,j)!=GGML_TYPE_I8||gguf_get_tensor_offset(g,j)!=cursor||
            gguf_get_tensor_size(g,j)!=len||gguf_get_tensor_ne(g,j)[0]!=int64_t(len))return false;
-        // IQ4 offsets come from the already authenticated canonical directory.
+        // IQ4 and XL use their authenticated original directories. In the
+        // Unsloth directory down matrices need not be adjacent to gate/up.
         const auto off=gguf_get_tensor_offset(o,i);
         if(off>source_bytes-m.logical.size()-len)return false;
         m.original[il][p]=m.logical.size()+off;
-        if(!layout.iq4&&m.original[il][p]!=iq2_offsets[il][p])return false;
+        if(layout.profile==Profile244::iq2&&m.original[il][p]!=iq2_offsets[il][p])return false;
         const auto *ne=gguf_get_tensor_ne(o,i);
         if(ne[0]!=(p==2?512:2048)||ne[1]!=(p==2?2048:512)||ne[2]!=256||ne[3]!=1)return false;
         routed.emplace(m.original[il][p],std::make_pair(il,p));
@@ -109,14 +128,21 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
     };
     if(!read_at(m.bytes-65536,65536))return false;
     const auto stamp=hash("swift-main-v1:"+inventory.seal+":"+hash(name)+":"+
-        std::to_string(st.st_mtime)+":"+std::to_string(m.bytes)+":"+hash(raw)+
+        std::to_string(st.st_mtime)+":"+std::to_string(m.bytes)+":"+packed_head+
         hash(std::string(reinterpret_cast<char*>(buf.data()),65536))+table_stamp);
     const auto saved=inventory.before.find(stamp);
     const bool scan=inventory.full_scan||inventory.seal.empty()||
         saved==inventory.before.end()||saved->second!=source_hash;
     sha256_t digest;
     if(scan){
-        if(layout.iq4&&!whole.begin(m.logical,gguf_get_arr_n(g,dir)))return false;
+        if(layout.iq4()&&!whole.begin(m.logical,gguf_get_arr_n(g,dir)))return false;
+        if(layout.xl()){
+            // A fresh inventory has no receipts, including on a forced rescan.
+            Inventory fresh;
+            if(fresh.fingerprint(ple,table)!="@PLE_SHA@")return false;
+            inventory.read_us+=fresh.read_us;
+            inventory.hash_us+=fresh.hash_us;
+        }
         sha256_init(&digest);
         sha256_update(&digest,reinterpret_cast<const unsigned char*>(m.logical.data()),m.logical.size());
     }
@@ -126,7 +152,7 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
             const auto part=std::min<uint64_t>(n,buf.size());
             if(!read_at(off,part))return false;
             sha256_update(&digest,buf.data(),part);
-            if(layout.iq4)sha256_update(&whole.digest,buf.data(),part);
+            if(layout.iq4())sha256_update(&whole.digest,buf.data(),part);
             off+=part;n-=part;
         }
         return true;
@@ -135,14 +161,16 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
     for(int i=0;i<911;++i){
         const std::string n=gguf_get_tensor_name(o,i);
         if(logical!=m.logical.size()+gguf_get_tensor_offset(o,i))return false;
-        if(scan&&layout.iq4&&logical==m.logical.size()+whole.offset&&!whole.insert(ple,buf))return false;
+        if(scan&&layout.iq4()&&logical==m.logical.size()+whole.offset&&!whole.insert(ple,buf))return false;
         const uint64_t size=(gguf_get_tensor_size(o,i)+31ULL)&~31ULL;
         if(!size||size>source_bytes-logical)return false;
         const auto it=routed.find(logical);
         if(it!=routed.end()){
             const auto [il,p]=it->second;
+            const auto first=m.data+layout.base(il,p),step=layout.stride(il),width=layout.width(il,p);
+            if(first%4096||step%4096||width%4096||first+255*step+width>m.data+layout.payload_bytes)return false;
             for(unsigned e=0;e<256;++e)
-                if(!feed(m.data+layout.base(il,p)+e*layout.stride(il),layout.width(il,p)))return false;
+                if(!feed(first+e*step,width))return false;
         }else{
             const auto j=gguf_find_tensor(g,n.c_str());
             if(j<120||gguf_get_tensor_offset(g,j)!=cursor||
@@ -156,10 +184,10 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
         logical+=size;
     }
     if(logical!=source_bytes||cursor+m.data!=m.bytes||m.regular.size()!=791||
-       (scan&&(finish(digest)!=source_hash||(layout.iq4&&!whole.verified()))))return false;
+       (scan&&(finish(digest)!=source_hash||(layout.iq4()&&!whole.verified()))))return false;
     if(scan){
         ++inventory.hashed;
-        inventory.scan_bytes+=source_bytes+(layout.iq4?uint64_t(table.st_size):0);
+        inventory.scan_bytes+=source_bytes+((layout.iq4()||layout.xl())?uint64_t(table.st_size):0);
     }
     else ++inventory.reused;
     if(!inventory.seal.empty())inventory.after[stamp]=source_hash;

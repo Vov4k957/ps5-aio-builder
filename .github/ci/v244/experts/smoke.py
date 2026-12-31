@@ -74,7 +74,7 @@ namespace ps5lm22 {
 }
 
 struct Source { unsigned file; uint64_t offs,step244; };
-struct Tensor { int ne[4]; uint64_t nb[3]; };
+struct Tensor { int ne[4]; uint64_t nb[3]; unsigned type; };
 void check_controls(){
     std::string mix="000";
     for(int pct=0;pct<=200;pct+=25){
@@ -129,10 +129,40 @@ int main(){
         17560288160ULL,18029899680ULL,18506072736ULL,18982245792ULL,19470086304ULL,
     };
     constexpr uint64_t delta[3]={152109056,297934848,0};
+    // Physical SHA is not the logical SHA stored in the packed header.
+    constexpr auto full01=[](std::string_view source){
+        return xl_profile(16161598976ULL,source,
+            "671f7ac882ef39529cfe44c0e6d766b2b1573ce4edaa5caed2920c6be9e75be2",
+            "2769eb306ec68649a04acc90ed23395138715c1bf36727c37693c1f87ee33a51");
+    };
+    static_assert(full01("f58a5a1d846be44e82adda3b341237e99f04957be185304ac89cc7358e52055c")==&q2_full01);
+    static_assert(!full01("30fe4495bae1ccd057f68736d90ad2e2319df5bff96b0ea3ac4a8ddec17fea14"));
+    static_assert(!full01("ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70"));
+    // Full-01 uses the base offsets, never those of the December donor.
+    for(const auto &layout:{q2_base,q2_swift,q2_full01}){
+        const bool base=layout.profile!=Profile244::swift_q2_legacy;
+        const uint64_t a=13488030816ULL,b=15310680032ULL;
+        for(auto &bits:mapped)bits.store(0);
+        main244.layout=layout;
+        main244.data=data_start;
+        main244.original[39][2]=base?a:b;
+        attached.store(true);
+        apr_ready.store(true);
+        Source src{0,base?b:a,0};
+        Tensor t{{512,2048,256,1},{0,0,557056},23};
+        bool rejected=false;
+        try { map(39,2,src,&t); }
+        catch(const std::runtime_error &) { rejected=true; }
+        assert(rejected && !src.step244 && !mapped[39].load());
+        src.offs=main244.original[39][2];
+        map(39,2,src,&t);
+        assert(src.offs==12934520832ULL && src.step244==1359872ULL &&
+               src.offs+255*src.step244+t.nb[2]==13281845248ULL && !ready());
+    }
     for(const auto &layout:{iq2_s,iq4_xs}){
         for(auto &bits:mapped)bits.store(0);
         main244.layout=layout;
-        main244.data=layout.iq4?11067392ULL:8u*1024u*1024u;
+        main244.data=layout.iq4()?11067392ULL:8u*1024u*1024u;
         attached.store(true);
         apr_ready.store(true);
         assert(!ready());
@@ -140,9 +170,9 @@ int main(){
         for(unsigned layer=0;layer<40;++layer){
             Source src[3]{};
             for(unsigned p=0;p<3;++p){
-                Tensor t{{p==2?512:2048,p==2?2048:512,256,1},{0,0,layout.width(layer,p)}};
+                Tensor t{{p==2?512:2048,p==2?2048:512,256,1},{0,0,layout.width(layer,p)},layout.kind(layer,p)};
                 // IQ4 offsets come from its authenticated GGUF, not the IQ2 table.
-                main244.original[layer][p]=layout.iq4?down[layer]+delta[p]:iq2_offsets[layer][p];
+                main244.original[layer][p]=layout.iq4()?down[layer]+delta[p]:iq2_offsets[layer][p];
                 src[p].offs=main244.original[layer][p];
                 Source shifted=src[p];
                 shifted.offs+=32;
@@ -151,7 +181,7 @@ int main(){
                 catch(const std::runtime_error &) { bad_offset=true; }
                 assert(bad_offset && !shifted.step244);
                 Tensor wrong=t;
-                wrong.nb[2]=(layout.iq4?iq2_s:iq4_xs).width(layer,p);
+                wrong.nb[2]=(layout.iq4()?iq2_s:iq4_xs).width(layer,p);
                 bool mismatch=false;
                 try { map(layer,p,src[p],&wrong); }
                 catch(const std::runtime_error &) { mismatch=true; }
@@ -165,11 +195,11 @@ int main(){
             }
             for(unsigned e=0;e<256;++e)for(unsigned p=0;p<3;++p){
                 assert(src[p].offs+e*src[p].step244==position);
-                position+=1024*(layout.iq4?(p==2?576:544):
+                position+=1024*(layout.iq4()?(p==2?576:544):
                                 p==2?(layer<24?392:440):(layer<32?328:392));
             }
         }
-        assert(position==main244.data+(layout.iq4?17448304640ULL:11458838528ULL) && ready());
+        assert(position==main244.data+(layout.iq4()?17448304640ULL:11458838528ULL) && ready());
         apr_ready.store(false);
         assert(!ready());
     }

@@ -11,12 +11,15 @@ struct IQ4Original {
     sha256_t digest{};
     bool inserted=false;
 
-    bool headers(const std::string &first,const std::string &path){
-        if(first.size()!=first_header || hash(first)!="@FIRST_HEADER_SHA@")return false;
+    bool table_header_ok(const std::string &path){
         std::unique_ptr<std::FILE,decltype(&std::fclose)> f(std::fopen(path.c_str(),"rb"),std::fclose);
         table.resize(table_header);
         return f && std::fread(table.data(),1,table.size(),f.get())==table.size() &&
             hash(table)=="@PLE_HEAD_SHA@";
+    }
+
+    bool headers(const std::string &first,const std::string &path){
+        return first.size()==first_header && hash(first)=="@FIRST_HEADER_SHA@" && table_header_ok(path);
     }
 
     bool begin(const std::string &first,size_t directory_bytes){

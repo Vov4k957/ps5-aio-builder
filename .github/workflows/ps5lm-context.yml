@@ -1,30 +1,25 @@
-name: PS5LM PPSA99575 V24.4-A - direct Link settings and telemetry
+name: PS5LM PPSA99575 V24.4-A - Swift XL full-01
 on:
   push:
-    branches: ['ci/ps5lm-fast']
-  workflow_dispatch:
-    inputs:
-      without_clion:
-        description: Skip optional encrypted IDE snapshot
-        type: boolean
-        default: false
-      cold_build:
-        description: Rebuild the title from pinned inputs without restored caches
-        type: boolean
-        default: false
-      disable_0109:
-        description: Build only the diagnostic variant without 0109
-        type: boolean
-        default: false
-      legacy_ftp:
-        description: Use the v18 FTP transport for rollback or comparison
-        type: boolean
-        default: false
+    branches: ['ci/ps5lm-xl-full01-bbacaff']
 permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5LM V24.4-A.${{ github.run_number }} (${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && '0109 disabled, diagnostic' || '0109 enabled' }})
+    name: PS5LM V24.4-A.${{ github.run_number }} (Swift XL full-01)
+    if: >-
+      github.repository == 'Vov4k957/ps5-aio-builder' &&
+      github.repository_id == '1439485465' &&
+      github.actor_id == '19770697' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.event.created == true &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha &&
+      github.ref == 'refs/heads/ci/ps5lm-xl-full01-bbacaff' &&
+      github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
@@ -33,10 +28,10 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       BUILD_JOBS: '4'
-      PS5LM_COLD: ${{ inputs.cold_build && 'true' || 'false' }}
-      PS5LM_V19_FTP: ${{ inputs.legacy_ftp && 'legacy' || 'fast' }}
-      IQ_GRID_0109: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'disabled' || 'enabled' }}
-      PS5LM_VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.disable_0109 && 'V24.3-control' || 'V24.3' }}
+      PS5LM_COLD: 'false'
+      PS5LM_V19_FTP: fast
+      IQ_GRID_0109: enabled
+      PS5LM_VARIANT: V24.3
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
       - name: Fetch CI helpers
@@ -59,15 +54,9 @@ jobs:
         id: image
         shell: bash
         run: bash .github/ci/fast/image.sh
-      - name: Save verified toolchain before source preparation
-        if: github.ref == 'refs/heads/ci/ps5lm-fast' && env.PS5LM_COLD != 'true' && steps.image.outputs.exported == 'true' && steps.image_cache.outputs.cache-hit != 'true' && steps.image_cache.outputs.cache-primary-key != ''
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: ${{ runner.temp }}/ps5lm-image
-          key: ${{ steps.image_cache.outputs.cache-primary-key }}
       - name: Restore pinned downloads
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .ci-cache/downloads
           key: ps5lm-downloads-v1-${{ hashFiles('.github/ci/fast/pins.sh', '.github/ci/fast/sources.sh', '.github/ci/fast/native.py') }}
@@ -80,7 +69,7 @@ jobs:
           if [[ $PS5LM_COLD != true ]]; then
               python3 "$GITHUB_WORKSPACE/.github/ci/fast/series.py" install
           fi
-      - name: Apply dashboard fix and pin original browser assets
+      - name: Apply dashboard fix and pin browser assets from the GitHub release
         working-directory: ps5lm
         run: |
           python3 - <<'PY'
@@ -97,14 +86,14 @@ jobs:
           # Upstream checks for an unmodified source tree before the title build.
           # Install only our pinned UI, immediately after that check and cleanup.
           replace('scripts/test-native-build.sh', 'export PS5LM_PREBUILT_UI=OFF', r'''ui_dist="$llama/ui/apps/chat/dist"
-          echo '88c4eae05d497b4c3a27f0d073d8e378bab9b48ac641eb524c7ee83cff416360  /tmp/ui.tar.gz' | sha256sum -c
+          echo 'da02995a2006323320527da58be168838ebe117547b34e88b47a15791c98139b  /tmp/ui.tar.gz' | sha256sum -c
           mkdir -p "$ui_dist"
-          tar -xzf /tmp/ui.tar.gz -C "$ui_dist"
+          tar -xzf /tmp/ui.tar.gz --strip-components=1 -C "$ui_dist"
           test -s "$ui_dist/index.html"
-          export PS5LM_PREBUILT_UI=ON''')
+          export PS5LM_PREBUILT_UI=OFF''')
           replace('scripts/test-native-build.sh', "'omitted; native console dashboard is built'", "'pinned b12641; embedded browser and native dashboard'")
           PY
-          echo '88c4eae05d497b4c3a27f0d073d8e378bab9b48ac641eb524c7ee83cff416360  /tmp/ui.tar.gz' | sha256sum -c
+          echo 'da02995a2006323320527da58be168838ebe117547b34e88b47a15791c98139b  /tmp/ui.tar.gz' | sha256sum -c
       - name: Preflight pinned PRs 137, 157, 159, 165, 166 and package support
         working-directory: ps5lm
         run: |
@@ -780,6 +769,7 @@ jobs:
         run: |
           export PS5LM_BUILD_NUMBER=${{ github.run_number }} PS5LM_BUILD_ATTEMPT=${{ github.run_attempt }}
           bash "$GITHUB_WORKSPACE/.github/ci/v244/prepare.sh"
+          echo 'f6a64e2266846a912966ce5f9c7a4d80f7989360ba4854c22f7131745ec3e012  third_party/llama.cpp/ggml/include/ps5lm-expert244.hpp' | sha256sum -c
       - name: Compare patches with a clean replay in the original order
         if: env.PS5LM_COLD != 'true'
         working-directory: ps5lm
@@ -820,16 +810,9 @@ jobs:
         working-directory: ps5lm
         run: bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh" driver
 
-      - name: Save verified RADV before compiling the title
-        if: github.ref == 'refs/heads/ci/ps5lm-fast' && env.PS5LM_COLD != 'true' && steps.radv_cache.outputs.cache-hit != 'true' && steps.radv_cache.outputs.cache-primary-key != ''
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: .ci-cache/radv
-          key: ${{ steps.radv_cache.outputs.cache-primary-key }}
-
       - name: Restore C and C++ compiler cache
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .ci-cache/objects
           key: ps5lm-ccache-v2-${{ runner.arch }}-${{ steps.toolchain.outputs.abi }}-${{ github.sha }}
@@ -839,30 +822,17 @@ jobs:
 
       - name: Restore Vulkan shader generation cache
         if: env.PS5LM_COLD != 'true'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .ci-cache/shaders
           key: ps5lm-shaders-v2-${{ runner.arch }}-${{ steps.image.outputs.abi }}-${{ hashFiles('ps5lm/third_party/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/**', '.github/ci/fast/shader.py', '.github/ci/fast/0133-ci.patch') }}
           restore-keys: |
             ps5lm-shaders-v2-${{ runner.arch }}-${{ steps.image.outputs.abi }}-
 
-      - name: Prepare optional CLion capture
-        id: ide_prepare
-        if: vars.PS5LM_CLION_RECIPIENT != '' && !inputs.without_clion
-        continue-on-error: true
-        shell: bash
-        env:
-          IMAGE_ABI: ${{ steps.image.outputs.abi }}
-        run: bash .github/ci/clion/prepare.sh
       - name: Build title and inspect ELF and FSELF (cold mode includes RADV)
         working-directory: ps5lm
         shell: bash ../.github/ci/fast/exec.sh {0} native
         run: |
-          ide="$GITHUB_WORKSPACE/.ps5ide"
-          if [[ -f "$ide/ready" && -x "$ide/bin/ccache" ]] && real=$(command -v ccache); then
-            export PS5IDE_CCACHE="$real" CMAKE_EXPORT_COMPILE_COMMANDS=ON
-            export PATH="$ide/bin:$PATH"
-          fi
           bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh" title
       - name: Verify and archive title with empty models directory
         shell: bash ../.github/ci/fast/exec.sh {0} native
@@ -875,6 +845,26 @@ jobs:
           python3 "$GITHUB_WORKSPACE/.github/ci/v2313/archive.py" "${{ env.PS5LM_VARIANT }}"
           stat --format='%n %s bytes' PS5LM-${{ env.PS5LM_VARIANT }}.zip
           sha256sum PS5LM-${{ env.PS5LM_VARIANT }}.zip
+          python3 - "PS5LM-${{ env.PS5LM_VARIANT }}.zip" <<'PY'
+          import re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              seen = set()
+              for item in z.infolist():
+                  name = item.filename
+                  if name in seen or '..' in name.split('/') or '\\' in name or (item.external_attr >> 28) == 10:
+                      raise SystemExit('Unsafe archive entry')
+                  seen.add(name)
+                  if item.is_dir():
+                      continue
+                  if not re.fullmatch(r'README-RU\.txt|PPSA99575/(?:eboot\.bin|ps5lm-pack\.id|sce_module/libc\.prx|sce_sys/(?:param\.json|icon0\.png|pic[01]\.dds)|(?:assets/(?:fonts|audio/sfx/glass)|payloads)/[^/]+)', name):
+                      raise SystemExit('Unexpected title file')
+                  data = z.read(item)
+                  if data.startswith(b'GGUF') or name.lower().endswith(('.gguf','.safetensors','.key','.pem','.env')):
+                      raise SystemExit('Unexpected data file')
+                  if re.search(rb'(?:gh[pousr]_|hf_)[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{50,}|-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[a-zA-Z0-9+/]{40}', data):
+                      raise SystemExit('Potential credential in title')
+          print('Application-only ZIP verified.')
+          PY
 
       - name: Verify Link interface archive integrity and required entries
         shell: bash
@@ -890,42 +880,14 @@ jobs:
                       raise SystemExit("Empty Link interface entry: " + key)
           PY
           sha256sum PS5LM-Link-interface.zip
-          cp PS5LM-Link-interface.zip ps5lm/
-      - name: Upload compiled title and build report
+      - name: Upload compiled application only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           compression-level: 0
           name: PS5LM-PPSA99575-${{ env.PS5LM_VARIANT }}
           path: |
             ps5lm/PS5LM-${{ env.PS5LM_VARIANT }}.zip
-            ps5lm/build/native-ci/result.json
-            ps5lm/PS5LM-Link-interface.zip
           if-no-files-found: error
-      - name: Seal CLion input separately from the release
-        id: ide_seal
-        if: steps.ide_prepare.outcome == 'success'
-        continue-on-error: true
-        shell: bash
-        env:
-          IDE_RECIPIENT: ${{ vars.PS5LM_CLION_RECIPIENT }}
-        run: bash .github/ci/clion/publish.sh
-      - name: Upload encrypted IDE data only
-        id: ide_upload
-        if: steps.ide_seal.outcome == 'success'
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: PS5LM-CLion-${{ github.run_id }}-${{ github.run_attempt }}
-          path: PS5LM-CLion.sealed
-          retention-days: 3
-          compression-level: 0
-          if-no-files-found: error
-      - name: Report optional CLion export independently
-        if: always()
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo 'CLion capture / seal / upload = ${{ steps.ide_prepare.outcome }} / ${{ steps.ide_seal.outcome }} / ${{ steps.ide_upload.outcome }}' >> "$GITHUB_STEP_SUMMARY"
       - name: Stop the disposable compiler container
         if: always() && steps.image.outcome == 'success'
         shell: bash

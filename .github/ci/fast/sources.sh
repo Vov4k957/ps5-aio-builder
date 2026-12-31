@@ -17,11 +17,11 @@ fetch_source() {
     git submodule foreach --quiet 'test "$(git rev-parse HEAD)" = "$sha1"'
 }
 fetch_ui() {
-    local expected=88c4eae05d497b4c3a27f0d073d8e378bab9b48ac641eb524c7ee83cff416360
+    local expected=da02995a2006323320527da58be168838ebe117547b34e88b47a15791c98139b
     local dest="$GITHUB_WORKSPACE/.ci-cache/downloads/ui.tar.gz"
     if ! printf '%s  %s\n' "$expected" "$dest" | sha256sum --check --status 2>/dev/null; then
         mkdir -p "$(dirname "$dest")"
-        curl -fL --retry 3 'https://huggingface.co/buckets/ggml-org/llama-ui/resolve/b12641/dist.tar.gz?download=true' -o "$dest.part"
+        curl -fL --retry 3 'https://github.com/ggml-org/llama.cpp/releases/download/b12641/llama-b12641-ui.tar.gz' -o "$dest.part"
         printf '%s  %s\n' "$expected" "$dest.part" | sha256sum --check --status
         mv -f "$dest.part" "$dest"
     fi
