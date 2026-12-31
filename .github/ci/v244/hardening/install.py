@@ -5,6 +5,7 @@ import sys
 
 import app
 import cache
+import checkpoint
 import history
 import network
 import persistence
@@ -14,13 +15,17 @@ import stream
 
 HERE = Path(__file__).resolve().parent
 TRANSFORMS = {
+    'include/llama.h': checkpoint.api,
+    'src/llama-context.h': checkpoint.context_h,
+    'tools/server/ps5lm-pair.hpp': checkpoint.pair,
+    'tools/server/server-queue.h': checkpoint.queue,
     'tools/server/ps5lm-identity232.hpp': cache.identity,
-    'tools/server/server-context.cpp': lambda s: history.server(sampling244.server(cache.server(s))),
+    'tools/server/server-context.cpp': lambda s: checkpoint.server(history.server(sampling244.server(cache.server(s)))),
     'common/common.h': sampling244.params,
     'common/sampling.cpp': sampling244.sampler,
-    'tools/server/server-slot-sched.h': cache.header,
-    'tools/server/server-slot-sched.cpp': lambda s: history.scheduler(stability.scheduler(cache.scheduler(s))),
-    'tools/server/ps5lm-ssd.hpp': history.ssd,
+    'tools/server/server-slot-sched.h': lambda s: checkpoint.scheduler_h(cache.header(s)),
+    'tools/server/server-slot-sched.cpp': lambda s: checkpoint.scheduler(history.scheduler(stability.scheduler(cache.scheduler(s)))),
+    'tools/server/ps5lm-ssd.hpp': lambda s: checkpoint.ssd(history.ssd(s)),
     'common/chat.cpp': stability.chat,
     'tools/server/server-http.cpp': network.http,
     'src/llama-mmap.cpp': stream.mmap,
@@ -29,7 +34,7 @@ TRANSFORMS = {
     'src/llama-moe-cache.h': stream.moe_h,
     'src/llama-moe-cache.cpp': stream.moe,
     'src/models/qwen4exp.cpp': stream.ple,
-    'src/llama-context.cpp': lambda s: sampling244.context(stream.context(s)),
+    'src/llama-context.cpp': lambda s: checkpoint.context(sampling244.context(stream.context(s))),
 }
 
 

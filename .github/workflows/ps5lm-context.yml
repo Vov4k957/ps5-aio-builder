@@ -1,7 +1,7 @@
 name: PS5LM PPSA99575 V24.4-A - Swift XL full-01
 on:
   push:
-    branches: ['ci/ps5lm-xl-full01-bbacaff']
+    branches: ['ci/ps5lm-ssd-stream-ffe31fda']
 permissions:
   contents: read
 jobs:
@@ -18,7 +18,7 @@ jobs:
       github.event.forced == false &&
       github.event.before == '0000000000000000000000000000000000000000' &&
       github.event.after == github.sha &&
-      github.ref == 'refs/heads/ci/ps5lm-xl-full01-bbacaff' &&
+      github.ref == 'refs/heads/ci/ps5lm-ssd-stream-ffe31fda' &&
       github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
