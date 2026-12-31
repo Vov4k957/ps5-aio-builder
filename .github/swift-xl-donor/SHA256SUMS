@@ -1,0 +1,14 @@
+7b3e7e32f65a948deace85673ca7785fc83ea079c146258da82f194ea61654e7  .github/swift-xl-donor/archive.py
+d83b1069dcf8339a5957724b440a0f3c1a854132236f721072b4a3b6f6d36541  .github/swift-xl-donor/audit.py
+f7890caf8dba6353db40e38ac394cb4d93788a7eb71c799fd72a93125a32f254  .github/swift-xl-donor/donor-map.json
+d02c6d14e3eaea629e1258a24a1da21e5b0b30bbb8e4c9b36c3176037643c3f0  .github/swift-xl-donor/donor.py
+239b2ebeb34824bdcdd2bc55b7c37a41ec38c392e655f7da27ef655a776cddf7  .github/swift-xl-donor/gate.py
+bbbc64f0661177c92b280e294180c478202028dfcd8cfd15a1675605e54494e1  .github/swift-xl-donor/identity.json
+00c927cb41dc9fd651f659924fbd0618f3a7a5961af4144bfbb46dcc4174ed51  .github/swift-xl-donor/packer.py
+0ba14efc048949bef4121639d7a6682401fe95505c079e69bc3e7a16c38f071b  .github/swift-xl-donor/publish.py
+303f8ab7c479eb622307d9c67c54b50af667528a61fb56fc2f9bc16bc0227f1e  .github/swift-xl-donor/requirements.txt
+8e789d85bb3218f0c5c25c8768a0b18f8f0576cca831fe8bc5eeb1e3f6a640b9  .github/swift-xl-donor/scratch.py
+55ee3ec3520cfc1886d934d0c4aa2f9c5eaf9467143ab531a40e31215b6a488d  .github/swift-xl-donor/selftest.py
+b296d2c443d7909edff401840493528732b3931bbaba293f59e0aec3b07d789b  .github/swift-xl-donor/source.py
+8db61e973d79c0268ab64c171b9c695e2c19a4b85ebb2049b5f882d070b85293  .github/swift-xl-donor/wire.py
+3b6876b9d77614d8d166ab1e164e4371533fbd806c023416085e756e8ddefd9e  .github/workflows/swift-xl-donor.yml

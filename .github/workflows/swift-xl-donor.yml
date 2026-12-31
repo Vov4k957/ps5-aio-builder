@@ -1,0 +1,65 @@
+name: Swift XL · private donor to verified full-01
+on:
+  push:
+    branches:
+      - ci/swift-xl-donor-bbacaff
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swift-experts-private-244
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    if: >-
+      github.repository == 'Vov4k957/ps5-aio-builder' &&
+      github.repository_id == '1439485465' &&
+      github.actor_id == '19770697' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.event.created == true &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha &&
+      github.ref == 'refs/heads/ci/swift-xl-donor-bbacaff' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Fetch reviewed code and its parent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          lfs: false
+          submodules: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/swift-xl-donor/
+            /.github/workflows/swift-xl-donor.yml
+      - name: Verify the allow-list, parent, approval scope and release pins
+        run: python3 -I -B -S .github/swift-xl-donor/gate.py
+      - name: Install only reviewed hashed wheels into an ephemeral environment
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/verified-hub"
+          "$RUNNER_TEMP/verified-hub/bin/python" -I -B -m pip --isolated install \
+            --no-input --no-cache-dir --disable-pip-version-check --require-hashes \
+            --only-binary=:all: --index-url https://pypi.org/simple \
+            -r .github/swift-xl-donor/requirements.txt
+          "$RUNNER_TEMP/verified-hub/bin/python" -I -B -m pip --isolated check
+      - name: Check the real SDK, transport boundaries, layout and stop paths offline
+        run: '"$RUNNER_TEMP/verified-hub/bin/python" -I -B .github/swift-xl-donor/selftest.py'
+      - name: Verify private donor before XL and copy a single checked first split privately
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          HF_HUB_DISABLE_XET: '1'
+          HF_HUB_VERBOSITY: error
+        run: '"$RUNNER_TEMP/verified-hub/bin/python" -I -B .github/swift-xl-donor/publish.py'
