@@ -27,9 +27,38 @@ def identity(s):
     return true;
 }
 '''+a)
+    # A title remount can change st_dev. Require a real package-relative
+    # inode and reject conflicting change metadata across mounts. Inside one
+    # launch same() still checks the device. Zero clocks grant no cache hit.
+    s = once(s,'return std::string(id+8,32);',
+             '''const std::string tag(id+8,32);
+    return tag.find_first_not_of('0')==std::string::npos ? std::string{} : tag;''')
     s = once(s,'x.path!=y.path || x.bytes!=y.bytes',
              '''x.path!=y.path || x.bytes!=y.bytes ||
+           !x.inode || x.inode==UINT64_MAX || x.inode!=y.inode ||
+           x.changed!=y.changed || x.change_ns!=y.change_ns ||
            x.seconds!=y.seconds || x.nanos!=y.nanos || x.sample244!=y.sample244''')
+    # A sealed PKG may have one extra trailing projector. Compare every
+    # shared row with the exact same predicate as a regular package hit.
+    s = once(s, '''inline bool matches(const std::vector<Row>&a,const std::vector<Row>&b){
+    if(a.size()!=b.size())return false;''', '''inline bool matches(const std::vector<Row>&a,const std::vector<Row>&b,bool extra_projector=false){
+    if(extra_projector){
+        if(a.empty() || b.size()!=a.size()+1 || a.back().role>=4 ||
+           b.back().role!=4 || b.back().index!=0)return false;
+    }else if(a.size()!=b.size())return false;''')
+    # align_draft may shift old, so resolve a projector-only change first.
+    # On removal keep the richer receipt, but combine only active rows.
+    s = once(s, '''    const auto delta=verified && !exact ? align_draft(now,old) : DraftDelta::none;
+    const bool extend=delta==DraftDelta::added;
+    s.sealed=exact || delta==DraftDelta::removed;''', '''    const bool projector_add=verified && matches(old,now,true);
+    const bool projector_off=verified && matches(now,old,true);
+    const auto delta=verified && !exact && !projector_add && !projector_off
+        ? align_draft(now,old) : DraftDelta::none;
+    const bool extend=projector_add || delta==DraftDelta::added;
+    s.sealed=exact || projector_off || delta==DraftDelta::removed;''')
+    s = once(s, 'full?"full":extend?"draft_add":', '''full?"full":projector_add?"projector_add":projector_off?"projector_off":
+        extend?"draft_add":''')
+    s = once(s, '(extend && r.role!=3)', '(extend && r.role!=(projector_add?4:3))')
     return '#include "ps5lm-weights244.hpp"\n'+s
 
 

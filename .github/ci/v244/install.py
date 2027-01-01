@@ -163,6 +163,56 @@ def apply_app(root):
     title['titleName']=f'PS5LM V24.4-A.{number}'+retry+suffix
     print('Title',title['titleName'],'contentVersion',version)
     out['sce_sys/param.json']=json.dumps(data,indent=2)+'\n'
+    # Consume any reservation even on an intervening menu/failed launch.
+    # Only the titleId-only entry may ask for fresh authorization, after PKG
+    # discovery but before selecting a trial storage root or starting a model.
+    out['sd-return.inc']=(here/'sd-return.inc').read_text()
+    s=ex.once(out['main.cpp'],'    link_settings::Interface linkSettings;', '''    const auto &sdModel=initial18.model;
+    if(local_screen && !menu2313 && full && title=="PPSA99575" &&
+       initial18.error.empty() && !ltrial::inventory.overflow &&
+       expert244::integrated && sdModel.packed_main244 &&
+       link_settings::hex(ltrial::inventory.seal,32) && link_settings::hex(ltrial::catalog,64) &&
+       link_settings::hex(expert244::main244.source_hash,64) &&
+       sdModel.arch=="qwen4exp" && sdModel.n_embd==2048 && initial18.parts.size()==2 &&
+       !sdModel.mmproj.empty() && sdModel.mmproj_bytes &&
+       link_settings::sd1::absent(g_files.text_only)){
+        linkSettings.sd.package=link_settings::digest({
+            {"title",title},{"version","@VERSION@"},{"seal",ltrial::inventory.seal},
+            {"packed",expert244::main244.source_hash},{"catalog",ltrial::catalog},
+            {"projector",ltrial::hash(sdModel.mmproj)},{"bytes",std::to_string(sdModel.mmproj_bytes)}});
+    }'''.replace('@VERSION@',version))
+    a='    mkdir(data_root().c_str(), 0777);'
+    s=ex.once(s,a,a+'''
+    link_settings::Interface linkSettings;
+    if(full)linkSettings.sd.collect(data_root());''')
+    a='    const auto choice=local_screen?take_request_file(g_files.choice):std::string{};'
+    s=ex.once(s,a,'''    const bool externalSD1=local_screen && full && link_settings::sd1::absent(g_files.choice);
+'''+a)
+    s=ex.once(s,'choice=="package",argc15,argv15);',
+              'choice=="package",argc15,argv15,externalSD1 && choice.empty());')
+    a='    if(linkSettings.active())ps5lm13::log("link_settings boot step=%s temporary=1",linkSettings.step.c_str());'
+    s=ex.once(s,a,'''    if(linkSettings.sd.challenged && !link_settings::sd1::saved(profile)){
+        notify("PS5LM: settings changed during SD return. Reopen normally.");
+        return 1; // Never commit stale state over a concurrent menu change.
+    }
+'''+a)
+    # A direct vision return cannot become a text-only session. Reject any
+    # fallback before models.start and use the existing idle rollback path.
+    s=ex.once(s,'if (access(g_files.text_only.c_str(), F_OK) == 0) {',
+              'if (!linkSettings.sd.direct() && access(g_files.text_only.c_str(), F_OK) == 0) {')
+    a='        if (!args.empty() && setenv("PS5LM_LOAD_BUFFERS"'
+    s=ex.once(s,a,'''        if (linkSettings.sd.direct() &&
+            (!commit11 || !linkSettings.sd.matches(profile) || !link_settings::sd1::saved(profile) ||
+             ps5lm13::us()>=linkSettings.deadline ||
+             std::find(args.begin(),args.end(),"--mmproj")==args.end()))args.clear();
+'''+a)
+    s=ex.once(s,'''            stats.set_state(ServerState::no_model);
+        }
+        stats.set_phase("");''','''            stats.set_state(linkSettings.sd.direct()?ServerState::failed:ServerState::no_model);
+        }
+        stats.set_phase("");''')
+    out['main.cpp']=ex.once(s,'ServerState::loading && projector && restart_at == 0)',
+                             'ServerState::loading && projector && restart_at == 0 && !linkSettings.sd.direct())')
     # settings.cpp and dashboard.cpp do not inherit main.cpp's GGML include path.
     # Forward to the shared header so draft.inc is resolved alongside it.
     if (app/'ps5lm-lora1.hpp').exists():raise ValueError('unexpected app module header')

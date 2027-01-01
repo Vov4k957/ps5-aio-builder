@@ -3,6 +3,9 @@
 #include "ps5lm-lora1.hpp"
 #include "auto24.hpp"
 #include <algorithm>
+#include <chrono>
+#include <thread>
+#include "storage244.hpp"
 #include "monocypher-ed25519.h"
 #include "link-owner.hpp"
 #include <cstdint>
@@ -150,6 +153,7 @@ inline bool reply(const std::string &path,const std::string& data) {
     if(ok && !rc && !std::rename(tmp.c_str(),path.c_str()))return true;
     ::unlink(tmp.c_str());return false;
 }
+#include "sd-return.inc"
 // A signed, optional read-ahead. Never put synthetic tokens in the slot.
 // The main loop advances at most one block while idle and abandons the
 // remaining reads as soon as work arrives. No worker survives a reload.
@@ -211,6 +215,7 @@ struct PrefixReader244 {
 };
 struct Interface {
     PrefixReader244 prefix;
+    sd1::Return sd;
     std::string run,owner="-",step="0",nonce,next,reason="ok";
     U stamp=0,deadline=0,duration=0;
     bool eligible_boot=false,enabled=false,ready=false;
@@ -221,10 +226,17 @@ struct Interface {
           profile11::valid_menu(p.confirmed)&&profile11::valid_ui24(p.saved_ui24)&&
           profile11::valid_ui24(p.live_ui24);
     }
-    void boot(Profile&p,U start,U now,bool local,bool package,int argc,char **argv){
+    void boot(Profile&p,U start,U now,bool local,bool package,int argc,char **argv,bool cold=false){
         run=std::to_string(start);
         eligible_boot=local;
         enabled=local&&clean(p)&&p.active==p.confirmed&&p.active244==p.confirmed244;
+        if(enabled && cold && !package){
+            // titleId-only launch. An argument for LoadExec is never a cold return.
+            if(argc<0 || argc>4 || (argc && !argv))return;
+            for(int i=0;i<argc;++i)if(argv[i] && !std::strncmp(argv[i],"L01|",4))return;
+            sd.resume(p,start,key,owner,step,deadline);
+            return;
+        }
         if(!enabled||!package||argc<=0||!argv)return;
         for(int i=0;i<argc&&i<4;i++){
             if(!argv[i]||std::strncmp(argv[i],"L01|",4))continue;
@@ -240,7 +252,10 @@ struct Interface {
     void confirmed(const Profile &p,U now){
         enabled=eligible_boot&&clean(p);
         ready=enabled;
-        if(active())deadline=now+std::min(duration,~U(0)-now);
+        if(sd.direct()){
+            ready=enabled && sd.matches(p) && now<deadline;
+            if(!ready)deadline=0;
+        }else if(active())deadline=now+std::min(duration,~U(0)-now);
     }
     void cancel(){next.clear();nonce.clear();}
     bool reject(const char *why){reason=why;return false;}
@@ -248,10 +263,16 @@ struct Interface {
     bool accept(const std::string&wire,Profile &p,U now,bool idle){
         Packet q;
         if(!enabled||!idle||!ready||!clean(p)||nonce.empty())return reject("busy");
+        if(wire.rfind("L01|sd-arm-v1|",0)==0){
+            const auto one=nonce;nonce.clear();
+            if(!sd.arm(p,wire,key,run,owner,step,one,stamp,now,deadline))return reject("sd1_denied");
+            reason="ok";return false; // no restart on arming
+        }
         if(!parse(wire,p.confirmed,p.saved_ui24,p.confirmed244,now,q,key))return reject("invalid_or_expired");
         if(q.nonce!=nonce||q.stamp!=stamp||q.run!=run)return reject("stale");
         if(active()&&q.owner!=owner)return reject("owner");
         nonce.clear();reason="ok";
+        if(sd.locked() && q.op!='b')return reject("sd1_restore_only");
         if(q.op=='w'){
             if(active()||p.temporary15||p.active!=p.confirmed||p.active244!=p.confirmed244||
                q.values!=p.active||q.ui!=p.live_ui24||q.weights!=p.active244||
@@ -295,9 +316,11 @@ struct Interface {
         if(hex(ask,32)){
             nonce.clear();
             const bool eligible=idle&&ready&&clean(p)&&freeToRestart;
+            const auto detail=reason!="ok"?reason:sd.direct()?"sd1_ready_"+sd.ready_proof:
+                !sd.armed.empty()?"sd1_armed_"+sd.armed:reason;
             const auto body="R01|"+ask+"|"+std::to_string(now)+"|"+run+"|"+
                 full24(p.confirmed,p.saved_ui24,p.confirmed244)+"|"+full24(p.active,p.live_ui24,p.active244)+"|"+owner+"|"+step+"|"+
-                (eligible?"ready":"busy")+"|"+reason+"|"+std::to_string(deadline)+"\n";
+                (eligible?"ready":"busy")+"|"+detail+"|"+std::to_string(deadline)+"\n";
             if(reply(root+"status",body)&&eligible){nonce=ask;stamp=now;reason="ok";}
         }
         return false;
