@@ -1,4 +1,5 @@
 """Lock cache reuse to the installed model, selected modules and live adapters."""
+from pathlib import Path
 from edit import once
 import persistence
 
@@ -59,6 +60,31 @@ def identity(s):
     s = once(s, 'full?"full":extend?"draft_add":', '''full?"full":projector_add?"projector_add":projector_off?"projector_off":
         extend?"draft_add":''')
     s = once(s, '(extend && r.role!=3)', '(extend && r.role!=(projector_add?4:3))')
+    # Keep disk hits and their format. Accept a full current-process physical
+    # pass in place of stream(), never as a weaker matches() predicate.
+    a='template<class H> class Early {'
+    s=once(s,a,(Path(__file__).with_name('fast68.inc').read_text()+'\n'+a))
+    s=once(s,'    U start_us=0,end_us=0,wait_us=0;', '    Launch68<H> launch;\n    U start_us=0,end_us=0,wait_us=0;')
+    a='    const bool need_pair=!s.sealed && !extend && !full && !s.trusted;'
+    s=once(s,a,'''    std::vector<unsigned char> fed(now.size());
+    if(early)for(size_t i=0;i<now.size();++i){
+        const int use=early->launch.lookup(parts[i],now[i],id,mode);
+        if(use<0){s.reason="scan_changed";std::remove(path.c_str());return s;}
+        fed[i]=use>0;
+    }
+    const bool need_pair=!s.sealed && !extend && !full && !s.trusted &&
+                         !fed[0] && (fed.size()<2||!fed[1]);''')
+    a='            r.hash=old[i].hash;++s.reused;continue;'
+    s=once(s,a,'''            if(fed[i]&&r.hash!=old[i].hash){
+                s.reason="scan_conflict";std::remove(path.c_str());return s;
+            }
+'''+a)
+    a='        bool read_ok=false;'
+    s=once(s,a,'''        if(fed[i]){
+            ++early->launch.joined_files;early->launch.joined_bytes+=r.bytes;
+            continue;
+        }
+'''+a)
     return '#include "ps5lm-weights244.hpp"\n'+s
 
 
@@ -99,12 +125,37 @@ def package(s):
                st.st_size<24 || uint64_t(st.st_size)!=m.bytes ||
                check.fingerprint(m.path,st)!=m.sha)return false;
         }
+        inventory.bind_bytes+=check.scan_bytes;
     }''')
-    return '#include "../../third_party/llama.cpp/ggml/include/ps5lm-weights244.hpp"\n'+s
+    return '''#include "../../third_party/llama.cpp/tools/server/server-disk-io.h"
+#include "../../third_party/llama.cpp/tools/server/ps5lm-identity232.hpp"
+'''+s
 
 
 def server(s):
     s = persistence.idle(s)
+    a='        const char *mode2312=std::getenv("PS5LM_FILE_CHECK");'
+    s=once(s,a,a+'''
+        if(expert244::integrated){
+            if(!part2312||!count2312||std::strcmp(count2312,"2"))return false;
+            std::vector<identity232::Part> active68{{params_base.model.path,1,0},{part2312,2,1}};
+            if(has_draft||ltrial::trial.spine)active68.push_back({params_base.speculative.draft.mparams.path,3,0});
+            if(!params_base.mmproj.path.empty())active68.push_back({params_base.mmproj.path,4,0});
+            if(!early2312.launch.prepare(active68,root2313(),hashes2313,disk_fast_hasher::active_mode_tag(),
+                                        !mode2312||std::strcmp(mode2312,"Быстрый")))return false;
+        }''')
+    s=once(s,'if(!identity232::cached<disk_fast_hasher>', 'if(!early2312.launch.pair_ready && !identity232::cached<disk_fast_hasher>')
+    a='        identity22(&early2312);'
+    s=once(s,'        llama_init = common_init_from_params(params_base);',
+           '        const auto load68=ps5lm13::us();\n        llama_init = common_init_from_params(params_base);')
+    s=once(s,a,'''        ps5lm13::log("fast68 load_setup_us=%llu", (unsigned long long)(ps5lm13::us()-load68));
+'''+a)
+    a='        const int draft232=ctx_dft ?'
+    s=once(s,a,'''        if(early)ps5lm13::log("fast68 pre_us=%llu pre_bytes=%llu fused=%llu fused_bytes=%llu extra_bytes=%llu",
+            (unsigned long long)early->launch.pre_us,(unsigned long long)early->launch.pre_bytes,
+            (unsigned long long)early->launch.joined_files,(unsigned long long)early->launch.joined_bytes,
+            (unsigned long long)result232.bytes);
+'''+a)
     s = once(s,'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp);',
              '''params_base.cache_disk_dir, params_base.cache_disk_mib, &fp, params_base.lora_adapters,
                 paired12() && package22 && ltrial::trial.saved_dflash && params_base.n_parallel==1 &&

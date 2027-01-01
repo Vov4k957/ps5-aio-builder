@@ -160,7 +160,7 @@ def apply_app(root):
         raise ValueError('review upstream package version')
     data['contentVersion']=version
     retry=f'.r{attempt}' if attempt>1 else ''
-    title['titleName']=f'PS5LM V24.4-A.{number}'+retry+suffix
+    title['titleName']=f'PS5 LM v{number}'+retry+suffix
     print('Title',title['titleName'],'contentVersion',version)
     out['sce_sys/param.json']=json.dumps(data,indent=2)+'\n'
     # Consume any reservation even on an intervening menu/failed launch.

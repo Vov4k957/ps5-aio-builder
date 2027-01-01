@@ -1,5 +1,33 @@
 // Within ltrial. Check the same canonical stream as packed_main.verify.
 // The original shard, a temporary GGUF and the old sidecar are never opened.
+// Run 53000253971 pins both this complete physical file and the canonical
+// source selected by xl_profile(). Keep the latter for SSD, SD and the loader.
+inline constexpr char full01_physical68[]=
+    "30fe4495bae1ccd057f68736d90ad2e2319df5bff96b0ea3ac4a8ddec17fea14";
+inline bool physical68(std::FILE *f,const std::string &name,const std::string &sample,
+                       const std::string &header,uint64_t total,std::vector<unsigned char>&buf,
+                       const char *expected){
+    Scan68 disk;
+    if(header.size()>=total||buf.empty()||!disk.begin(f,name,1,total,sample)||
+       std::fseek(f,long(header.size()),SEEK_SET))return false;
+    sha256_t h;sha256_init(&h);
+    const auto feed=[&](const unsigned char *p,size_t n){
+        const auto start=Inventory::now_us();
+        startup244::update(&h,p,n);
+        disk.add(p,n);
+        inventory.hash_us+=Inventory::now_us()-start;
+    };
+    feed(reinterpret_cast<const unsigned char*>(header.data()),header.size());
+    for(uint64_t left=total-header.size();left;){
+        const auto n=std::min<uint64_t>(buf.size(),left);
+        const auto start=Inventory::now_us();
+        if(std::fread(buf.data(),1,n,f)!=n)return false;
+        inventory.read_us+=Inventory::now_us()-start;
+        feed(buf.data(),n);
+        left-=n;
+    }
+    return std::fgetc(f)==EOF&&!std::ferror(f)&&finish(h)==expected&&disk.finish(f);
+}
 inline bool verify_main244(const std::string &name,const std::string &ple){
     using namespace expert244;
     static_assert(GGML_TYPE_IQ2_S==22 && GGML_TYPE_IQ3_XXS==18 && GGML_TYPE_IQ3_S==21 &&
@@ -15,7 +43,10 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
     IQ4Original whole;
     constexpr size_t limit=64u<<20;
     if(!known_size(m.bytes)||uint64_t(table.st_size)!=whole.table_header+whole.ple_bytes)return false;
-    Meta packed(gguf_init_from_file(name.c_str(),{true,nullptr}),gguf_free);
+    File f(std::fopen(name.c_str(),"rb"),std::fclose);
+    std::string raw(data_start,'\0');
+    if(!f||std::fread(raw.data(),1,raw.size(),f.get())!=raw.size())return false;
+    Meta packed(gguf_init_from_buffer(raw.data(),raw.size(),{true,nullptr}),gguf_free);
     Meta second(gguf_init_from_file(ple.c_str(),{true,nullptr}),gguf_free);
     auto *g=packed.get(),*t=second.get();
     if(!g||!t||gguf_get_version(g)!=3||gguf_get_n_tensors(g)!=911||
@@ -47,9 +78,6 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
        text("ps5lm.source_architecture")!="qwen4exp"||
        source_hash.size()!=64||source_hash.find_first_not_of(hex)!=std::string::npos||
        text("ps5lm.layout")!="v1:gate,up,down:256:identity")return false;
-    File f(std::fopen(name.c_str(),"rb"),std::fclose);
-    std::string raw(m.data,'\0');
-    if(!f||std::fread(raw.data(),1,raw.size(),f.get())!=raw.size())return false;
     const auto str=[](const std::string &s){
         const uint64_t n=s.size();
         return std::string(reinterpret_cast<const char*>(&n),8)+s;
@@ -133,26 +161,33 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
     const auto saved=inventory.before.find(stamp);
     const bool scan=inventory.full_scan||inventory.seal.empty()||
         saved==inventory.before.end()||saved->second!=source_hash;
+    const bool physical=layout.profile==Profile244::ud35_full01;
     sha256_t digest;
     if(scan){
         if(layout.iq4()&&!whole.begin(m.logical,gguf_get_arr_n(g,dir)))return false;
         if(layout.xl()){
             // A fresh inventory has no receipts, including on a forced rescan.
             Inventory fresh;
-            if(fresh.fingerprint(ple,table)!="@PLE_SHA@")return false;
+            if(fresh.fingerprint(ple,table,2)!="@PLE_SHA@")return false;
             inventory.read_us+=fresh.read_us;
             inventory.hash_us+=fresh.hash_us;
         }
-        sha256_init(&digest);
-        sha256_update(&digest,reinterpret_cast<const unsigned char*>(m.logical.data()),m.logical.size());
+        if(!physical){
+            sha256_init(&digest);
+            startup244::update(&digest,reinterpret_cast<const unsigned char*>(m.logical.data()),m.logical.size());
+        }
     }
     const auto feed=[&](uint64_t off,uint64_t n){
-        if(!scan)return true;
+        if(!scan||physical)return true;
         while(n){
             const auto part=std::min<uint64_t>(n,buf.size());
+            const auto start=Inventory::now_us();
             if(!read_at(off,part))return false;
-            sha256_update(&digest,buf.data(),part);
-            if(layout.iq4())sha256_update(&whole.digest,buf.data(),part);
+            const auto loaded=Inventory::now_us();
+            startup244::update(&digest,buf.data(),part);
+            if(layout.iq4())startup244::update(&whole.digest,buf.data(),part);
+            inventory.read_us+=loaded-start;
+            inventory.hash_us+=Inventory::now_us()-loaded;
             off+=part;n-=part;
         }
         return true;
@@ -183,11 +218,15 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
         }
         logical+=size;
     }
-    if(logical!=source_bytes||cursor+m.data!=m.bytes||m.regular.size()!=791||
-       (scan&&(finish(digest)!=source_hash||(layout.iq4()&&!whole.verified()))))return false;
+    if(logical!=source_bytes||cursor+m.data!=m.bytes||m.regular.size()!=791)return false;
     if(scan){
+        if(physical){
+            if(!physical68(f.get(),name,sampled244,raw,m.bytes,buf,full01_physical68))return false;
+        }else if(finish(digest)!=source_hash||(layout.iq4()&&!whole.verified()))return false;
         ++inventory.hashed;
-        inventory.scan_bytes+=source_bytes+((layout.iq4()||layout.xl())?uint64_t(table.st_size):0);
+        inventory.main_bytes=physical?m.bytes:source_bytes;
+        inventory.ple_bytes=(layout.iq4()||layout.xl())?uint64_t(table.st_size):0;
+        inventory.scan_bytes+=inventory.main_bytes+inventory.ple_bytes;
     }
     else ++inventory.reused;
     if(!inventory.seal.empty())inventory.after[stamp]=source_hash;

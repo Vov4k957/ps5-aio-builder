@@ -10,7 +10,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "../../third_party/llama.cpp/vendor/hash/sha256/sha256.h"
+namespace startup244 {
+    void update(sha256_t *,const unsigned char *,size_t);
+    const char *backend();
+}
 namespace ltrial {
+using Scan68=identity232::Capture68<disk_fast_hasher>;
 #include "weights.inc"
 inline std::string finish(sha256_t &h){
     unsigned char out[32];sha256_final(&h,out);
@@ -36,21 +41,34 @@ struct Inventory {
     void begin(const std::string &dir,const std::string &root,bool full){
         full_scan=full;
         cache=root+"/module-hashes244.idx";
-        std::ifstream f(dir.substr(0,dir.find_last_of('/'))+"/ps5lm-pack.id",std::ios::binary);
-        char marker[41];
-        if(!f.read(marker,41)||f.peek()!=EOF||std::memcmp(marker,"PS5LM13\n",8)||marker[40]!='\n')return;
-        seal.assign(marker+8,32);
-        if(seal.find_first_not_of(hex)!=std::string::npos){seal.clear();return;}
-        if(full)return;
-        std::ifstream in(cache);
+        const auto package=dir.substr(0,dir.find_last_of('/'));
+        seal=identity232::marker(package);
+        identity232::Launch68<disk_fast_hasher>::reset(package,seal);
+        if(seal.empty())return;
+        // Never allow a failed forced rescan to revive a previous Fast hit.
+        // This is the disposable scan index, never a slot or the SSD cache.
+        if(full){
+            if(std::remove(cache.c_str())&&errno!=ENOENT)failed=true;
+            return;
+        }
+        struct stat idx{};
+        constexpr size_t row_size=3*(64+1);
+        if(::stat(cache.c_str(),&idx)||!S_ISREG(idx.st_mode)||idx.st_size<=0||
+           uint64_t(idx.st_size)>row_size*(max_modules+1)||idx.st_size%row_size)return;
+        std::ifstream in(cache,std::ios::binary);
         std::string key,value,check;
-        while(before.size()<max_modules && std::getline(in,key)&&std::getline(in,value)&&std::getline(in,check)){
-            if(key.size()!=64||value.size()!=64||value.find_first_not_of(hex)!=std::string::npos||
+        while(before.size()<uint64_t(idx.st_size)/row_size){
+            if(!std::getline(in,key)||!std::getline(in,value)||!std::getline(in,check)||in.eof()||
+               key.size()!=64||key.find_first_not_of(hex)!=std::string::npos||before.count(key)||
+               value.size()!=64||value.find_first_not_of(hex)!=std::string::npos||
                check!=hash(seal+key+value)){before.clear();break;}
             before[key]=value;
         }
+        if(in.peek()!=EOF||in.bad())before.clear();
     }
-    std::string fingerprint(const std::string &path,const struct stat &st){
+    uint64_t main_bytes=0,ple_bytes=0,bind_bytes=0;
+    bool failed=false;
+    std::string fingerprint(const std::string &path,const struct stat &st,unsigned role=0){
         std::unique_ptr<std::FILE,decltype(&std::fclose)> f(std::fopen(path.c_str(),"rb"),std::fclose);
         if(!f)return {};
         // Fast mode is restricted to sealed /app0, with additional head and
@@ -66,6 +84,8 @@ struct Inventory {
             ++reused;
             return after[key]=it->second;
         }
+        Scan68 disk;
+        if(role&&!disk.begin(f.get(),path,role,st.st_size,sampled244))return {};
         sha256_t h;sha256_init(&h);
         std::vector<unsigned char> block(1<<20);
         uint64_t left=st.st_size;
@@ -74,13 +94,15 @@ struct Inventory {
             const auto start=now_us();
             if(std::fread(block.data(),1,want,f.get())!=want)return {};
             const auto loaded=now_us();
-            sha256_update(&h,block.data(),want);
+            startup244::update(&h,block.data(),want);
+            if(role)disk.add(block.data(),want);
             hash_us+=now_us()-loaded;
             read_us+=loaded-start;
             scan_bytes+=want;
             left-=want;
         }
-        if(std::fgetc(f.get())!=EOF||std::ferror(f.get()))return {};
+        if(std::fgetc(f.get())!=EOF||std::ferror(f.get())||
+           (role&&!disk.finish(f.get()))||std::fclose(f.release()))return {};
         ++hashed;
         return after[key]=finish(h);
     }
@@ -89,8 +111,8 @@ struct Inventory {
         if(::stat(path.c_str(),&st)||!S_ISREG(st.st_mode)||st.st_size<24)return;
         Module m;
         m.path=path;m.bytes=st.st_size;m.draft=draft;
-        m.sha=fingerprint(path,st);
-        if(m.sha.empty())return;
+        m.sha=fingerprint(path,st,draft?3:0);
+        if(m.sha.empty()){failed=true;return;}
         for(const auto &other:modules)if(other.sha==m.sha)return;
         if(modules.size()>=max_modules){overflow=true;return;}
         std::unique_ptr<gguf_context,decltype(&gguf_free)> header(
@@ -264,8 +286,9 @@ inline bool bind(const std::string &s,bool on,const std::string &base,const std:
         Inventory fresh;
         for(const auto &m:modules){
             struct stat st{};
-            if(::stat(m.path.c_str(),&st)||st.st_size<24||fresh.fingerprint(m.path,st)!=m.sha)return false;
+            if(::stat(m.path.c_str(),&st)||st.st_size<24||fresh.fingerprint(m.path,st,m.draft?3:0)!=m.sha)return false;
         }
+        inventory.bind_bytes+=fresh.scan_bytes;
     }
     selected=s;
     if(!trial.select(s,on))return false;

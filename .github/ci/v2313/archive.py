@@ -14,6 +14,18 @@ README = Path(__file__).with_name('README-RU.txt')
 EXECUTABLES = ('eboot.bin', 'sce_module/libc.prx')
 
 
+def numbered(variant):
+    return re.fullmatch(r'v[0-9]+(?:[.]r[0-9]+)?(?:-control)?', variant)
+
+
+def release_title(variant):
+    return ('PS5 LM ' if numbered(variant) else 'PS5LM ') + variant
+
+
+def release_filename(variant):
+    return ('PS5 LM ' if numbered(variant) else 'PS5LM-') + variant + '.zip'
+
+
 def archive(root, output, variant):
     param = json.loads((root / 'sce_sys/param.json').read_text())
     if root.name != TITLE or param['titleId'] != TITLE or param['contentId'] != CONTENT:
@@ -27,7 +39,7 @@ def archive(root, output, variant):
                 or not re.fullmatch(r'01\.[0-9]{3}\.[0-9]{3}', expected)):
             raise ValueError('packaged version differs from the Actions build')
         print('Archive', variant, expected)
-    assert param['localizedParameters']['en-US']['titleName'] == 'PS5LM ' + variant
+    assert param['localizedParameters']['en-US']['titleName'] == release_title(variant)
     models = root / 'models'
     models.mkdir(exist_ok=True)
     experts = root / 'experts'
@@ -58,6 +70,8 @@ def archive(root, output, variant):
     with ZipFile(output) as z:
         assert z.testzip() is None
         packed = json.loads(z.read(TITLE + '/sce_sys/param.json'))
+        if packed['localizedParameters']['en-US']['titleName'] != release_title(variant):
+            raise ValueError('Title changed during archiving')
         if any(packed.get(k) != v for k, v in identity.items()):
             raise ValueError('Package identity changed during archiving')
         names = z.namelist()
@@ -77,7 +91,7 @@ def archive(root, output, variant):
 
 if __name__ == '__main__':
     variant = sys.argv[1]
-    identity = archive(Path('build/app-ps5/title') / TITLE, 'PS5LM-' + variant + '.zip', variant)
+    identity = archive(Path('build/app-ps5/title') / TITLE, release_filename(variant), variant)
     report = Path('build/native-ci/result.json')
     result = json.loads(report.read_text())
     result.update(package_identity=identity, variant=variant, iq_grid=os.environ['IQ_GRID_0109'], ftp=os.environ['PS5LM_V19_FTP'])

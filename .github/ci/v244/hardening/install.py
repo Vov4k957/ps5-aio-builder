@@ -12,6 +12,7 @@ import persistence
 import sampling244
 import stability
 import stream
+import sd2
 
 HERE = Path(__file__).resolve().parent
 TRANSFORMS = {
@@ -20,14 +21,16 @@ TRANSFORMS = {
     'tools/server/ps5lm-pair.hpp': checkpoint.pair,
     'tools/server/server-queue.h': checkpoint.queue,
     'tools/server/ps5lm-identity232.hpp': cache.identity,
-    'tools/server/server-context.cpp': lambda s: checkpoint.server(history.server(sampling244.server(cache.server(s)))),
+    'tools/server/server-context.cpp': lambda s: sd2.context(checkpoint.server(history.server(sampling244.server(cache.server(s))))),
     'common/common.h': sampling244.params,
     'common/sampling.cpp': sampling244.sampler,
     'tools/server/server-slot-sched.h': lambda s: checkpoint.scheduler_h(cache.header(s)),
     'tools/server/server-slot-sched.cpp': lambda s: checkpoint.scheduler(history.scheduler(stability.scheduler(cache.scheduler(s)))),
     'tools/server/ps5lm-ssd.hpp': lambda s: checkpoint.ssd(history.ssd(s)),
     'common/chat.cpp': stability.chat,
-    'tools/server/server-http.cpp': network.http,
+    'tools/server/server-http.cpp': lambda s: sd2.http(network.http(s)),
+    'tools/server/server.cpp': sd2.server,
+    'tools/server/server-queue.cpp': sd2.queue,
     'src/llama-mmap.cpp': stream.mmap,
     'src/llama-model.h': stream.model_h,
     'src/llama-model.cpp': stream.model,
@@ -59,7 +62,9 @@ def install(root):
     for name, transform in TRANSFORMS.items():
         old = (llama/name).read_text()
         emit(name, old, transform(old))
+    emit('ggml/include/ps5lm-sd2.hpp', '', sd2.text('sd2.hpp'))
     app.install(root/'ps5/app')
+    sd2.title(root/'ps5/app')
     with target.open('x') as out:
         out.writelines(chunks)
 

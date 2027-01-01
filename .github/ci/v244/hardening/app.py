@@ -1,4 +1,5 @@
 """Title-side changes after the final menu/profile overlays."""
+from hashlib import sha256
 from pathlib import Path
 from edit import once
 from cache import package
@@ -90,6 +91,18 @@ def install(app):
                "profile11.hpp":sampling244.menu, "dashboard.cpp":sampling244.dashboard,
                "groups.inc":sampling244.groups}
     changed = {f:op((app/f).read_text()) for f,op in sources.items()}
+    # The bulk backend shares the vendor ABI, constants and scalar transform.
+    vendor = app.parents[1]/'third_party/llama.cpp/vendor/hash'
+    for name,pin in (
+        ('sha256/sha256.h','6086b0330eafe9ddef74072738290bc268b2dcccae16bc6d6cde84dc7585ca07'),
+        ('sha256/sha256.c','ba7a8ea69ad125385db28ef17e77be4a09dfdc30bb9532c30b259baaf670129c'),
+        ('rotate-bits/rotate-bits.h','4a100f5e9b6bdc3e780bec38caeaec7f0edc87cf06b69b5bc1f87c2c867bdf23'),
+    ):
+        if sha256((vendor/name).read_bytes()).hexdigest()!=pin:
+            raise ValueError('review SHA-256 vendor input: '+name)
+    changed['main.cpp']+='\n#include "startup-sha.inc"\n'
+    with (app/'startup-sha.inc').open('x') as out:
+        out.write(Path(__file__).with_name('startup-sha.inc').read_text())
     with (app/'save244.hpp').open('x') as out:
         out.write(Path(__file__).with_name('save.hpp').read_text())
     for f,body in changed.items():

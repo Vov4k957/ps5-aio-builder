@@ -69,6 +69,10 @@ def app(s):
         notify("PS5LM · Загрузка модели. Проверяем файлы…","loading");
     ltrial::inventory.begin(sandbox_path("/app0/models"),data_root(),full244);
 '''+start+'''
+    if(ltrial::inventory.failed){
+        notify("PS5LM · Ошибка чтения модуля в models");
+        return 1;
+    }
     if(ltrial::inventory.overflow)notify("PS5LM · В PKG больше 256 дополнительных модулей");
     ltrial::inventory.complete(initial18.error.empty()&&initial18.model.arch=="qwen4exp"&&initial18.model.n_embd==2048);
     const auto scanned244=ps5lm13::us();
@@ -76,6 +80,9 @@ def app(s):
     ps5lm::log_line("start244 entry_us=%llu before_scan_us=%llu scan_us=%llu full_reads=%u reused=%u bytes=%llu read_us=%llu sha_us=%llu\\n",
         entered244,scanning244-entered244,scanned244-scanning244,timing244.hashed,timing244.reused,
         timing244.scan_bytes,timing244.read_us,timing244.hash_us);
+    ps5lm13::log("fast68 backend=%s main=%llu ple=%llu modules=%llu",
+        startup244::backend(),(unsigned long long)timing244.main_bytes,(unsigned long long)timing244.ple_bytes,
+        (unsigned long long)(timing244.scan_bytes-timing244.main_bytes-timing244.ple_bytes));
     profile11::Profile profile;''')
     s=sub(s,'void notify(const char * text,const char * kind="app") {',
             'bool notify(const char * text,const char * kind="app") {')
@@ -89,7 +96,9 @@ def app(s):
             'if(!announced244)notify("PS5LM · Загрузка модели","loading");')
     s=sub(s,'X — память и статус. X 5 с — остановить модель и открыть меню',
             'X — память, статус и контекст. X 5 с — остановить модель и открыть меню')
-    s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
+    s=sub(s,'    const auto plan24=profile11::resolve24(profile.active);','''    const auto bind68=ps5lm13::us();
+    const auto scanned68=ltrial::inventory.scan_bytes;
+    if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
                      data_root(),linkSettings.active()?linkSettings.owner+"-"+linkSettings.run:std::string{},
                      profile.active.at("PS5LM_FILE_CHECK")!="Быстрый",
                      [](unsigned part,const char *stage,int err){
@@ -98,6 +107,9 @@ def app(s):
         notify("PS5LM · Не удалось открыть профиль модулей");
         return 1;
     }
+    ps5lm13::log("fast68 bind_us=%llu bind_verify_bytes=%llu",
+        (unsigned long long)(ps5lm13::us()-bind68),
+        (unsigned long long)(ltrial::inventory.bind_bytes+ltrial::inventory.scan_bytes-scanned68));
     ltrial::selected=profile.active244;
     ps5lm13::log("modules244 count=%zu catalog=%s active=%s",ltrial::modules.size(),
                   ltrial::catalog.c_str(),profile.active244.c_str());
