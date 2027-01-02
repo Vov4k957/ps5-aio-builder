@@ -2,7 +2,7 @@ name: PS5 LM - Swift XL full-01
 run-name: PS5 LM v${{ github.run_number }}
 on:
   push:
-    branches: ['ci/ps5lm-v68-7cfd320c']
+    branches: ['ci/ps5lm-expertstats-127ce245']
 permissions:
   contents: read
 jobs:
@@ -19,7 +19,7 @@ jobs:
       github.event.forced == false &&
       github.event.before == '0000000000000000000000000000000000000000' &&
       github.event.after == github.sha &&
-      github.ref == 'refs/heads/ci/ps5lm-v68-7cfd320c' &&
+      github.ref == 'refs/heads/ci/ps5lm-expertstats-127ce245' &&
       github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 90

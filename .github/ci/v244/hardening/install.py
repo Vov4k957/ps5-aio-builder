@@ -13,6 +13,7 @@ import sampling244
 import stability
 import stream
 import sd2
+import reap
 
 HERE = Path(__file__).resolve().parent
 TRANSFORMS = {
@@ -21,7 +22,7 @@ TRANSFORMS = {
     'tools/server/ps5lm-pair.hpp': checkpoint.pair,
     'tools/server/server-queue.h': checkpoint.queue,
     'tools/server/ps5lm-identity232.hpp': cache.identity,
-    'tools/server/server-context.cpp': lambda s: sd2.context(checkpoint.server(history.server(sampling244.server(cache.server(s))))),
+    'tools/server/server-context.cpp': lambda s: reap.server(sd2.context(checkpoint.server(history.server(sampling244.server(cache.server(s)))))),
     'common/common.h': sampling244.params,
     'common/sampling.cpp': sampling244.sampler,
     'tools/server/server-slot-sched.h': lambda s: checkpoint.scheduler_h(cache.header(s)),
@@ -35,7 +36,12 @@ TRANSFORMS = {
     'src/llama-model.h': stream.model_h,
     'src/llama-model.cpp': stream.model,
     'src/llama-moe-cache.h': stream.moe_h,
-    'src/llama-moe-cache.cpp': stream.moe,
+    'src/llama-moe-cache.cpp': lambda s: reap.cache(stream.moe(s)),
+    'src/llama-graph.cpp': reap.graph,
+    'ggml/src/ggml-backend.cpp': reap.backend,
+    'ggml/include/ps5lm-v22.h': reap.stamp,
+    'ggml/include/ps5lm-v23.h': reap.telemetry,
+    'tools/server/server-task.h': reap.task,
     'src/models/qwen4exp.cpp': stream.ple,
     'src/llama-context.cpp': lambda s: checkpoint.context(sampling244.context(stream.context(s))),
 }
@@ -63,6 +69,10 @@ def install(root):
         old = (llama/name).read_text()
         emit(name, old, transform(old))
     emit('ggml/include/ps5lm-sd2.hpp', '', sd2.text('sd2.hpp'))
+    for name, source in reap.HEADERS.items():
+        if (llama/name).exists():
+            raise ValueError('unexpected expert telemetry header '+name)
+        emit(name, '', (HERE/source).read_text())
     app.install(root/'ps5/app')
     sd2.title(root/'ps5/app')
     with target.open('x') as out:
