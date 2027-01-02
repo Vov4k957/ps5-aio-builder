@@ -64,10 +64,10 @@ def app(s):
     s=sub(s,start,'')
     s=sub(s,'    profile11::Profile profile;','''    const auto scanning244=ps5lm13::us();
     bool menu_hint244=false;
-    const bool full244=profile11::full_read244(data_root(),menu_hint244);
+    profile11::menu_hint244(data_root(),menu_hint244);
     const bool announced244=local_screen && !screen_final::menu_only(choice,menu_hint244) &&
         notify("PS5LM · Загрузка модели. Проверяем файлы…","loading");
-    ltrial::inventory.begin(sandbox_path("/app0/models"),data_root(),full244);
+    ltrial::inventory.begin(sandbox_path("/app0/models"));
 '''+start+'''
     if(ltrial::inventory.failed){
         notify("PS5LM · Ошибка чтения модуля в models");
@@ -100,7 +100,7 @@ def app(s):
     const auto scanned68=ltrial::inventory.scan_bytes;
     if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
                      data_root(),linkSettings.active()?linkSettings.owner+"-"+linkSettings.run:std::string{},
-                     profile.active.at("PS5LM_FILE_CHECK")!="Быстрый",
+                     profile.active.at("PS5LM_FILE_CHECK")=="Полный",
                      [](unsigned part,const char *stage,int err){
                          ps5lm13::log("dir244 part=%u stage=%s errno=%d",part,stage,err);
                      })){
@@ -109,7 +109,7 @@ def app(s):
     }
     ps5lm13::log("fast68 bind_us=%llu bind_verify_bytes=%llu",
         (unsigned long long)(ps5lm13::us()-bind68),
-        (unsigned long long)(ltrial::inventory.bind_bytes+ltrial::inventory.scan_bytes-scanned68));
+        (unsigned long long)(ltrial::inventory.scan_bytes-scanned68));
     ltrial::selected=profile.active244;
     ps5lm13::log("modules244 count=%zu catalog=%s active=%s",ltrial::modules.size(),
                   ltrial::catalog.c_str(),profile.active244.c_str());
@@ -174,7 +174,7 @@ def server(s):
             if(!ltrial::trial.draft_sha.empty()){
                 const auto &d=ltrial::trial;
                 const auto mix=ltrial::captured_mix.load(),mean=ltrial::captured_mean.load();
-                ps5lm13::log("tap244 sha=%s mode=%s source=%s origin=%s causal_meta=%s mix_mask=%u mean_mask=%u",
+                ps5lm13::log("tap244 id=%s mode=%s source=%s origin=%s causal_meta=%s mix_mask=%u mean_mask=%u",
                     d.draft_sha.c_str(),d.tap_mode.c_str(),d.mean?"hc_mean":"attn_mix",
                     d.origin.c_str(),d.causal.c_str(),unsigned(mix),unsigned(mean));
                 // Five configured layer inputs. Reject partial or cross-wired capture.
@@ -318,7 +318,7 @@ def dashboard(s):
                 const auto n=ltrial::get(preview244_,i-2);
                 title=std::string(m.spine?"DSpine2    ":m.draft?"DFlash2    ":"LoRA    ")+m.label;
                 const auto file=m.path.substr(m.path.find_last_of('/')+1);
-                note=m.sha.substr(0,12)+"    "+std::to_string((m.bytes+1023)/1024)+" КиБ    "+file;
+                note=m.id.substr(0,12)+"    "+std::to_string((m.bytes+1023)/1024)+" КиБ    "+file;
                 if(m.draft)note=std::string(n>1?"Link ":"Авто ")+ltrial::source(m,n?n:1)+"    "+note;
                 if(!m.reason.empty())value="Недоступно · "+m.reason;
                 else if(m.draft)value=enabled244_&&n?"Выбрано":"";

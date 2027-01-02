@@ -158,9 +158,9 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
     const auto stamp=hash("swift-main-v1:"+inventory.seal+":"+hash(name)+":"+
         std::to_string(st.st_mtime)+":"+std::to_string(m.bytes)+":"+packed_head+
         hash(std::string(reinterpret_cast<char*>(buf.data()),65536))+table_stamp);
-    const auto saved=inventory.before.find(stamp);
-    const bool scan=inventory.full_scan||inventory.seal.empty()||
-        saved==inventory.before.end()||saved->second!=source_hash;
+    if(!inventory.main_sample.empty()&&inventory.main_sample!=stamp)return false;
+    inventory.main_sample=stamp;
+    const bool scan=inventory.full_scan;
     const bool physical=layout.profile==Profile244::ud35_full01;
     sha256_t digest;
     if(scan){
@@ -168,7 +168,7 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
         if(layout.xl()){
             // A fresh inventory has no receipts, including on a forced rescan.
             Inventory fresh;
-            if(fresh.fingerprint(ple,table,2)!="@PLE_SHA@")return false;
+            if(fresh.fingerprint(ple,table,2,true)!="@PLE_SHA@")return false;
             inventory.read_us+=fresh.read_us;
             inventory.hash_us+=fresh.hash_us;
         }
@@ -228,8 +228,6 @@ inline bool verify_main244(const std::string &name,const std::string &ple){
         inventory.ple_bytes=(layout.iq4()||layout.xl())?uint64_t(table.st_size):0;
         inventory.scan_bytes+=inventory.main_bytes+inventory.ple_bytes;
     }
-    else ++inventory.reused;
-    if(!inventory.seal.empty())inventory.after[stamp]=source_hash;
     main244=std::move(m);
     source_path=name;
     ple_path=ple;

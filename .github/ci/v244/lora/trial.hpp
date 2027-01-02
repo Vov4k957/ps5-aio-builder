@@ -16,7 +16,8 @@ namespace ltrial {
 // Only the app's read-only package scanner supplies paths. Neither a saved
 // profile nor a request can supply one. Freeze the inventory before startup.
 struct Module {
-    std::string sha,path,label,reason;
+    std::string id,path,label,reason,sample,verified_sha;
+    bool pack_id=false;
     // Draft source selection is independent of speculative depth and masking.
     std::string tap,origin,causal;
     uint64_t bytes=0;
@@ -94,8 +95,8 @@ template<class Map> std::string startup_weights(Map &menu){
     for(size_t i=0;i<modules.size();++i){
         const auto &m=modules[i];
         if(!m.reason.empty())continue;
-        if(!m.draft && m.sha==pi_xhigh_sha)pi=i;
-        if(m.draft && !m.spine && m.sha==agention_q4km_sha)agent=i;
+        if(!m.draft && m.pack_id && m.id==pi_xhigh_sha)pi=i;
+        if(m.draft && !m.spine && m.pack_id && m.id==agention_q4km_sha)agent=i;
     }
     if(pi<modules.size()){
         set(weights,pi,100);
@@ -116,6 +117,7 @@ struct Trial {
     // Independent policies: slot transport never enables prefetch or live I/O overlap.
     bool persistent_agent=false,warm_prefix=false,slot_stream_eligible=false;
     bool saved_dflash=false;
+    // Legacy graph selector. A package ID is not evidence of a Full read.
     std::string draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;
@@ -127,9 +129,9 @@ struct Trial {
         for(size_t i=0;i<modules.size();++i){
             const auto &m=modules[i];const int n=get(s,i);
             if(!n||(m.draft&&!enabled))continue;
-            id+=":"+m.sha+"="+std::to_string(n);
+            id+=":"+m.id+"="+std::to_string(n);
             if(m.draft){
-                spine=m.spine;draft_sha=m.sha;tap_mode=mode(n);origin=m.origin;causal=m.causal;
+                spine=m.spine;draft_sha=m.pack_id?m.id:"sample:"+m.id;tap_mode=mode(n);origin=m.origin;causal=m.causal;
                 mean=n==3||(n==1&&m.tap=="hc_mean");
                 test=!m.control||n!=1||mean;
                 id+=":tap="+std::string(source(m,n))+":causal="+causal;
@@ -147,7 +149,7 @@ struct Trial {
         if(adapters.size()!=1 || pairs!=40)return false;
         for(size_t i=0;i<modules.size();++i){
             const auto &m=modules[i];
-            if(!m.draft && m.sha==pi_xhigh_sha && m.path==adapters.front().first){
+            if(!m.draft && m.pack_id && m.id==pi_xhigh_sha && m.path==adapters.front().first){
                 const int pct=get(s,i);
                 const float scale=adapters.front().second;
                 return (pct==50 && scale==0.5f) || (pct==100 && scale==1.0f);

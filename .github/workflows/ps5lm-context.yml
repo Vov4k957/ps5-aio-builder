@@ -1,13 +1,13 @@
-name: PS5 LM - Swift XL full-01
-run-name: PS5 LM v${{ github.run_number }}
+name: PS5 LM United
+run-name: United LM + Klein v${{ github.run_number }}
 on:
   push:
-    branches: ['ci/ps5lm-expertstats-127ce245']
+    branches: ['ci/ps5lm-united-f5aa7520']
 permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5 LM v${{ github.run_number }} (Swift XL full-01)
+    name: PS5 LM v${{ github.run_number }} (LM + Klein, manual layout)
     if: >-
       github.repository == 'Vov4k957/ps5-aio-builder' &&
       github.repository_id == '1439485465' &&
@@ -19,10 +19,10 @@ jobs:
       github.event.forced == false &&
       github.event.before == '0000000000000000000000000000000000000000' &&
       github.event.after == github.sha &&
-      github.ref == 'refs/heads/ci/ps5lm-expertstats-127ce245' &&
-      github.run_attempt == '1'
+      github.ref == 'refs/heads/ci/ps5lm-united-f5aa7520' &&
+      github.run_number == '70' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 270
     defaults:
       run:
         shell: bash ../.github/ci/fast/exec.sh {0} native
@@ -40,6 +40,14 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/ci
+      - name: Check United inputs and build the headless Klein SELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $RUNNER_ENVIRONMENT == github-hosted && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          sha256sum --check --strict .github/ci/united/inputs.sha256
+          bash .github/ci/united/editor.sh > "$RUNNER_TEMP/klein-build.log" 2>&1
+          test -s "$RUNNER_TEMP/united-editor/PPSA99576/klein-engine.json"
       - name: Refresh dependency image weekly
         id: epoch
         shell: bash
@@ -771,6 +779,9 @@ jobs:
           export PS5LM_BUILD_NUMBER=${{ github.run_number }} PS5LM_BUILD_ATTEMPT=${{ github.run_attempt }}
           bash "$GITHUB_WORKSPACE/.github/ci/v244/prepare.sh"
           echo 'f6a64e2266846a912966ce5f9c7a4d80f7989360ba4854c22f7131745ec3e012  third_party/llama.cpp/ggml/include/ps5lm-expert244.hpp' | sha256sum -c
+          cmp "$GITHUB_WORKSPACE/.github/ci/v244/hardening/reap.h" third_party/llama.cpp/ggml/include/ps5lm-reap.h
+          cmp "$GITHUB_WORKSPACE/.github/ci/v244/hardening/reap-backend.hpp" third_party/llama.cpp/ggml/src/ps5lm-reap-backend.hpp
+          cmp "$GITHUB_WORKSPACE/.github/ci/v244/hardening/menu6.hpp" third_party/llama.cpp/ggml/include/ps5lm-menu6.hpp
       - name: Compare patches with a clean replay in the original order
         if: env.PS5LM_COLD != 'true'
         working-directory: ps5lm
@@ -834,38 +845,21 @@ jobs:
         working-directory: ps5lm
         shell: bash ../.github/ci/fast/exec.sh {0} native
         run: |
-          bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh" title
-      - name: Verify and archive title with empty models directory
-        shell: bash ../.github/ci/fast/exec.sh {0} native
-        working-directory: ps5lm
+          bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh" title > "$RUNNER_TEMP/united-lm-build.log" 2>&1
+      - name: Verify two SELF files and create one empty manual layout
+        shell: bash
+        env:
+          PS5LM_BUILD_NUMBER: ${{ github.run_number }}
+          PS5LM_BUILD_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          dest=build/app-ps5/title/PPSA99575
-          test -s "$dest/eboot.bin"
-          export PS5LM_BUILD_NUMBER=${{ github.run_number }} PS5LM_BUILD_ATTEMPT=${{ github.run_attempt }}
-          python3 "$GITHUB_WORKSPACE/.github/ci/v2313/archive.py" "${{ env.PS5LM_VARIANT }}"
-          stat --format='%n %s bytes' "PS5 LM ${{ env.PS5LM_VARIANT }}.zip"
-          sha256sum "PS5 LM ${{ env.PS5LM_VARIANT }}.zip"
-          python3 - "PS5 LM ${{ env.PS5LM_VARIANT }}.zip" <<'PY'
-          import re, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              seen = set()
-              for item in z.infolist():
-                  name = item.filename
-                  if name in seen or '..' in name.split('/') or '\\' in name or (item.external_attr >> 28) == 10:
-                      raise SystemExit('Unsafe archive entry')
-                  seen.add(name)
-                  if item.is_dir():
-                      continue
-                  if not re.fullmatch(r'README-RU\.txt|PPSA99575/(?:eboot\.bin|ps5lm-pack\.id|sce_module/libc\.prx|sce_sys/(?:param\.json|icon0\.png|pic[01]\.dds)|(?:assets/(?:fonts|audio/sfx/glass)|payloads)/[^/]+)', name):
-                      raise SystemExit('Unexpected title file')
-                  data = z.read(item)
-                  if data.startswith(b'GGUF') or name.lower().endswith(('.gguf','.safetensors','.key','.pem','.env')):
-                      raise SystemExit('Unexpected data file')
-                  if re.search(rb'(?:gh[pousr]_|hf_)[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{50,}|-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[a-zA-Z0-9+/]{40}', data):
-                      raise SystemExit('Potential credential in title')
-          print('Application-only ZIP verified.')
-          PY
+          echo 'e6ff45d16adf687855cc3b33b0c8a4132b6504360b221e0a34c7e99fb3ba0036  ps5lm/build/app-ps5/title/PPSA99575/sce_module/libc.prx' | sha256sum -c
+          python3 -I -B .github/ci/united/archive_k1.py \
+            ps5lm/build/app-ps5/title/PPSA99575 "$RUNNER_TEMP/united-editor/PPSA99576" \
+            "$RUNNER_TEMP/united-layout" "$PS5LM_VARIANT"
+          cd "$RUNNER_TEMP/united-layout"
+          sha256sum United-layout.zip > United-layout.zip.sha256
+          sha256sum --check --strict United-layout.zip.sha256
 
       - name: Verify Link interface archive integrity and required entries
         shell: bash
@@ -881,14 +875,18 @@ jobs:
                       raise SystemExit("Empty Link interface entry: " + key)
           PY
           sha256sum PS5LM-Link-interface.zip
-      - name: Upload compiled application only
+      - name: Upload checked United application layout only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          retention-days: 1
           compression-level: 0
-          name: PS5 LM ${{ env.PS5LM_VARIANT }}
+          name: PS5-LM-United-v${{ github.run_number }}
           path: |
-            ps5lm/PS5 LM ${{ env.PS5LM_VARIANT }}.zip
+            ${{ runner.temp }}/united-layout/United-layout.zip
+            ${{ runner.temp }}/united-layout/United-layout.zip.sha256
           if-no-files-found: error
+          include-hidden-files: false
+          overwrite: false
       - name: Stop the disposable compiler container
         if: always() && steps.image.outcome == 'success'
         shell: bash

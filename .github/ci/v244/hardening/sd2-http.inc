@@ -47,7 +47,10 @@ template<class Req> int pre(const Req& r){
     bool control=p.rfind("/sd2/",0)==0;
     const auto proof=r.get_header_value_count("X-PS5LM-SD2-Proof");
     if((control || proof || bus.blocked()) && (r.target!=p || r.has_header("Upgrade")))return 423;
-    if(proof>1)return 400;
+    if(r.has_header("X-PS5LM-Read") && (p!="/sd2/status" || r.method!="GET" ||
+       r.get_header_value_count("X-PS5LM-Read")!=1 || r.has_header("Cookie") ||
+       r.get_header_value("X-PS5LM-Read").size()>512))return 400;
+    if(proof>1 || r.get_header_value_count("X-PS5LM-Session")>1)return 400;
     if(control || proof){
         if(r.has_header("Transfer-Encoding") || r.has_header("Content-Encoding") ||
            r.has_header("Origin") || r.has_header("Expect"))return 400;

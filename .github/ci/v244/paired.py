@@ -127,7 +127,7 @@ static bool name244(const std::string &x){
     hdr.next_disk_id  = next_disk_id;''')
     # Keep the previous metadata only, never assume its referenced files survived.
     a='if (!writer.open(manifest_path)) {'
-    s=sub(s,a,'''if(paired_index244){
+    s=sub(s,a,'''if(paired_index244 && !manifest_recovered244){
         std::error_code ec;
         auto prev=manifest_path+".previous",temp=prev+".part";
         if(std::filesystem::is_regular_file(manifest_path,ec)){
@@ -137,7 +137,8 @@ static bool name244(const std::string &x){
     }
     '''+a)
     a='metrics_.bytes_written.fetch_add(image.size(), std::memory_order_relaxed);'
-    s=sub(s,a,'''if(paired_index244){
+    s=sub(s,a,'''manifest_recovered244=false; // writer.finish() committed the primary
+    if(paired_index244){
         for(auto &t:retain244)t->retain244=true;
         ps5lm13::log("index244 save=1 entries=%zu paired=%zu bytes=%zu",ser_states.size(),retain244.size(),image.size());
     }
@@ -151,6 +152,12 @@ static bool name244(const std::string &x){
     std::map<std::string,std::shared_ptr<ps5lm_ssd::Ticket>> cache244;
     std::map<const ps5lm_ssd::Ticket *,const server_tokens *> owners244;
     uint64_t total244=0;''')
+    # A rejected manifest can share incremental files with the fallback.
+    # Dropping its temporary file table must never enqueue those paths.
+    a='ref->defer_queue = &unlink_queue;'
+    s=sub(s,a,'ref->keep_on_destroy = true;\n        '+a)
+    s=sub(s,'keep_files.insert(kPmf1ManifestName);',
+          'keep_files.insert(std::filesystem::path(manifest_path).filename().string());')
     # Existing base/guard snapshots have no per-entry rows. They remain
     # readable. Never accept an experimental index in the regular directory.
     s=sub(s,'hdr.version != 1 ||','''(index244() ? hdr.version!=244 :
@@ -218,7 +225,9 @@ static bool name244(const std::string &x){
     # Attach ownership only after the complete manifest, all sizes and CRC
     # have been checked. Existing read path checks the combined content hash.
     a='states = std::move(loaded_states);'
-    s=sub(s,a,'''if(hdr.version==244 || hdr.version==245){
+    s=sub(s,a,'''for(const auto &ref:file_table)
+            if(ref.use_count()>1)ref->keep_on_destroy=false;
+        if(hdr.version==244 || hdr.version==245){
             for(auto &kv:cache244){
                 keep_files.insert(kv.first);
                 kv.second->owns_file=true;
@@ -231,7 +240,9 @@ static bool name244(const std::string &x){
         '''+a)
     a='states.size(), next_disk_id);\n    return true;\n}'
     s=sub(s,a,'''states.size(), next_disk_id);
-    return true;
+    // Explicit clear removes the backup first. A parsed index with no
+    // surviving entries must not hide a usable previous generation.
+    return !states.empty() || (!index244() && !history_cap244);
     };
     if(read244(original244))return true;
     if(!index244() && !history_cap244)return false;
@@ -240,8 +251,9 @@ static bool name244(const std::string &x){
     if(!read244(previous244)){
         ps5lm13::log("index244 save=0 miss=1 recompute=1");return false;
     }
-    std::error_code ec244;
-    std::filesystem::remove(original244,ec244);
+    // The sweep keeps the selected filename. Even if removing the rejected
+    // primary fails, never rotate it over the only usable index.
+    manifest_recovered244=true;
     return true;
 }''')
     return front+s

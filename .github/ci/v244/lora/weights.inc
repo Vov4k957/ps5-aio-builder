@@ -30,7 +30,8 @@ inline void identify(Module &m){
         {"61d0cf4f264877d999c2963fc27a428859efa9906ffe0530d4a76c7d27219155","dymoo B Q8_0"},
         {"f4ac4e9746960dbdbd56f9b82ef8a1cd71014499ce3c40c82c3a526e00e89892","dymoo B BF16"}
     };
-    const auto it=known.find(m.sha);
+    if(!m.pack_id)return;
+    const auto it=known.find(m.id);
     if(it==known.end())return;
     m.label=it->second;
     m.control=m.draft&&m.label=="AtomicChat Q4-K-Mixed";
@@ -38,5 +39,5 @@ inline void identify(Module &m){
     if(m.label.rfind("dymoo B ",0)==0)m.tap="hc_mean";
     else if(m.control||m.label.rfind("dymoo A ",0)==0||m.label.rfind("incoai ",0)==0||
             m.label.rfind("gufo ",0)==0||m.label.rfind("SuperLogic ",0)==0)m.tap="attn_mix";
-    if(!m.tap.empty())m.origin="sha256";
+    if(!m.tap.empty())m.origin="package";
 }

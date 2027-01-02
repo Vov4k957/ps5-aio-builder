@@ -69,11 +69,9 @@ def package(s):
     anchor = 'inline Inventory inventory;'
     checks = '\n'.join((HERE/f).read_text(encoding='utf8') for f in ('iq4.inc','check.inc'))
     s = once(s, anchor, anchor + '\n' + constants(checks))
-    s = once(s, 'if(full&&!inventory.full_scan){', '''if(full&&!inventory.full_scan){
-        if(expert244::integrated){
-            inventory.full_scan=true;
-            if(!verify_main244(expert244::source_path,expert244::ple_path))return false;
-        }''')
+    s = once(s, '    inventory.full_scan=full;', """    inventory.full_scan=full;
+    if(full&&expert244::integrated&&
+       !verify_main244(expert244::source_path,expert244::ple_path))return false;""")
     return once(s, 'if(!trial.test)return true;', '''if(expert244::integrated){
         trial.id+=":swift-main-packed-v1:"+expert244::main244.source_hash;
         trial.test=true;
@@ -89,7 +87,7 @@ def app(s):
             notify("PS5LM · Ошибка Swift Packed v1 или PLE. Проверьте обе части в models.");
             return 1;
         }
-        ps5lm13::log("swift244 packed=v1 quant=%s bytes=%llu source_sha256=%s",
+        ps5lm13::log("swift244 packed=v1 quant=%s bytes=%llu declared_source=%s",
             expert244::main244.layout.label,(unsigned long long)expert244::main244.bytes,
             expert244::main244.source_hash.c_str());
     }else if(initial18.model.arch=="qwen4exp" && initial18.model.n_embd==2048 &&

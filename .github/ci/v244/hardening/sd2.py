@@ -7,6 +7,85 @@ def text(name):
 
 header='#include "ps5lm-sd2.hpp"\n'
 
+def headless(t):
+    # Dispatch by executable before touching the return reservation. K1 belongs
+    # exclusively to klein.bin. A misrouted argv must never load LM weights.
+    t=once(t,'int main(int argc15, char **argv15) {',text('klein-check.inc')+'''int main(int argc15, char **argv15) {
+    if(argc15<0 || (argc15 && !argv15))return 1;
+    for(int i=0;i<argc15;++i)
+        if(argv15[i] && (!std::strncmp(argv15[i],"DX1|",4) || !std::strncmp(argv15[i],"K1|",3) || !std::strncmp(argv15[i],"WEB|",4)))return 1;''')
+    collected='    if(full){linkSettings.collect2();linkSettings.sd.collect(data_root());}'
+    t=once(t,collected,collected+'''
+    const bool sd2_return=!linkSettings.sd2_record.empty();
+    const auto pack244=identity232::marker(sandbox_path("/app0"));
+    const bool combined244=access(sandbox_path("/app0/klein.json").c_str(),F_OK)==0;
+    if((sd2_return && !combined244) ||
+       (combined244 && (pack244.empty() || setenv("PS5LM_KLEIN_PACK",pack244.c_str(),1))))return 1;''')
+    t=once(t,'    const auto choice=local_screen?take_request_file(g_files.choice):std::string{};',
+           '''    if(sd2_return && !externalSD1)return 1;
+    const auto choice=local_screen?take_request_file(g_files.choice):std::string{};''')
+    # Profile::open validates modules against the completed inventory. Keep it
+    # there, then recheck the actual mode after this early rejection gate.
+    t=once(t,'    const bool announced244=local_screen &&', '''    if(sd2_return && (menu_hint244 || !choice.empty()))return 1;
+    const bool announced244=local_screen &&''')
+    t=once(t,'    const auto shader_dir=data_path("radv-shader-cache");',
+           '''    const auto shader_dir=data_path("radv-shader-cache")+
+        (!combined244?std::string{}:"-lm-k1-"+pack244);''')
+    t=once(t,'    if(local_screen)pad.open();','''    const bool pad_open=local_screen && !sd2_return && choice!="package";
+    if(pad_open)pad.open();
+    auto pad_allowed=[&]{
+        return pad_open && !linkSettings.active() && !sd2::bus.blocked();
+    };''')
+    t=once(t,'    if(local_screen && !menu2313 && choice.empty()){','''    if(sd2_return && (menu2313 || profile.selected.at("PS5LM_HEADLESS")!="on"))return 1;
+    if(pad_allowed() && !menu2313 && choice.empty()){''')
+    t=once(t,'if(local_screen)switch2313(cross_final(pad.read(samples),now,menu2313));',
+             'if(pad_allowed())switch2313(cross_final(pad.read(samples),now,menu2313));')
+    t=once(t,'''        const size_t count = pad.read(samples);
+        if(local_screen)switch2313(cross_final(count,now,menu2313));''','''        const bool use_pad=pad_allowed();
+        const size_t count = use_pad ? pad.read(samples) : 0;
+        if(use_pad)switch2313(cross_final(count,now,menu2313));''')
+    t=once(t,'if (feedback.rumble_strength > 0.0f) {','if (use_pad && feedback.rumble_strength > 0.0f) {')
+    a='    if(linkSettings.sd.challenged && !link_settings::sd1::saved(profile)){'
+    t=once(t,a,'''    if(combined244 && sd2::bus.enabled){
+        auto& b=sd2::bus;
+        b.mount6=sandbox_path("/app0");
+        b.package6=menu6::package(b.mount6,pack244,b.package,b.run,"lm",b.hash);
+        if(!b.package6.is_object())b.hold();
+    }
+'''+a)
+    a='        const bool warn=alerts.observe(m,now);'
+    t=once(t,a,'''        sd2::bus.sample6(sceKernelGetDirectMemorySize(),m.free,m.largest,m.complete,m.valid,
+                         ps5lm13::stats().task.load());
+'''+a)
+    a='                         transient, total, budget, budget - total);'
+    t=once(t,a,a+'''
+            if(sd2::bus.enabled){
+                sd2::Bus::Guard lock(sd2::bus.mu);
+                sd2::bus.budget6={{"ctx",ctx},{"ub",ub},{"moe",moe},{"kv",kv},{"index",index},{"state",state},
+                    {"scratch",scratch},{"compute",compute},{"resident",resident},{"vision",vision},
+                    {"draft_file",draft},{"lora_files",adapters},{"transient",transient},{"total",total},
+                    {"budget",budget},{"remaining",budget-total},{"unit","MiB"}};
+            }''')
+    a='                const auto ready244=ps5lm13::us();'
+    t=once(t,a,a+'''
+                if(combined244 && sd2::bus.enabled){
+                    auto& b=sd2::bus;sd2::Bus::Guard lock(b.mu);
+                    const auto settings6=menu6::small(g_files.settings,65536);
+                    if(!settings6.empty())b.settings6=b.hash(settings6);
+                    b.launch6={{"schema","ps5lm-launch-v1"},{"run",b.run},{"epoch",b.epoch},
+                        {"stage","A"},{"protocol","Link1"},{"base",49},{"local",local_screen},{"menu",menu2313},
+                        {"override",!choice.empty()},{"temporary",profile.temporary15},{"boot_step",b.step},
+                        {"requested",profile.selected.at("PS5LM_HEADLESS")=="on"},
+                        {"saved",profile.confirmed.at("PS5LM_HEADLESS")=="on"},{"catalog_sha256",ltrial::catalog},
+                        {"model",serving},{"held_restart",ps5lm13::restart_needed()},{"pristine",!b.touched},
+                        {"projector_loaded",b.slot6.is_object()?sd2::J(b.model6):sd2::J(nullptr)},
+                        {"ready_us",ready244-entered244},{"post_scan_us",ready244-scanned244},
+                        {"memory",b.memory6},{"launch_order_valid",entered244<=scanned244 && scanned244<=ready244},
+                        {"screen_absent",headless && !ui_ok},{"dflash2_target_layers",b.layers6},{"budget",b.budget6}};
+                }''')
+    return once(t,'        pad.tick(dt);','        if(use_pad)pad.tick(dt);')
+
+
 def title(app):
     f=app/'link-settings.hpp'
     t=f.read_text()
@@ -20,6 +99,7 @@ def title(app):
     t=once(t,'    }\n    void cancel()', '        ready2(p);\n    }\n    void cancel()')
     t=once(t,'        // If an earlier load fails','''        auto& sd2bus=sd2::bus;
         sd2::Bus::Guard guard(sd2bus.mu);
+        sd2bus.clean6=enabled && ready && clean(p) && clear2(p) && !failed;
         if(sd2bus.locked())return poll2(p,now,idle,failed,freeToRestart);
         // If an earlier load fails''')
     t=once(t,'        if(!wire.empty()){','''        if(!wire.empty()){
@@ -29,7 +109,7 @@ def title(app):
     t=once(t,'    void cancel(){next.clear();nonce.clear();}', '''    void cancel(){
         next.clear();nonce.clear();
         sd2::Bus::Guard guard(sd2::bus.mu);
-        if(sd2::bus.phase=="rolling_back")sd2::bus.hold();
+        if(sd2::bus.phase=="rolling_back")sd2::bus.handoff_failed();
     }''')
     t=once(t,'#pragma once','#pragma once\n#include <sys/mman.h>\n#include <sys/time.h>\n#include <sys/sysctl.h>\n'+header)
     f.write_text(t)
@@ -38,7 +118,15 @@ def title(app):
     f=app/'main.cpp'
     t=once(f.read_text(),'if(full)linkSettings.sd.collect(data_root());',
            'if(full){linkSettings.collect2();linkSettings.sd.collect(data_root());}')
-    f.write_text(t)
+    after='            const bool reload24=linkSettings.poll(profile,ps5lm13::us(),idle15,failed15,free15);'
+    t=once(t,after,after+'\n'+text('klein-switch.inc'))
+    t=once(t,'    auto announce=[&]', '''    if(linkSettings.sd.challenged){
+        const auto m=measure_final();
+        ps5lm13::log("klein phase=lm_resume us=%llu free_B=%llu largest_B=%llu complete=%d",
+            sd2::now(),(unsigned long long)m.free,(unsigned long long)m.largest,int(m.complete && m.valid));
+    }
+    auto announce=[&]''')
+    f.write_text(headless(t))
 
 def server(t):
     anchor='    server_register_routes(ctx_http, routes);'

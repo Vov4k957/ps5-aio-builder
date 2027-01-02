@@ -1,3 +1,12 @@
+// A weak or unavailable install generation may only reuse same-process KV.
+inline U local_generation(){
+    static const U id=[](){
+        std::random_device rd;
+        return (U(rd())<<32)^U(rd())^clock_us();
+    }();
+    return id;
+}
+
 // Within identity232. One-way handoff between title scan and server creation.
 // Never import a title receipt as an SSD checksum. Only a complete current
 // byte stream can populate a row. No persistence or change to the disk ABI.
@@ -11,7 +20,6 @@ template<class H> struct Launch68 {
     }
     std::vector<Entry> files;
     U pre_bytes=0,pre_us=0,joined_bytes=0,joined_files=0;
-    bool pair_ready=false;
     static bool equal(const Part&a,const Part&b){
         return a.path==b.path && a.role==b.role && a.index==b.index;
     }
@@ -28,13 +36,15 @@ template<class H> struct Launch68 {
         return 0;
     }
     bool prepare(const std::vector<Part>&parts,const std::string&root,
-                 const std::string&path,U mode,bool full){
+                 U mode,bool full){
         const auto start=clock_us();
         files.swap(pending);pending.clear();
         const auto id=marker(root);
         if(!scan_root.empty()&&(root!=scan_root||id!=scan_id))return false;
-        std::vector<Row> old;
-        if(!full&&!id.empty()&&!load<H>(path,mode,old,id))old.clear();
+        if(!full){
+            return files.empty()&&std::all_of(parts.begin(),parts.end(),
+                [&](const Part &p){return member(p,root);});
+        }
         for(const auto &p:parts){
             if(!member(p,root))return false;
             if(p.role<=2&&files.empty())continue; // keep the #67 warm gate
@@ -42,13 +52,8 @@ template<class H> struct Launch68 {
             if(!inspect<H>(p,r))return false;
             const auto found=lookup(p,r,id,mode);
             if(found<0)return false;
-            if(p.role<=2){pair_ready|=found>0;continue;}
+            if(p.role<=2)continue;
             if(found)continue;
-            // Do not touch the projector payload in text mode. A compatible
-            // sealed row still has to pass the complete #67 decision later.
-            bool known=false;
-            for(const auto &prior:old)if(prior.role==r.role&&matches({r},{prior})){known=true;break;}
-            if(known)continue;
             Row end{};
             if(!stream<H>(p,r,false)||!inspect<H>(p,end,nullptr,true)||!same(r,end))return false;
             put(files,{p,r,mode,id});pre_bytes+=r.bytes;

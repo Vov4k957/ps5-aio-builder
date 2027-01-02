@@ -5,8 +5,7 @@ import persistence
 
 
 def identity(s):
-    # Upgrade both receipt formats. Do not change the aggregate (paths and
-    # full digests) for unchanged weights or invalidate the user's slots.
+    # Receipt formats are reserved for explicit Full.
     for old,new in (
         ('0x5053354841534803ull','0x5053354841534804ull'),
         ('0x5053354841534813ull','0x5053354841534814ull'),
@@ -28,74 +27,48 @@ def identity(s):
     return true;
 }
 '''+a)
-    # A title remount can change st_dev. Require a real package-relative
-    # inode and reject conflicting change metadata across mounts. Inside one
-    # launch same() still checks the device. Zero clocks grant no cache hit.
-    s = once(s,'return std::string(id+8,32);',
-             '''const std::string tag(id+8,32);
-    return tag.find_first_not_of('0')==std::string::npos ? std::string{} : tag;''')
-    s = once(s,'x.path!=y.path || x.bytes!=y.bytes',
-             '''x.path!=y.path || x.bytes!=y.bytes ||
-           !x.inode || x.inode==UINT64_MAX || x.inode!=y.inode ||
-           x.changed!=y.changed || x.change_ns!=y.change_ns ||
-           x.seconds!=y.seconds || x.nanos!=y.nanos || x.sample244!=y.sample244''')
-    # A sealed PKG may have one extra trailing projector. Compare every
-    # shared row with the exact same predicate as a regular package hit.
-    s = once(s, '''inline bool matches(const std::vector<Row>&a,const std::vector<Row>&b){
-    if(a.size()!=b.size())return false;''', '''inline bool matches(const std::vector<Row>&a,const std::vector<Row>&b,bool extra_projector=false){
-    if(extra_projector){
-        if(a.empty() || b.size()!=a.size()+1 || a.back().role>=4 ||
-           b.back().role!=4 || b.back().index!=0)return false;
-    }else if(a.size()!=b.size())return false;''')
-    # align_draft may shift old, so resolve a projector-only change first.
-    # On removal keep the richer receipt, but combine only active rows.
-    s = once(s, '''    const auto delta=verified && !exact ? align_draft(now,old) : DraftDelta::none;
-    const bool extend=delta==DraftDelta::added;
-    s.sealed=exact || delta==DraftDelta::removed;''', '''    const bool projector_add=verified && matches(old,now,true);
-    const bool projector_off=verified && matches(now,old,true);
-    const auto delta=verified && !exact && !projector_add && !projector_off
-        ? align_draft(now,old) : DraftDelta::none;
-    const bool extend=projector_add || delta==DraftDelta::added;
-    s.sealed=exact || projector_off || delta==DraftDelta::removed;''')
-    s = once(s, 'full?"full":extend?"draft_add":', '''full?"full":projector_add?"projector_add":projector_off?"projector_off":
-        extend?"draft_add":''')
-    s = once(s, '(extend && r.role!=3)', '(extend && r.role!=(projector_add?4:3))')
-    # Keep disk hits and their format. Accept a full current-process physical
-    # pass in place of stream(), never as a weaker matches() predicate.
     a='template<class H> class Early {'
-    s=once(s,a,(Path(__file__).with_name('fast68.inc').read_text()+'\n'+a))
+    s=once(s,a,Path(__file__).with_name('fast68.inc').read_text()+'\n'+a)
     s=once(s,'    U start_us=0,end_us=0,wait_us=0;', '    Launch68<H> launch;\n    U start_us=0,end_us=0,wait_us=0;')
-    a='    const bool need_pair=!s.sealed && !extend && !full && !s.trusted;'
-    s=once(s,a,'''    std::vector<unsigned char> fed(now.size());
-    if(early)for(size_t i=0;i<now.size();++i){
-        const int use=early->launch.lookup(parts[i],now[i],id,mode);
-        if(use<0){s.reason="scan_changed";std::remove(path.c_str());return s;}
-        fed[i]=use>0;
+    s=once(s,'    std::vector<Row> old,now(parts.size());','    std::vector<Row> now(parts.size());')
+    s=once(s,'        if(!s.hashed && old.size()==now.size())s.stored=true;\n        else if(', '        if(')
+    # No miss, unreliable clock, absent seal or malformed index can reach a
+    # stream on the ordinary path. Full never consumes a disk receipt either.
+    s=once(s,'s.reason="stat";std::remove(path.c_str());','s.reason="stat";if(full)std::remove(path.c_str());')
+    start=s.index('    const bool hit=!packaged')
+    end=s.index('    t=clock_us();\n    for(size_t i=0;i<now.size();i++){\n        Row again',start)
+    if 'pair2311<H>' not in s[start:end] or 'stream<H>' not in s[start:end]:
+        raise ValueError('review legacy identity streams')
+    # One check before both modes. Ordinary already hashes id in ordinary.inc.
+    # Only Full's old aggregate needs the separate combined-title namespace.
+    pre='    combined.update(pre,sizeof pre);'
+    tail=once(s[end:],pre,pre+'''
+    if(packaged && klein68)combined.update(id.data(),id.size());''')
+    gate='''    const char *klein68=std::getenv("PS5LM_KLEIN_PACK");
+    if(packaged && klein68 && (!s.marked || id!=klein68)){
+        s.reason="package_changed";return s;
     }
-    const bool need_pair=!s.sealed && !extend && !full && !s.trusted &&
-                         !fed[0] && (fed.size()<2||!fed[1]);''')
-    a='            r.hash=old[i].hash;++s.reused;continue;'
-    s=once(s,a,'''            if(fed[i]&&r.hash!=old[i].hash){
-                s.reason="scan_conflict";std::remove(path.c_str());return s;
-            }
-'''+a)
-    a='        bool read_ok=false;'
-    s=once(s,a,'''        if(fed[i]){
+'''
+    s=s[:start]+gate+Path(__file__).with_name('ordinary.inc').read_text()+'''    if(std::remove(path.c_str())&&errno!=ENOENT){s.reason="invalidate";return s;}
+    s.reason="full";
+    s.meta_us=clock_us()-t;t=clock_us();
+    for(size_t i=0;i<now.size();++i){
+        auto &r=now[i];
+        const int use=early?early->launch.lookup(parts[i],r,id,mode):0;
+        if(use<0){s.reason="scan_changed";return s;}
+        if(use>0){
             ++early->launch.joined_files;early->launch.joined_bytes+=r.bytes;
             continue;
         }
-'''+a)
-    return '#include "ps5lm-weights244.hpp"\n'+s
+        if(!stream<H>(parts[i],r,overlap)){s.reason="read";return s;}
+        ++s.hashed;s.bytes+=r.bytes;
+    }
+    s.hash_us=clock_us()-t;
+'''+tail
+    return '#include <cstdlib>\n#include <random>\n#include "ps5lm-weights244.hpp"\n'+s
 
 
 def package(s):
-    # The package scanner runs before the server. Invalidate its independent
-    # verification receipts too, including the canonical Swift hash receipt.
-    a = 'const auto key=hash(seal+":"+std::to_string(st.st_size)'
-    s = once(s,a,'''std::string sampled244;
-        if(!weights244::pages(path,uint64_t(st.st_size),sampled244))return {};
-        samples.append(sampled244);
-        '''+a)
     a = 'const auto stamp=hash("swift-main-v1:"+inventory.seal+":"+hash(name)+":"+'
     s = once(s,a,'''std::string sampled244;
     if(!weights244::pages(name,m.bytes,sampled244))return false;
@@ -105,28 +78,6 @@ def package(s):
         table_stamp+=":"+hash(table_pages244);
     }
     const auto stamp=hash("swift-main-v2:"+inventory.seal+":"+hash(sampled244)+":"+hash(name)+":"+''')
-    # Never bind an adapter to a persisted KV state on a sampled hash alone.
-    # A fresh inventory has no previous hash table, so this is a full SHA.
-    s = once(s,'bool full_scan=false;', '''bool full_scan=false;
-    std::vector<std::string> reused_paths244;''')
-    s = once(s,'return after[key]=it->second;', '''reused_paths244.push_back(path);
-            return after[key]=it->second;''')
-    a = 'if(!trial.select(s,on))return false;'
-    s = once(s,a,a+'''
-    if(!full && !trial.adapters.empty()){
-        Inventory check;
-        const auto &reused244=inventory.reused_paths244;
-        for(size_t i=0;i<modules.size();++i){
-            const auto &m=modules[i];
-            if(m.draft || !get(s,i) ||
-               std::find(reused244.begin(),reused244.end(),m.path)==reused244.end())continue;
-            struct stat st{};
-            if(::stat(m.path.c_str(),&st) || !S_ISREG(st.st_mode) ||
-               st.st_size<24 || uint64_t(st.st_size)!=m.bytes ||
-               check.fingerprint(m.path,st)!=m.sha)return false;
-        }
-        inventory.bind_bytes+=check.scan_bytes;
-    }''')
     return '''#include "../../third_party/llama.cpp/tools/server/server-disk-io.h"
 #include "../../third_party/llama.cpp/tools/server/ps5lm-identity232.hpp"
 '''+s
@@ -134,17 +85,45 @@ def package(s):
 
 def server(s):
     s = persistence.idle(s)
+    s=once(s,'        package22=0;', '''        package22=0;
+        sd2::bus.observe_generation6(0,nullptr);''')
+    s=once(s,'        package22=h.checksum()|1ULL;', '''        package22=h.checksum()|1ULL;
+        if(ok && !full232 && pkg2311.id && result232.marked && result232.trusted){
+            sd2::bus.observe_generation6(pkg2311.id,[]()->sd2::U{return package_info2311().id;});
+        }''')
     a='        const char *mode2312=std::getenv("PS5LM_FILE_CHECK");'
-    s=once(s,a,a+'''
+    # The previous speculative pair reader was itself a full scan.
+    start=s.index(a)
+    end=s.index('        if (callback_state)',start)
+    if s[start:end].count('early2312.start(')!=1:
+        raise ValueError('review startup workers')
+    s=s[:start]+a+'''
         if(expert244::integrated){
             if(!part2312||!count2312||std::strcmp(count2312,"2"))return false;
             std::vector<identity232::Part> active68{{params_base.model.path,1,0},{part2312,2,1}};
             if(has_draft||ltrial::trial.spine)active68.push_back({params_base.speculative.draft.mparams.path,3,0});
             if(!params_base.mmproj.path.empty())active68.push_back({params_base.mmproj.path,4,0});
-            if(!early2312.launch.prepare(active68,root2313(),hashes2313,disk_fast_hasher::active_mode_tag(),
-                                        !mode2312||std::strcmp(mode2312,"Быстрый")))return false;
+            if(!early2312.launch.prepare(active68,root2313(),disk_fast_hasher::active_mode_tag(),
+                                        mode2312&&!std::strcmp(mode2312,"Полный")))return false;
+        }
+'''+s[end:]
+    # Don't mistake the archive tag for an install generation. Use the
+    # existing app.pkg + app.json observation even when the tag is present.
+    s=once(s,'''            const auto marker=identity232::marker(root2313());
+            if(!marker.empty())return {identity232::digest<disk_fast_hasher>(marker.data(),marker.size()),
+                                       false,"pack_id",0};
+''','')
+    s=once(s,'    Package2311 earlyPackage2312;','')
+    s=once(s,'early && early->start_us?earlyPackage2312:package_info2311()', 'package_info2311()')
+    s=once(s,'if(!stable2311)std::remove(hashes2313);','if(full232&&!stable2311)std::remove(hashes2313);')
+    s=once(s,'if(ok)observe_package2311(pkg2311,h.checksum());','''if(ok && full232)observe_package2311(pkg2311,h.checksum());
+        if(ok && !full232){
+            const bool portable=pkg2311.id && result232.marked && result232.trusted;
+            const uint64_t generation=portable?pkg2311.id:identity232::local_generation();
+            const uint64_t scope[]={uint64_t(portable),generation};
+            h.update(scope,sizeof scope);
+            ps5lm13::log("ordinary68 identity=package_sample full_digest=0 kv_cross_boot=%d",int(portable));
         }''')
-    s=once(s,'if(!identity232::cached<disk_fast_hasher>', 'if(!early2312.launch.pair_ready && !identity232::cached<disk_fast_hasher>')
     a='        identity22(&early2312);'
     s=once(s,'        llama_init = common_init_from_params(params_base);',
            '        const auto load68=ps5lm13::us();\n        llama_init = common_init_from_params(params_base);')

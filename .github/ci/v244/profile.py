@@ -57,7 +57,7 @@ def page(s):
     s=sub(s,'Map effective,edit;', 'Map effective,edit;\n    std::string weights244{};')
     s=sub(s,'Map confirmed, active, selected;', 'Map confirmed, active, selected;\n    std::string confirmed244,active244,selected244;')
     s=sub(s,'return Page{active,{}};', 'return Page{active,{},selected244};')
-    s=sub(s,'struct Profile {', 'bool full_read244(const std::string &root,bool &menu);\nstruct Profile {')
+    s=sub(s,'struct Profile {', 'void menu_hint244(const std::string &root,bool &menu);\nstruct Profile {')
     return s
 
 def dashboard(s):
@@ -73,25 +73,22 @@ def dashboard(s):
 def modules(s):
     s='#include "ps5lm-lora1.hpp"\n'+s
     s=s.replace('n>16384','n>262144').replace('body.size()>16384','body.size()>262144')
-    s=sub(s,'static bool state(','''bool full_read244(const std::string &root,bool &menu){
+    s=sub(s,'static bool state(','''void menu_hint244(const std::string &root,bool &menu){
     // A hint for the early notification only. Profile::open still owns startup.
     menu=false;
     try{
         const auto raw=read_menu(root+"/menu-state.json");
-        if(raw.empty())return false;
+        if(raw.empty())return;
         auto j=Json::parse(raw);
         for(auto key:{"confirmed","pending"})if(j.contains(key)&&j.at(key).is_object()&&
             j.at(key).contains("PS5LM_HEADLESS"))menu=j.at(key).at("PS5LM_HEADLESS")=="off";
-        for(auto key:{"confirmed","pending"})if(j.contains(key)&&
-            j.at(key).value("PS5LM_FILE_CHECK",std::string("Быстрый"))!="Быстрый")return true;
-    }catch(...){return true;}
-    return false;
+    }catch(...){menu=false;}
 }
 static Json tap244(const std::string &weights,bool enabled){
     if(enabled&&ltrial::valid(weights))for(size_t i=0;i<ltrial::modules.size();++i){
         const auto &m=ltrial::modules[i];
         const int n=ltrial::get(weights,i);
-        if(m.draft&&n)return Json{{"id",m.sha},{"mode",ltrial::mode(n)},{"source",ltrial::source(m,n)},
+        if(m.draft&&n)return Json{{"id",m.id},{"mode",ltrial::mode(n)},{"source",ltrial::source(m,n)},
                                   {"origin",m.origin},{"causal",m.causal}};
     }
     return nullptr;
@@ -99,7 +96,7 @@ static Json tap244(const std::string &weights,bool enabled){
 static Json inventory244(){
     Json list=Json::array();
     for(const auto &m:ltrial::modules)list.push_back({
-        {"id",m.sha},{"kind",m.draft?"draft":"lora"},{"label",m.label},
+        {"id",m.id},{"id_source",m.pack_id?"package":"sample"},{"full_read",!m.verified_sha.empty()},{"kind",m.draft?"draft":"lora"},{"label",m.label},
         {"file",m.path.substr(m.path.find_last_of('/')+1)},{"bytes",m.bytes},
         {"tap",m.tap},{"tap_origin",m.origin},{"causal",m.causal},
         {"pairs",m.pairs},{"split",m.split},{"blocked",m.reason}});

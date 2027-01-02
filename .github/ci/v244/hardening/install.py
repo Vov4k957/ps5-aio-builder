@@ -13,6 +13,7 @@ import sampling244
 import stability
 import stream
 import sd2
+import basekv
 import reap
 
 HERE = Path(__file__).resolve().parent
@@ -22,7 +23,7 @@ TRANSFORMS = {
     'tools/server/ps5lm-pair.hpp': checkpoint.pair,
     'tools/server/server-queue.h': checkpoint.queue,
     'tools/server/ps5lm-identity232.hpp': cache.identity,
-    'tools/server/server-context.cpp': lambda s: reap.server(sd2.context(checkpoint.server(history.server(sampling244.server(cache.server(s)))))),
+    'tools/server/server-context.cpp': lambda s: basekv.context(reap.server(sd2.context(checkpoint.server(history.server(sampling244.server(cache.server(s))))))),
     'common/common.h': sampling244.params,
     'common/sampling.cpp': sampling244.sampler,
     'tools/server/server-slot-sched.h': lambda s: checkpoint.scheduler_h(cache.header(s)),
@@ -31,7 +32,7 @@ TRANSFORMS = {
     'common/chat.cpp': stability.chat,
     'tools/server/server-http.cpp': lambda s: sd2.http(network.http(s)),
     'tools/server/server.cpp': sd2.server,
-    'tools/server/server-queue.cpp': sd2.queue,
+    'tools/server/server-queue.cpp': lambda s: basekv.queue(sd2.queue(s)),
     'src/llama-mmap.cpp': stream.mmap,
     'src/llama-model.h': stream.model_h,
     'src/llama-model.cpp': stream.model,
@@ -41,7 +42,7 @@ TRANSFORMS = {
     'ggml/src/ggml-backend.cpp': reap.backend,
     'ggml/include/ps5lm-v22.h': reap.stamp,
     'ggml/include/ps5lm-v23.h': reap.telemetry,
-    'tools/server/server-task.h': reap.task,
+    'tools/server/server-task.h': lambda s: basekv.task(reap.task(s)),
     'src/models/qwen4exp.cpp': stream.ple,
     'src/llama-context.cpp': lambda s: checkpoint.context(sampling244.context(stream.context(s))),
 }
@@ -68,6 +69,8 @@ def install(root):
     for name, transform in TRANSFORMS.items():
         old = (llama/name).read_text()
         emit(name, old, transform(old))
+    emit('ggml/include/ps5lm-menu6.hpp', '', sd2.text('menu6.hpp'))
+    emit('ggml/include/ps5lm-base-kv.hpp', '', sd2.text('base-kv-io.hpp'))
     emit('ggml/include/ps5lm-sd2.hpp', '', sd2.text('sd2.hpp'))
     for name, source in reap.HEADERS.items():
         if (llama/name).exists():

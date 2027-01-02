@@ -49,6 +49,7 @@ def header(s):
     uint64_t first_new_state244 = 0;
     std::vector<uint64_t> manifest_key244() const;
     std::vector<uint64_t> manifest_attempt244;
+    bool manifest_recovered244 = false;
     bool manifest_pending244 = false;
     int64_t manifest_retry_us244 = 0;
     idle244::Backoff manifest_backoff244;''')
@@ -86,14 +87,33 @@ def scheduler(s):
         }'''
     s = once(s, a, a.replace('            continue;', '''            if (!persisted_ids) return false;
             continue;'''))
-    # Remove the older fallback first. A failed unlink is still a dirty change.
-    for empty in ('disk_states', 'ser_states'):
+    # An empty cache is a clear. Failure to serialize live states is not.
+    # Only a successful clear or writer.finish() ends fallback protection.
+    for empty, action in (
+        ('disk_states', '''{
+        if (!clear_manifest244(manifest_path)) return false;
+        manifest_recovered244 = false;
+        return true;
+    }'''),
+        ('ser_states', 'return false;'),
+    ):
         s = once(s, '''    if (''' + empty + '''.empty()) {
         std::error_code rm_ec;
         std::filesystem::remove(manifest_path, rm_ec);
         if(index244())std::filesystem::remove(manifest_path+".previous",rm_ec);
         return true;
-    }''', '    if (' + empty + '.empty()) return clear_manifest244(manifest_path);')
+    }''', '    if (' + empty + '.empty()) ' + action)
+    # Shutdown can fail before the first idle commit. Use the existing
+    # handoff for surviving restored states only, including incremental files.
+    s = once(s, 'if (persisted && !persisted_ids.empty()) {',
+             'if ((persisted && !persisted_ids.empty()) || manifest_recovered244) {')
+    a = 'if (!state.on_disk() || persisted_ids.count(state.id) == 0) {'
+    s = once(s, a, '''if (!state.on_disk()) continue;
+            const bool recovered244 = manifest_recovered244 && state.id < first_new_state244;
+            if (recovered244) {
+                for (const auto &cp : state.prompt.checkpoints)
+                    if (cp && cp->ssd11) cp->ssd11->retain244 = true;
+            } else if (persisted_ids.count(state.id) == 0) {''')
     # This anchor follows the existing duplicate/promotion path and precedes
     # opening any of the target, draft or speculative-state files.
     a = '    size_t   size_tgt = 0;\n    uint64_t hash_tgt = 0;'

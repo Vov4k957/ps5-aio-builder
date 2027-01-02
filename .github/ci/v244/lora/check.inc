@@ -29,7 +29,7 @@ inline std::string hash(const std::string &value){
     return finish(h);
 }
 struct Inventory {
-    std::string seal,cache;
+    std::string seal;
     bool full_scan=false;
     unsigned long long scan_bytes=0, read_us=0, hash_us=0;
     unsigned reused=0, hashed=0;
@@ -37,53 +37,56 @@ struct Inventory {
         using namespace std::chrono;
         return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
     }
-    std::map<std::string,std::string> before,after;
-    void begin(const std::string &dir,const std::string &root,bool full){
-        full_scan=full;
-        cache=root+"/module-hashes244.idx";
+    // A read-only packing declaration, never a verification receipt. Ordinary
+    // startup has no dependency on /data indices, even after a failed Full.
+    std::map<std::string,std::string> declared;
+    std::string main_sample;
+    void begin(const std::string &dir){
         const auto package=dir.substr(0,dir.find_last_of('/'));
         seal=identity232::marker(package);
         identity232::Launch68<disk_fast_hasher>::reset(package,seal);
         if(seal.empty())return;
-        // Never allow a failed forced rescan to revive a previous Fast hit.
-        // This is the disposable scan index, never a slot or the SSD cache.
-        if(full){
-            if(std::remove(cache.c_str())&&errno!=ENOENT)failed=true;
+        const auto path=package+"/ps5lm-modules.v1";
+        struct stat st{};
+        if(::stat(path.c_str(),&st)){
+            if(errno!=ENOENT)failed=true;
             return;
         }
-        struct stat idx{};
-        constexpr size_t row_size=3*(64+1);
-        if(::stat(cache.c_str(),&idx)||!S_ISREG(idx.st_mode)||idx.st_size<=0||
-           uint64_t(idx.st_size)>row_size*(max_modules+1)||idx.st_size%row_size)return;
-        std::ifstream in(cache,std::ios::binary);
-        std::string key,value,check;
-        while(before.size()<uint64_t(idx.st_size)/row_size){
-            if(!std::getline(in,key)||!std::getline(in,value)||!std::getline(in,check)||in.eof()||
-               key.size()!=64||key.find_first_not_of(hex)!=std::string::npos||before.count(key)||
+        constexpr size_t row=130;
+        if(!S_ISREG(st.st_mode)||st.st_size<33||uint64_t(st.st_size)>33+row*max_modules||
+           (st.st_size-33)%row){failed=true;return;}
+        std::ifstream in(path,std::ios::binary);
+        std::string key,value;
+        if(!std::getline(in,key)||key!=seal){failed=true;return;}
+        std::set<std::string> ids;
+        for(size_t i=0;i<(uint64_t(st.st_size)-33)/row;++i){
+            if(!std::getline(in,key)||!std::getline(in,value)||in.eof()||
+               key.size()!=64||key.find_first_not_of(hex)!=std::string::npos||
                value.size()!=64||value.find_first_not_of(hex)!=std::string::npos||
-               check!=hash(seal+key+value)){before.clear();break;}
-            before[key]=value;
+               !declared.emplace(key,value).second||!ids.insert(value).second){
+                failed=true;return;
+            }
         }
-        if(in.peek()!=EOF||in.bad())before.clear();
+        if(in.peek()!=EOF||in.bad())failed=true;
     }
-    uint64_t main_bytes=0,ple_bytes=0,bind_bytes=0;
+    uint64_t main_bytes=0,ple_bytes=0;
     bool failed=false;
-    std::string fingerprint(const std::string &path,const struct stat &st,unsigned role=0){
+    std::string fingerprint(const std::string &path,const struct stat &st,unsigned role,bool full,
+                            std::string *sample=nullptr){
         std::unique_ptr<std::FILE,decltype(&std::fclose)> f(std::fopen(path.c_str(),"rb"),std::fclose);
         if(!f)return {};
-        // Fast mode is restricted to sealed /app0, with additional head and
-        // tail samples in case a folder was repacked with its previous marker.
+        // Same bounded sample for every valid module on every boot.
         std::string samples;
         const size_t n=std::min<uint64_t>(65536,st.st_size);
         samples.resize(n*2);
         if(std::fread(samples.data(),1,n,f.get())!=n||std::fseek(f.get(),-long(n),SEEK_END)||
            std::fread(samples.data()+n,1,n,f.get())!=n||std::fseek(f.get(),0,SEEK_SET))return {};
-        const auto key=hash(seal+":"+std::to_string(st.st_size)+":"+std::to_string(st.st_mtime)+":"+
-                            hash(path)+hash(samples));
-        if(auto it=before.find(key);it!=before.end()){
-            ++reused;
-            return after[key]=it->second;
-        }
+        std::string sampled244;
+        if(!weights244::pages(path,uint64_t(st.st_size),sampled244))return {};
+        samples.append(sampled244);
+        const auto key=hash("module-sample-v1:"+std::to_string(st.st_size)+":"+hash(samples));
+        if(sample)*sample=key;
+        if(!full)return key;
         Scan68 disk;
         if(role&&!disk.begin(f.get(),path,role,st.st_size,sampled244))return {};
         sha256_t h;sha256_init(&h);
@@ -104,16 +107,21 @@ struct Inventory {
         if(std::fgetc(f.get())!=EOF||std::ferror(f.get())||
            (role&&!disk.finish(f.get()))||std::fclose(f.release()))return {};
         ++hashed;
-        return after[key]=finish(h);
+        return finish(h);
     }
     void add(const std::string &path,const ps5lm::ModelInfo &info,bool draft){
         struct stat st{};
         if(::stat(path.c_str(),&st)||!S_ISREG(st.st_mode)||st.st_size<24)return;
         Module m;
         m.path=path;m.bytes=st.st_size;m.draft=draft;
-        m.sha=fingerprint(path,st,draft?3:0);
-        if(m.sha.empty()){failed=true;return;}
-        for(const auto &other:modules)if(other.sha==m.sha)return;
+        m.sample=fingerprint(path,st,draft?3:0,false);
+        if(m.sample.empty()){failed=true;return;}
+        const auto it=declared.find(m.sample);
+        m.pack_id=it!=declared.end();
+        // Unknown modules get a distinct ID, never a synthetic digest pin.
+        m.id=m.pack_id?it->second:hash("module-id-v1:"+m.sample+":"+hash(path.substr(path.find_last_of('/')+1)));
+        // Do not collapse two files on a matching sample.
+        for(const auto &other:modules)if(other.id==m.id){failed=true;return;}
         if(modules.size()>=max_modules){overflow=true;return;}
         std::unique_ptr<gguf_context,decltype(&gguf_free)> header(
             gguf_init_from_file(path.c_str(),{true,nullptr}),gguf_free);
@@ -135,7 +143,7 @@ struct Inventory {
             if(str("general.architecture")!="dspine2"||str("dspine2.layout")!="ps5lm-dspine2-v1"||
                str("dspine2.source_sha256")!="4ff56fbd6f3076f0ba9ff1545118d53203c0a74bd312d20f7cb6a0aa4e1abe9c"||
                info.n_layer!=5||info.n_embd!=2048||gguf_get_n_tensors(g)!=244||
-               m.bytes!=662293536||m.sha!="d7f67b592062cc00a8c719f8c5874698687c652ccf0bbc426c92f80147de9862")
+               m.bytes!=662293536||!m.pack_id||m.id!="d7f67b592062cc00a8c719f8c5874698687c652ccf0bbc426c92f80147de9862")
                 m.reason="неподдерживаемая ревизия DSpine2";
         }else if(draft){
             if(!info.ok||info.n_layer!=5||info.n_embd!=2048||
@@ -194,19 +202,8 @@ struct Inventory {
     }
     bool overflow=false;
     void complete(bool swift){
-        if(!seal.empty()&&before!=after){
-            const std::string tmp=cache+".new";
-            std::remove(tmp.c_str());
-            if(auto *out=std::fopen(tmp.c_str(),"wx")){
-                for(const auto &[key,value]:after)
-                    std::fprintf(out,"%s\n%s\n%s\n",key.c_str(),value.c_str(),hash(seal+key+value).c_str());
-                const bool ok=!std::ferror(out);
-                if(!std::fclose(out)&&ok)std::rename(tmp.c_str(),cache.c_str());
-                else std::remove(tmp.c_str());
-            }
-        }
         std::sort(modules.begin(),modules.end(),[](auto &a,auto &b){
-            return a.draft!=b.draft?a.draft>b.draft:a.sha<b.sha;
+            return a.draft!=b.draft?a.draft>b.draft:a.id<b.id;
         });
         defaults.assign(1+modules.size()*2,'0');
         std::string manifest="A3\n";
@@ -214,7 +211,7 @@ struct Inventory {
         for(size_t i=0;i<modules.size();++i){
             auto &m=modules[i];
             if(!swift)m.reason="база";
-            manifest+=(m.draft?"D":"L")+m.sha+(m.reason.empty()?"+":"-")+(m.split?"s":"n")+
+            manifest+=(m.draft?"D":"L")+m.id+(m.reason.empty()?"+":"-")+(m.split?"s":"n")+
                       ":"+m.tap+":"+m.origin+":"+m.causal+"\n";
             if(m.draft&&!m.spine&&m.reason.empty()){
                 ++count;only=int(i);
@@ -281,17 +278,32 @@ inline bool module_dir244(const std::string &path, bool fresh, unsigned part, Di
 #endif
 }
 inline bool bind(const std::string &s,bool on,const std::string &base,const std::string &session,bool full,DirLog244 report){
-    if(full&&!inventory.full_scan){
-        // A signed temporary full check can override a fast saved profile.
-        Inventory fresh;
-        for(const auto &m:modules){
-            struct stat st{};
-            if(::stat(m.path.c_str(),&st)||st.st_size<24||fresh.fingerprint(m.path,st,m.draft?3:0)!=m.sha)return false;
+    if(!valid(s))return false;
+    inventory.full_scan=full;
+    // Re-check the active adapter sample before loading it. Never request
+    // the complete stream here unless the resolved profile explicitly did.
+    for(size_t i=0;i<modules.size();++i){
+        auto &m=modules[i];
+        if(!full&&(m.draft||!get(s,i)))continue;
+        struct stat st{};
+        std::string sample;
+        if(::stat(m.path.c_str(),&st)||!S_ISREG(st.st_mode)||uint64_t(st.st_size)!=m.bytes)return false;
+        const auto digest=inventory.fingerprint(m.path,st,m.draft?3:0,full,&sample);
+        if(digest.empty()||sample!=m.sample)return false;
+        if(full){
+            if(m.pack_id&&digest!=m.id)return false;
+            m.verified_sha=digest;
         }
-        inventory.bind_bytes+=fresh.scan_bytes;
     }
     selected=s;
     if(!trial.select(s,on))return false;
+    // Structural identity and the selected sample set supplement the
+    // profile key, even if somebody repacks under the same module ID.
+    if(expert244::integrated||trial.test){
+        trial.id+=":start-v1:"+inventory.seal+":"+inventory.main_sample;
+        for(size_t i=0;i<modules.size();++i)if(get(s,i)&&(!modules[i].draft||on))
+            trial.id+=":"+modules[i].sample+":"+modules[i].verified_sha;
+    }
     trial.slot_stream_eligible=trial.persistent_agent=trial.warm_prefix=false;
     trial.saved_dflash=session.empty() && on && s[0]=='0' && !trial.separate &&
         !trial.spine && !trial.draft_sha.empty() && trial.tap_mode=="auto";

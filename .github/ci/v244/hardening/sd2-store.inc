@@ -15,13 +15,13 @@ struct Store {
         if(fd>=0)::close(fd);
         if(dir>=0)::close(dir);
     }
-    bool open_store(bool create){
+    bool open_store(bool create,bool kv=false,bool visit=false){
         struct timeval tv{};
         size_t size=sizeof tv;
         if(::sysctlbyname("kern.boottime",&tv,&size,nullptr,0) || size!=sizeof tv ||
            tv.tv_sec<=0 || tv.tv_usec<0 || tv.tv_usec>=1000000)return false;
         boot=ltrial::hash("PPSA99575|SD2|"+std::to_string(tv.tv_sec)+"|"+std::to_string(tv.tv_usec));
-        const string key="/PPSA99575.sd2.v1";
+        const string key=visit?"/PPSA99575.sd2.visit.v1":kv?"/PPSA99575.sd2.base.v1":"/PPSA99575.sd2.v1";
         fd=::shm_open(key.c_str(),O_RDWR,0600);
         if(fd<0 && errno==ENOENT && create){
             fd=::shm_open(key.c_str(),O_RDWR|O_CREAT|O_EXCL,0600);
@@ -60,6 +60,12 @@ struct Store {
         std::memcpy(cell->data,data.data(),data.size());
         // A crash in writing/burning remains closed until a new boot.
         return mark(data,"arm") && move(1,2);
+    }
+    string inspect_base(){
+        if(!cell || !move(2,4))return {};
+        string data;
+        if(cell->size && cell->size<=sizeof cell->data)data.assign(cell->data,cell->size);
+        return move(4,2)?data:string{};
     }
     string burn(){
         if(!cell || !move(2,3))return {};

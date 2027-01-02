@@ -81,7 +81,7 @@ def server(s):
     s=sub(s,'if(ctx_dft)files232.push_back({params_base.speculative.draft.mparams.path,3,0});',
         'if(ctx_dft||ltrial::trial.spine)files232.push_back({params_base.speculative.draft.mparams.path,3,0});')
     s=sub(s,'if(!ltrial::trial.draft_sha.empty()){','''if(ltrial::trial.spine){
-                ps5lm13::log("dsp244 sha=%s engine=tencent-b8 mode=match",ltrial::trial.draft_sha.c_str());
+                ps5lm13::log("dsp244 id=%s engine=tencent-b8 mode=match",ltrial::trial.draft_sha.c_str());
             }else if(!ltrial::trial.draft_sha.empty()){''')
     s=after(s,'ltrial::speed.reset(task.id);','        if(ltrial::trial.spine)llama_dsp244_boundary(ctx_tgt,-1);')
     s=sub(s,'const bool verifying13=paired12() && batch.slot_batched',
