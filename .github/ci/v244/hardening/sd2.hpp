@@ -344,6 +344,8 @@ struct Bus {
         Guard g(mu);
         if(!enabled || !ready || asleep || !hex(boot,64))return 423;
         if(!verify(packet))return 403;
+        if((op=="preview" || op=="arm" || op=="web" || op=="klein" ||
+            op=="kv-save" || op=="kv-release") && !mounted6())return 423;
         const auto f=fields(packet);
         const size_t ix=op=="confirm"?9:(op=="arm" || op=="klein" || op=="web" || op.rfind("kv-",0)==0)?3:2;
         if(f.size()<=ix || !hex(f[ix],32))return 400;

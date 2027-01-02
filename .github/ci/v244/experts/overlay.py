@@ -69,9 +69,6 @@ def package(s):
     anchor = 'inline Inventory inventory;'
     checks = '\n'.join((HERE/f).read_text(encoding='utf8') for f in ('iq4.inc','check.inc'))
     s = once(s, anchor, anchor + '\n' + constants(checks))
-    s = once(s, '    inventory.full_scan=full;', """    inventory.full_scan=full;
-    if(full&&expert244::integrated&&
-       !verify_main244(expert244::source_path,expert244::ple_path))return false;""")
     return once(s, 'if(!trial.test)return true;', '''if(expert244::integrated){
         trial.id+=":swift-main-packed-v1:"+expert244::main244.source_hash;
         trial.test=true;

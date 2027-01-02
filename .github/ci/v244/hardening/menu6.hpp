@@ -204,24 +204,53 @@ inline string inspect(J& a,const J& pkg,Hash hash){
 }
 } // namespace admission
 
+// Direct never promotes a size match to a verified digest. Only these
+// four fixed paths may have a null SHA. No paths come from a client.
+struct Component {const char *path,*role,*type;uint64_t bytes;};
+inline constexpr Component components[]={
+    {"models/diffusion_models/aisha_nsfw_beta_v9_6_distilled_bf16.safetensors","diffusion-model","BF16",18157185168ULL},
+    {"models/text_encoders/Qwen_Qwen3-8B-Q8_0.gguf","llm","Q8_0",8709518880ULL},
+    {"models/vae/flux2-vae.safetensors","vae","F32",336211292ULL},
+    {"loras/sd/FLUX2_KLEIN_UNLOCKED_V2.safetensors","sd-lora","SAFETENSORS",331378000ULL}
+};
+inline bool direct_weight(const string& name,const J& row){
+    for(const auto& c:components)if(name==c.path){
+        const bool adapter=string(c.role)=="sd-lora";
+        return row.is_object() && row.size()==(adapter?5:4) &&
+            row.contains("role") && row.at("role")==c.role &&
+            row.contains("bytes") && row.at("bytes").is_number_unsigned() && row.at("bytes")==c.bytes &&
+            row.contains("stored_type") && row.at("stored_type")==c.type &&
+            row.contains("sha256") && row.at("sha256").is_null() &&
+            (!adapter || (row.contains("family") && row.at("family")=="FLUX.2 Klein 9B"));
+    }
+    return false;
+}
+inline bool release(const string& version,const string& title){
+    if(version.size()!=10 || version.compare(0,3,"01.") || version[6]!='.' ||
+       version.substr(3,3).find_first_not_of("0123456789")!=string::npos ||
+       version.substr(7).find_first_not_of("0123456789")!=string::npos)return false;
+    const int number=49+std::stoi(version.substr(3,3)),retry=1+std::stoi(version.substr(7));
+    return number>=61 && title=="PS5 LM v"+std::to_string(number)+(retry==1?"":".r"+std::to_string(retry));
+}
+
 // Validate metadata once. Numbers for weights are declarations checked
 // against file sizes. Never touch the contents of any model file.
 inline J package(const string& root,const string& pack,const string& identity,
                  const string& run,const string& engine,Hash hash){
     try{
-        if(!hx(pack,32) || !hx(identity,128) || !dec(run) || (engine!="lm" && engine!="sd"))return nullptr;
+        if(!hx(pack,32) || pack==string(32,'0') || !hx(identity,128) || !dec(run) || (engine!="lm" && engine!="sd"))return nullptr;
         auto raw=small(root+"/klein.json",2048);
         auto d=J::parse(raw);
         auto inventory=small(root+"/ps5sd-inventory.json",2u<<20);
         if(d.size()!=15 || d.at("protocol")!="SD2-K1" || d.at("web_ui")!="sd-web-v1" ||
-           d.at("mode")!="bound" || d.at("handoff")!="sd-klein-v3" || d.at("headless")!=true ||
+           d.at("mode")!="direct" || d.at("handoff")!="sd-klein-v3" || d.at("headless")!=true ||
            !d.at("webm").is_boolean() ||
-           (d.at("profile")!="aisha-9.6-prototype-no-lora" && d.at("profile")!="aisha-9.6-prototype-lora") ||
-           d.at("preset")!="aisha-v9-6-distilled-bf16-ssd-512" || d.at("cache_abi")!="SD2-K1-v1" ||
-           !hx(d.at("approval_sha256")) || !hx(d.at("radv_sha256")) || d.at("pack_id")!=pack ||
+           d.at("profile")!="aisha-9.6-prototype-lora" ||
+           d.at("preset")!="aisha-v9-6-distilled-bf16-ssd-512" || d.at("cache_abi")!="SD2-K1-direct-v1" ||
+           !d.at("approval_sha256").is_null() || !hx(d.at("radv_sha256")) || d.at("pack_id")!=pack ||
            d.at("inventory_sha256")!=hash(inventory))return nullptr;
         auto inv=J::parse(inventory);
-        if(inv.at("pack_id")!=pack || inv.at("schema")!=1 || inv.at("mode")!="bound" ||
+        if(inv.at("pack_id")!=pack || inv.size()!=5 || inv.at("schema")!=2 || inv.at("mode")!="direct" ||
            inv.at("profile")!=d.at("profile"))return nullptr;
         auto& files=inv.at("files");
         const auto& bins=d.at("sha256");
@@ -240,12 +269,11 @@ inline J package(const string& root,const string& pack,const string& identity,
         };
         auto param=J::parse(read("sce_sys/param.json",65536));
         auto title=param.at("localizedParameters").at("en-US").at("titleName").get<string>();
-        if(param.at("titleId")!="PPSA99575" || param.at("contentVersion")!="01.021.000" ||
-           title.empty() || title.size()>128)return nullptr;
-        const bool sd_lora=d.at("profile")=="aisha-9.6-prototype-lora";
+        if(param.at("titleId")!="PPSA99575" || param.at("masterVersion")!="01.00" ||
+           param.at("contentId")!="UP9000-PPSA99575_00-PS5LMVULKAN00001" ||
+           !release(param.at("contentVersion").get<string>(),title))return nullptr;
         const string default_lora="sd/FLUX2_KLEIN_UNLOCKED_V2.safetensors";
         J presets,roles,adapters=J::array();
-        bool default_present=false;
         const string preset=d.at("preset");
         for(string key:{"model","settings","preset"}){
             string file=key=="model"?"klein/model.txt":key=="settings"?"klein/settings.json":
@@ -255,50 +283,31 @@ inline J package(const string& root,const string& pack,const string& identity,
                (key=="settings" && hash(data)!=d.at("settings_sha256").get<string>()))return nullptr;
             presets[key]={{"bytes",data.size()},{"sha256",hash(data)}};
         }
+        if(!files.is_object())return nullptr;
         for(auto it=files.begin();it!=files.end();++it){
-            const auto& r=it.value();
-            if(!r.contains("role"))continue;
-            const string role=r.at("role");
-            if(role=="lm-main" || role=="lm-module" || role=="lm-vision")continue;
-            if(role=="sd-lora"){
-                const string prefix="loras/sd/", name=it.key();
-                const string leaf=name.rfind(prefix,0)==0?name.substr(prefix.size()):string{};
-                const string chars="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
-                struct stat st{};
-                if(!sd_lora || leaf.size()<13 || leaf.find_first_of(chars)!=0 ||
-                   leaf.find_first_not_of(chars+".+ -")!=string::npos || leaf.find("..")!=string::npos ||
-                   leaf.compare(leaf.size()-12,12,".safetensors") ||
-                   r.size()!=5 || r.at("family")!="FLUX.2 Klein 9B" || r.at("stored_type")!="SAFETENSORS" ||
-                   !hx(r.at("sha256")) || !r.at("bytes").is_number_unsigned() ||
-                   ::stat((root+"/"+name).c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0 ||
-                   r.at("bytes")!=st.st_size)return nullptr;
-                const string path=name.substr(6);
-                for(const auto& old:adapters)if(old.at("path")==path)return nullptr;
-                if(path==default_lora){if(st.st_size!=331378000)return nullptr;default_present=true;}
-                adapters.push_back({{"path",path},{"bytes",st.st_size},{"sha256",r.at("sha256")},
-                    {"role",role},{"family",r.at("family")}});
-                continue;
-            }
-            const string type=role=="diffusion-model"?"BF16":role=="llm"?"Q8_0":role=="vae"?"F32":"";
-            const string prefix=role=="diffusion-model"?"models/diffusion_models/":
-                role=="llm"?"models/text_encoders/":"models/vae/";
-            auto name=it.key();
-            struct stat st{};
-            if(type.empty() || roles.contains(role) || r.at("stored_type")!=type || !hx(r.at("sha256")) ||
-               name.rfind(prefix,0) || name.find_first_of("/\\:",prefix.size())!=string::npos ||
-               name.find("..")!=string::npos || name.find('\0')!=string::npos ||
-               ::stat((root+"/"+name).c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0 ||
-               r.at("bytes")!=st.st_size)return nullptr;
-            roles[role]={{"stored_type",type},{"bytes",st.st_size}};
+            const auto& row=it.value();
+            if(!row.is_object())return nullptr;
+            if(row.contains("role") || !it.key().rfind("models/",0) || !it.key().rfind("loras/",0)){
+                if(!direct_weight(it.key(),row))return nullptr;
+            }else if(row.size()!=2 || !hx(row.at("sha256")) || !row.at("bytes").is_number_unsigned())return nullptr;
         }
-        if(roles.size()!=3 || (sd_lora && !default_present))return nullptr;
-        J out={{"schema","ps5lm-package-v1"},{"engine",engine},{"run",run},{"visit",nullptr},
+        for(const auto& c:components){
+            const auto& row=files.at(c.path);
+            struct stat st{};
+            if(!direct_weight(c.path,row) || !admission::file(root+"/"+c.path,st) ||
+               uint64_t(st.st_size)!=c.bytes)return nullptr;
+            if(row.at("role")=="sd-lora")
+                adapters.push_back({{"path",default_lora},{"role",c.role},{"family",row.at("family")},
+                    {"bytes",c.bytes},{"sha256",nullptr}});
+            else roles[c.role]={{"stored_type",c.type},{"bytes",c.bytes}};
+        }
+        J out={{"schema","ps5lm-package-v2"},{"engine",engine},{"run",run},{"visit",nullptr},
             {"source_run",nullptr},{"title_id",param.at("titleId")},{"content_version",param.at("contentVersion")},
             {"title_name",title},{"pack_id",pack},{"package_hash",identity},{"descriptor_sha256",hash(raw)},
             {"descriptor",d},{"inventory_sha256",d.at("inventory_sha256")},{"components",roles},{"preset_files",presets},
             {"verified",{{"mount_marker",true},{"descriptor_digest",true},{"inventory_digest",true},
                          {"preset_files",true},{"editor_self",nullptr},{"editor_self_visit",nullptr},{"weights_full",nullptr}}}};
-        if(sd_lora)out["sdLoras"]={{"default", J::array({{{"path",default_lora},{"multiplier",1.0}}})},
+        out["sdLoras"]={{"default", J::array({{{"path",default_lora},{"multiplier",1.0}}})},
                                   {"available",adapters}};
         return current(root,out,hash)?out:J(nullptr);
     }catch(...){return nullptr;}

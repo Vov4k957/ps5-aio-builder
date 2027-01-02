@@ -56,12 +56,12 @@ inline bool verified(const std::string& root,const std::string& pack,const std::
     };
     const auto binaries=j.find("sha256");
     if(field(j,"protocol")!="SD2-K1" || field(j,"web_ui")!="sd-web-v1" || field(j,"handoff")!="sd-klein-v3" ||
-       field(j,"pack_id")!=pack || field(j,"mode")!="bound" ||
-       (field(j,"profile")!="aisha-9.6-prototype-no-lora" &&
-        field(j,"profile")!="aisha-9.6-prototype-lora") ||
+       field(j,"pack_id")!=pack || field(j,"mode")!="direct" ||
+       field(j,"cache_abi")!="SD2-K1-direct-v1" ||
+       field(j,"profile")!="aisha-9.6-prototype-lora" ||
        field(j,"preset")!="aisha-v9-6-distilled-bf16-ssd-512" ||
        !j.contains("headless") || j.at("headless")!=true ||
-       !sd2::hex(field(j,"approval_sha256"),64) || !sd2::hex(field(j,"inventory_sha256"),64) ||
+       !j.contains("approval_sha256") || !j.at("approval_sha256").is_null() || !sd2::hex(field(j,"inventory_sha256"),64) ||
        binaries==j.end() || !binaries->is_object())return false;
     const auto self=field(*binaries,"klein.bin");
     return self!=field(*binaries,"eboot.bin") && read_checked(root+"/klein.bin",self,true);

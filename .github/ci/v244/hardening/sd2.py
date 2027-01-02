@@ -18,9 +18,8 @@ def headless(t):
     t=once(t,collected,collected+'''
     const bool sd2_return=!linkSettings.sd2_record.empty();
     const auto pack244=identity232::marker(sandbox_path("/app0"));
-    const bool combined244=access(sandbox_path("/app0/klein.json").c_str(),F_OK)==0;
-    if((sd2_return && !combined244) ||
-       (combined244 && (pack244.empty() || setenv("PS5LM_KLEIN_PACK",pack244.c_str(),1))))return 1;''')
+    const bool combined244=!pack244.empty() && access(sandbox_path("/app0/klein.json").c_str(),F_OK)==0;
+    if(sd2_return && !combined244)return 1;''')
     t=once(t,'    const auto choice=local_screen?take_request_file(g_files.choice):std::string{};',
            '''    if(sd2_return && !externalSD1)return 1;
     const auto choice=local_screen?take_request_file(g_files.choice):std::string{};''')
@@ -30,7 +29,7 @@ def headless(t):
     const bool announced244=local_screen &&''')
     t=once(t,'    const auto shader_dir=data_path("radv-shader-cache");',
            '''    const auto shader_dir=data_path("radv-shader-cache")+
-        (!combined244?std::string{}:"-lm-k1-"+pack244);''')
+        (!combined244?std::string{}:"-lm-direct-v1-"+pack244);''')
     t=once(t,'    if(local_screen)pad.open();','''    const bool pad_open=local_screen && !sd2_return && choice!="package";
     if(pad_open)pad.open();
     auto pad_allowed=[&]{
@@ -50,7 +49,8 @@ def headless(t):
         auto& b=sd2::bus;
         b.mount6=sandbox_path("/app0");
         b.package6=menu6::package(b.mount6,pack244,b.package,b.run,"lm",b.hash);
-        if(!b.package6.is_object())b.hold();
+        // Missing optional editor data must not lock an ordinary LM boot.
+        // return_menu6 still requires the exact mount for a live reservation.
     }
 '''+a)
     a='        const bool warn=alerts.observe(m,now);'

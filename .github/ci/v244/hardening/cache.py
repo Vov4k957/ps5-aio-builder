@@ -5,79 +5,20 @@ import persistence
 
 
 def identity(s):
-    # Receipt formats are reserved for explicit Full.
-    for old,new in (
-        ('0x5053354841534803ull','0x5053354841534804ull'),
-        ('0x5053354841534813ull','0x5053354841534814ull'),
-        ('hash,changed=0,change_ns=0;', 'hash,changed=0,change_ns=0,sample244=0;'),
-        ('sizeof(Row)==11*sizeof(U)','sizeof(Row)==12*sizeof(U)'),
-        ('a.change_ns==b.change_ns;', 'a.change_ns==b.change_ns && a.sample244==b.sample244;'),
-        ('template<class H> bool inspect(', 'template<class H> bool metadata244('),
-    ):
-        s = once(s,old,new)
-    a = 'constexpr U sealed_schema='
-    s = once(s,a,'''template<class H> bool inspect(const Part&p,Row&r,Report report=nullptr,bool after=false){
-    if(!metadata244<H>(p,r,report,after))return false;
-    std::string pages;
-    if(!weights244::pages(p.path,r.bytes,pages)){
-        if(report)report(r,after?"after":"before","sample",0);
-        return false;
-    }
-    r.sample244=digest<H>(pages.data(),pages.size());
-    return true;
-}
-'''+a)
-    a='template<class H> class Early {'
-    s=once(s,a,Path(__file__).with_name('fast68.inc').read_text()+'\n'+a)
-    s=once(s,'    U start_us=0,end_us=0,wait_us=0;', '    Launch68<H> launch;\n    U start_us=0,end_us=0,wait_us=0;')
-    s=once(s,'    std::vector<Row> old,now(parts.size());','    std::vector<Row> now(parts.size());')
-    s=once(s,'        if(!s.hashed && old.size()==now.size())s.stored=true;\n        else if(', '        if(')
-    # No miss, unreliable clock, absent seal or malformed index can reach a
-    # stream on the ordinary path. Full never consumes a disk receipt either.
-    s=once(s,'s.reason="stat";std::remove(path.c_str());','s.reason="stat";if(full)std::remove(path.c_str());')
-    start=s.index('    const bool hit=!packaged')
-    end=s.index('    t=clock_us();\n    for(size_t i=0;i<now.size();i++){\n        Row again',start)
-    if 'pair2311<H>' not in s[start:end] or 'stream<H>' not in s[start:end]:
-        raise ValueError('review legacy identity streams')
-    # One check before both modes. Ordinary already hashes id in ordinary.inc.
-    # Only Full's old aggregate needs the separate combined-title namespace.
-    pre='    combined.update(pre,sizeof pre);'
-    tail=once(s[end:],pre,pre+'''
-    if(packaged && klein68)combined.update(id.data(),id.size());''')
-    gate='''    const char *klein68=std::getenv("PS5LM_KLEIN_PACK");
-    if(packaged && klein68 && (!s.marked || id!=klein68)){
-        s.reason="package_changed";return s;
-    }
-'''
-    s=s[:start]+gate+Path(__file__).with_name('ordinary.inc').read_text()+'''    if(std::remove(path.c_str())&&errno!=ENOENT){s.reason="invalidate";return s;}
-    s.reason="full";
-    s.meta_us=clock_us()-t;t=clock_us();
-    for(size_t i=0;i<now.size();++i){
-        auto &r=now[i];
-        const int use=early?early->launch.lookup(parts[i],r,id,mode):0;
-        if(use<0){s.reason="scan_changed";return s;}
-        if(use>0){
-            ++early->launch.joined_files;early->launch.joined_bytes+=r.bytes;
-            continue;
-        }
-        if(!stream<H>(parts[i],r,overlap)){s.reason="read";return s;}
-        ++s.hashed;s.bytes+=r.bytes;
-    }
-    s.hash_us=clock_us()-t;
-'''+tail
-    return '#include <cstdlib>\n#include <random>\n#include "ps5lm-weights244.hpp"\n'+s
+    # Preserve the pinned ABI for Part/Row, stat checks and marker grammar.
+    # Do not emit the legacy receipt index, streamers or background worker.
+    head=s[s.index('#pragma once'):s.index('constexpr U sealed_schema=')]
+    members=s[s.index('inline std::string marker('):s.index('template<class H> U check(')]
+    if 'template<class H> bool inspect(' not in head or 'inline bool member(' not in members:
+        raise ValueError('review native identity helpers')
+    members=once(members,'    return std::string(id+8,32);',
+                 "    return std::string(id+8,32)==std::string(32,'0') ? std::string{} : std::string(id+8,32);")
+    return ('#include <random>\n#include "ps5lm-weights244.hpp"\n'+head+members+
+            Path(__file__).with_name('fast68.inc').read_text()+
+            Path(__file__).with_name('ordinary.inc').read_text()+'}\n')
 
 
 def package(s):
-    a = 'const auto stamp=hash("swift-main-v1:"+inventory.seal+":"+hash(name)+":"+'
-    s = once(s,a,'''std::string sampled244;
-    if(!weights244::pages(name,m.bytes,sampled244))return false;
-    if(layout.iq4()||layout.xl()){
-        std::string table_pages244;
-        if(!weights244::pages(ple,uint64_t(table.st_size),table_pages244))return false;
-        table_stamp+=":"+hash(table_pages244);
-    }
-    const auto stamp=hash("swift-main-v2:"+inventory.seal+":"+hash(sampled244)+":"+hash(name)+":"+''')
     return '''#include "../../third_party/llama.cpp/tools/server/server-disk-io.h"
 #include "../../third_party/llama.cpp/tools/server/ps5lm-identity232.hpp"
 '''+s
@@ -97,15 +38,34 @@ def server(s):
     end=s.index('        if (callback_state)',start)
     if s[start:end].count('early2312.start(')!=1:
         raise ValueError('review startup workers')
-    s=s[:start]+a+'''
+    s=s[:start]+'''
+        early2312.installation=package_info2311().id;
         if(expert244::integrated){
             if(!part2312||!count2312||std::strcmp(count2312,"2"))return false;
             std::vector<identity232::Part> active68{{params_base.model.path,1,0},{part2312,2,1}};
             if(has_draft||ltrial::trial.spine)active68.push_back({params_base.speculative.draft.mparams.path,3,0});
             if(!params_base.mmproj.path.empty())active68.push_back({params_base.mmproj.path,4,0});
-            if(!early2312.launch.prepare(active68,root2313(),disk_fast_hasher::active_mode_tag(),
-                                        mode2312&&!std::strcmp(mode2312,"Полный")))return false;
+            if(!early2312.launch.prepare(active68,root2313()))return false;
         }
+'''+s[end:]
+    # Direct has no verification mode. An inherited Full flag must never
+    # start the old foreground reader or speculative pair hasher.
+    start=s.index('        const auto *choice232=')
+    end=s.index('        const auto pkg2311=',start)
+    s=s[:start]+'        constexpr bool full232=false;\n'+s[end:]
+    start=s.index('identity232::identify(files232,hashes2313,')
+    end=s.index('            [](const identity232::Row&',start)
+    s=s[:start]+'identity232::identify(files232,h,\n'+s[end:]
+    start=s.index('            early->join();')
+    end=s.index('        const auto post2311=',start)
+    s=s[:s.rindex('        if(early)',0,start)]+s[end:]
+    start=s.index('            auto hash_file_identity =')
+    end=s.index('            };',start)
+    if 'head(65536)' not in s[start:end]:raise ValueError('review legacy file sampling')
+    s=s[:start]+'''            auto hash_file_identity = [this](const std::string &path,disk_fast_hasher &h) {
+                const auto scope=identity22();
+                h.update(&scope,sizeof scope);
+                h.update(path.data(),path.size());
 '''+s[end:]
     # Don't mistake the archive tag for an install generation. Use the
     # existing app.pkg + app.json observation even when the tag is present.
@@ -115,25 +75,24 @@ def server(s):
 ''','')
     s=once(s,'    Package2311 earlyPackage2312;','')
     s=once(s,'early && early->start_us?earlyPackage2312:package_info2311()', 'package_info2311()')
-    s=once(s,'if(!stable2311)std::remove(hashes2313);','if(full232&&!stable2311)std::remove(hashes2313);')
-    s=once(s,'if(ok)observe_package2311(pkg2311,h.checksum());','''if(ok && full232)observe_package2311(pkg2311,h.checksum());
+    s=once(s,'if(!stable2311)std::remove(hashes2313);','')
+    s=once(s,'const bool stable2311=pkg2311.id==post2311.id &&',
+           'const bool stable2311=early && early->installation==pkg2311.id && pkg2311.id==post2311.id &&')
+    # No persistent digest index or misleading same_weights diagnostics.
+    s=s[:s.index('    static void observe_package2311(')]+s[s.index('    static std::string root2313()'):]
+
+    s=once(s,'if(ok)observe_package2311(pkg2311,h.checksum());','''
         if(ok && !full232){
             const bool portable=pkg2311.id && result232.marked && result232.trusted;
             const uint64_t generation=portable?pkg2311.id:identity232::local_generation();
             const uint64_t scope[]={uint64_t(portable),generation};
             h.update(scope,sizeof scope);
-            ps5lm13::log("ordinary68 identity=package_sample full_digest=0 kv_cross_boot=%d",int(portable));
+            ps5lm13::log("ordinary68 identity=direct_metadata full_digest=0 kv_cross_boot=%d",int(portable));
         }''')
     a='        identity22(&early2312);'
     s=once(s,'        llama_init = common_init_from_params(params_base);',
            '        const auto load68=ps5lm13::us();\n        llama_init = common_init_from_params(params_base);')
     s=once(s,a,'''        ps5lm13::log("fast68 load_setup_us=%llu", (unsigned long long)(ps5lm13::us()-load68));
-'''+a)
-    a='        const int draft232=ctx_dft ?'
-    s=once(s,a,'''        if(early)ps5lm13::log("fast68 pre_us=%llu pre_bytes=%llu fused=%llu fused_bytes=%llu extra_bytes=%llu",
-            (unsigned long long)early->launch.pre_us,(unsigned long long)early->launch.pre_bytes,
-            (unsigned long long)early->launch.joined_files,(unsigned long long)early->launch.joined_bytes,
-            (unsigned long long)result232.bytes);
 '''+a)
     s = once(s,'params_base.cache_disk_dir, params_base.cache_disk_mib, &fp);',
              '''params_base.cache_disk_dir, params_base.cache_disk_mib, &fp, params_base.lora_adapters,

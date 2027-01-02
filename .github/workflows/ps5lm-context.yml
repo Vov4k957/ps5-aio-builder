@@ -1,13 +1,13 @@
 name: PS5 LM United
-run-name: United LM + Klein v${{ github.run_number }}
+run-name: Direct LM + Klein v${{ github.run_number }}
 on:
   push:
-    branches: ['ci/ps5lm-united-f5aa7520']
+    branches: ['ci/ps5lm-direct-46209a33']
 permissions:
   contents: read
 jobs:
   ps5-title:
-    name: PS5 LM v${{ github.run_number }} (LM + Klein, manual layout)
+    name: PS5 LM v${{ github.run_number }} (LM + Klein, Direct)
     if: >-
       github.repository == 'Vov4k957/ps5-aio-builder' &&
       github.repository_id == '1439485465' &&
@@ -19,8 +19,8 @@ jobs:
       github.event.forced == false &&
       github.event.before == '0000000000000000000000000000000000000000' &&
       github.event.after == github.sha &&
-      github.ref == 'refs/heads/ci/ps5lm-united-f5aa7520' &&
-      github.run_number == '70' && github.run_attempt == '1'
+      github.ref == 'refs/heads/ci/ps5lm-direct-46209a33' &&
+      github.run_number == '71' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 270
     defaults:
@@ -846,7 +846,7 @@ jobs:
         shell: bash ../.github/ci/fast/exec.sh {0} native
         run: |
           bash "$GITHUB_WORKSPACE/.github/ci/fast/native.sh" title > "$RUNNER_TEMP/united-lm-build.log" 2>&1
-      - name: Verify two SELF files and create one empty manual layout
+      - name: Verify both SELF files and prepare Direct for Dump Forge
         shell: bash
         env:
           PS5LM_BUILD_NUMBER: ${{ github.run_number }}
@@ -875,7 +875,7 @@ jobs:
                       raise SystemExit("Empty Link interface entry: " + key)
           PY
           sha256sum PS5LM-Link-interface.zip
-      - name: Upload checked United application layout only
+      - name: Upload checked Direct archive without weights
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           retention-days: 1

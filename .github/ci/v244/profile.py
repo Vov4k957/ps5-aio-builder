@@ -96,7 +96,7 @@ static Json tap244(const std::string &weights,bool enabled){
 static Json inventory244(){
     Json list=Json::array();
     for(const auto &m:ltrial::modules)list.push_back({
-        {"id",m.id},{"id_source",m.pack_id?"package":"sample"},{"full_read",!m.verified_sha.empty()},{"kind",m.draft?"draft":"lora"},{"label",m.label},
+        {"id",m.id},{"id_source","metadata"},{"full_read",false},{"kind",m.draft?"draft":"lora"},{"label",m.label},
         {"file",m.path.substr(m.path.find_last_of('/')+1)},{"bytes",m.bytes},
         {"tap",m.tap},{"tap_origin",m.origin},{"causal",m.causal},
         {"pairs",m.pairs},{"split",m.split},{"blocked",m.reason}});

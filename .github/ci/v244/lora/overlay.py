@@ -66,7 +66,7 @@ def app(s):
     bool menu_hint244=false;
     profile11::menu_hint244(data_root(),menu_hint244);
     const bool announced244=local_screen && !screen_final::menu_only(choice,menu_hint244) &&
-        notify("PS5LM · Загрузка модели. Проверяем файлы…","loading");
+        notify("PS5LM · Загрузка модели…","loading");
     ltrial::inventory.begin(sandbox_path("/app0/models"));
 '''+start+'''
     if(ltrial::inventory.failed){
@@ -100,7 +100,6 @@ def app(s):
     const auto scanned68=ltrial::inventory.scan_bytes;
     if(!menu2313 && local_screen && !ltrial::bind(profile.active244,profile.active.at("--spec-type")=="draft-dflash2",
                      data_root(),linkSettings.active()?linkSettings.owner+"-"+linkSettings.run:std::string{},
-                     profile.active.at("PS5LM_FILE_CHECK")=="Полный",
                      [](unsigned part,const char *stage,int err){
                          ps5lm13::log("dir244 part=%u stage=%s errno=%d",part,stage,err);
                      })){

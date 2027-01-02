@@ -178,7 +178,7 @@ def apply_app(root):
        link_settings::sd1::absent(g_files.text_only)){
         linkSettings.sd.package=link_settings::digest({
             {"title",title},{"version","@VERSION@"},{"seal",ltrial::inventory.seal},
-            {"packed",expert244::main244.source_hash},{"catalog",ltrial::catalog},
+            {"direct",ltrial::inventory.main_stamp},{"catalog",ltrial::catalog},
             {"projector",ltrial::hash(sdModel.mmproj)},{"bytes",std::to_string(sdModel.mmproj_bytes)}});
     }'''.replace('@VERSION@',version))
     a='    mkdir(data_root().c_str(), 0777);'

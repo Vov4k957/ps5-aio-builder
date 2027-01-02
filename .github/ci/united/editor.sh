@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 base=a5c63da73b6171125435df3ba15d92b6390691c6
-tree=3ac887b408ab82337c461bb492daa1fd1db96240
+tree=62790b0f2688a747545e77082e11c90d544ca8fd
 
 overlay() {
     test "$(git rev-parse HEAD)" = "$base"

@@ -16,7 +16,7 @@ namespace ltrial {
 // Only the app's read-only package scanner supplies paths. Neither a saved
 // profile nor a request can supply one. Freeze the inventory before startup.
 struct Module {
-    std::string id,path,label,reason,sample,verified_sha;
+    std::string id,path,label,reason,metadata;
     bool pack_id=false;
     // Draft source selection is independent of speculative depth and masking.
     std::string tap,origin,causal;
@@ -118,7 +118,7 @@ struct Trial {
     bool persistent_agent=false,warm_prefix=false,slot_stream_eligible=false;
     bool saved_dflash=false;
     // Legacy graph selector. A package ID is not evidence of a Full read.
-    std::string draft_sha,tap_mode,origin,causal;
+    std::string draft_id,draft_sha,tap_mode,origin,causal;
     int pairs=0;
     std::string root,id;
     std::vector<std::pair<std::string,float>> adapters;
@@ -131,7 +131,7 @@ struct Trial {
             if(!n||(m.draft&&!enabled))continue;
             id+=":"+m.id+"="+std::to_string(n);
             if(m.draft){
-                spine=m.spine;draft_sha=m.pack_id?m.id:"sample:"+m.id;tap_mode=mode(n);origin=m.origin;causal=m.causal;
+                spine=m.spine;draft_id=m.id;draft_sha=m.pack_id?m.id:"metadata:"+m.id;tap_mode=mode(n);origin=m.origin;causal=m.causal;
                 mean=n==3||(n==1&&m.tap=="hc_mean");
                 test=!m.control||n!=1||mean;
                 id+=":tap="+std::string(source(m,n))+":causal="+causal;

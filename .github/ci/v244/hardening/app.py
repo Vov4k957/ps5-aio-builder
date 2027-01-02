@@ -91,6 +91,15 @@ def install(app):
                "profile11.hpp":sampling244.menu, "dashboard.cpp":sampling244.dashboard,
                "groups.inc":sampling244.groups}
     changed = {f:op((app/f).read_text()) for f,op in sources.items()}
+    # Keep the 70 serialized settings and their signature. The obsolete
+    # verification selector must not suggest that Full is running in Direct.
+    rows=once(changed['groups.inc'],
+        '    option2(0,"PS5LM_FILE_CHECK","Быстрый — по метке PKG. Полный — читать все веса при запуске."),\n','')
+    rows=once(rows,'Экран, проверка файлов и загрузка модели','Экран и загрузка модели')
+    changed['groups.inc']=once(rows,'nCatalog2==(profile11::count-1)+5+nGroups2',
+                                   'nCatalog2==(profile11::count-2)+5+nGroups2')
+    changed['dashboard.cpp']=once(changed['dashboard.cpp'],
+        'case 0:summary=v("PS5LM_FILE_CHECK");break;', 'case 0:summary="Direct";break;')
     # The bulk backend shares the vendor ABI, constants and scalar transform.
     vendor = app.parents[1]/'third_party/llama.cpp/vendor/hash'
     for name,pin in (

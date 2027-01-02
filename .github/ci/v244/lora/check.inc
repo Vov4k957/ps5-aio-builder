@@ -15,7 +15,6 @@ namespace startup244 {
     const char *backend();
 }
 namespace ltrial {
-using Scan68=identity232::Capture68<disk_fast_hasher>;
 #include "weights.inc"
 inline std::string finish(sha256_t &h){
     unsigned char out[32];sha256_final(&h,out);
@@ -30,97 +29,26 @@ inline std::string hash(const std::string &value){
 }
 struct Inventory {
     std::string seal;
-    bool full_scan=false;
     unsigned long long scan_bytes=0, read_us=0, hash_us=0;
     unsigned reused=0, hashed=0;
-    static unsigned long long now_us(){
-        using namespace std::chrono;
-        return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
-    }
-    // A read-only packing declaration, never a verification receipt. Ordinary
-    // startup has no dependency on /data indices, even after a failed Full.
-    std::map<std::string,std::string> declared;
-    std::string main_sample;
+    std::string main_stamp;
+    uint64_t main_bytes=0,ple_bytes=0;
+    bool failed=false;
     void begin(const std::string &dir){
         const auto package=dir.substr(0,dir.find_last_of('/'));
         seal=identity232::marker(package);
         identity232::Launch68<disk_fast_hasher>::reset(package,seal);
-        if(seal.empty())return;
-        const auto path=package+"/ps5lm-modules.v1";
-        struct stat st{};
-        if(::stat(path.c_str(),&st)){
-            if(errno!=ENOENT)failed=true;
-            return;
-        }
-        constexpr size_t row=130;
-        if(!S_ISREG(st.st_mode)||st.st_size<33||uint64_t(st.st_size)>33+row*max_modules||
-           (st.st_size-33)%row){failed=true;return;}
-        std::ifstream in(path,std::ios::binary);
-        std::string key,value;
-        if(!std::getline(in,key)||key!=seal){failed=true;return;}
-        std::set<std::string> ids;
-        for(size_t i=0;i<(uint64_t(st.st_size)-33)/row;++i){
-            if(!std::getline(in,key)||!std::getline(in,value)||in.eof()||
-               key.size()!=64||key.find_first_not_of(hex)!=std::string::npos||
-               value.size()!=64||value.find_first_not_of(hex)!=std::string::npos||
-               !declared.emplace(key,value).second||!ids.insert(value).second){
-                failed=true;return;
-            }
-        }
-        if(in.peek()!=EOF||in.bad())failed=true;
-    }
-    uint64_t main_bytes=0,ple_bytes=0;
-    bool failed=false;
-    std::string fingerprint(const std::string &path,const struct stat &st,unsigned role,bool full,
-                            std::string *sample=nullptr){
-        std::unique_ptr<std::FILE,decltype(&std::fclose)> f(std::fopen(path.c_str(),"rb"),std::fclose);
-        if(!f)return {};
-        // Same bounded sample for every valid module on every boot.
-        std::string samples;
-        const size_t n=std::min<uint64_t>(65536,st.st_size);
-        samples.resize(n*2);
-        if(std::fread(samples.data(),1,n,f.get())!=n||std::fseek(f.get(),-long(n),SEEK_END)||
-           std::fread(samples.data()+n,1,n,f.get())!=n||std::fseek(f.get(),0,SEEK_SET))return {};
-        std::string sampled244;
-        if(!weights244::pages(path,uint64_t(st.st_size),sampled244))return {};
-        samples.append(sampled244);
-        const auto key=hash("module-sample-v1:"+std::to_string(st.st_size)+":"+hash(samples));
-        if(sample)*sample=key;
-        if(!full)return key;
-        Scan68 disk;
-        if(role&&!disk.begin(f.get(),path,role,st.st_size,sampled244))return {};
-        sha256_t h;sha256_init(&h);
-        std::vector<unsigned char> block(1<<20);
-        uint64_t left=st.st_size;
-        while(left){
-            const size_t want=std::min<uint64_t>(left,block.size());
-            const auto start=now_us();
-            if(std::fread(block.data(),1,want,f.get())!=want)return {};
-            const auto loaded=now_us();
-            startup244::update(&h,block.data(),want);
-            if(role)disk.add(block.data(),want);
-            hash_us+=now_us()-loaded;
-            read_us+=loaded-start;
-            scan_bytes+=want;
-            left-=want;
-        }
-        if(std::fgetc(f.get())!=EOF||std::ferror(f.get())||
-           (role&&!disk.finish(f.get()))||std::fclose(f.release()))return {};
-        ++hashed;
-        return finish(h);
     }
     void add(const std::string &path,const ps5lm::ModelInfo &info,bool draft){
         struct stat st{};
         if(::stat(path.c_str(),&st)||!S_ISREG(st.st_mode)||st.st_size<24)return;
         Module m;
         m.path=path;m.bytes=st.st_size;m.draft=draft;
-        m.sample=fingerprint(path,st,draft?3:0,false);
-        if(m.sample.empty()){failed=true;return;}
-        const auto it=declared.find(m.sample);
-        m.pack_id=it!=declared.end();
-        // Unknown modules get a distinct ID, never a synthetic digest pin.
-        m.id=m.pack_id?it->second:hash("module-id-v1:"+m.sample+":"+hash(path.substr(path.find_last_of('/')+1)));
-        // Do not collapse two files on a matching sample.
+        // The menu key is a selector, never a digest of the weights. Use
+        // stable logical names across installs; isolate actual KV separately.
+        m.metadata=hash(weights244::stamp(path,st));
+        m.id=hash(std::string(draft?"direct-draft:":"direct-lora:")+
+                  std::to_string(m.bytes)+":"+info.arch+":"+path.substr(path.find_last_of('/')+1));
         for(const auto &other:modules)if(other.id==m.id){failed=true;return;}
         if(modules.size()>=max_modules){overflow=true;return;}
         std::unique_ptr<gguf_context,decltype(&gguf_free)> header(
@@ -277,32 +205,24 @@ inline bool module_dir244(const std::string &path, bool fresh, unsigned part, Di
     report(part,"no_safe_reopen",0);return false;
 #endif
 }
-inline bool bind(const std::string &s,bool on,const std::string &base,const std::string &session,bool full,DirLog244 report){
+inline bool bind(const std::string &s,bool on,const std::string &base,const std::string &session,DirLog244 report){
     if(!valid(s))return false;
-    inventory.full_scan=full;
-    // Re-check the active adapter sample before loading it. Never request
-    // the complete stream here unless the resolved profile explicitly did.
+    // Recheck selected rows against the stat observed at catalogue creation.
     for(size_t i=0;i<modules.size();++i){
-        auto &m=modules[i];
-        if(!full&&(m.draft||!get(s,i)))continue;
+        const auto &m=modules[i];
+        if(!get(s,i)||(m.draft&&!on))continue;
         struct stat st{};
-        std::string sample;
-        if(::stat(m.path.c_str(),&st)||!S_ISREG(st.st_mode)||uint64_t(st.st_size)!=m.bytes)return false;
-        const auto digest=inventory.fingerprint(m.path,st,m.draft?3:0,full,&sample);
-        if(digest.empty()||sample!=m.sample)return false;
-        if(full){
-            if(m.pack_id&&digest!=m.id)return false;
-            m.verified_sha=digest;
-        }
+        if(::stat(m.path.c_str(),&st)||!S_ISREG(st.st_mode)||uint64_t(st.st_size)!=m.bytes||
+           hash(weights244::stamp(m.path,st))!=m.metadata)return false;
     }
     selected=s;
     if(!trial.select(s,on))return false;
-    // Structural identity and the selected sample set supplement the
+    // Structural identity and the selected module metadata supplement the
     // profile key, even if somebody repacks under the same module ID.
     if(expert244::integrated||trial.test){
-        trial.id+=":start-v1:"+inventory.seal+":"+inventory.main_sample;
+        trial.id+=":direct-v1:"+inventory.seal+":"+inventory.main_stamp;
         for(size_t i=0;i<modules.size();++i)if(get(s,i)&&(!modules[i].draft||on))
-            trial.id+=":"+modules[i].sample+":"+modules[i].verified_sha;
+            trial.id+=":"+modules[i].metadata;
     }
     trial.slot_stream_eligible=trial.persistent_agent=trial.warm_prefix=false;
     trial.saved_dflash=session.empty() && on && s[0]=='0' && !trial.separate &&

@@ -1,7 +1,7 @@
 """Stage an isolated PS5LM title. The CLI only creates a weight-free layout.
 
 No signing, deployment or PKG production. Use a fresh destination. Supply only
-the headless Klein build. Binding components requires an independent pinned manifest.
+the headless Klein build. The descriptor declares expected names, types and sizes only.
 """
 import hashlib
 import os
@@ -28,7 +28,7 @@ INVENTORY = 'ps5sd-inventory.json'
 EMPTY = ('models/diffusion_models','models/text_encoders','models/vae',
          'models/embeddings','models/upscalers','loras','loras/sd')
 # Snapshot 2026-12-31, fit and verified receipts. Names and byte counts
-# are NOT fingerprints. A bound title also requires separately approved SHA-256s.
+# are NOT fingerprints. Direct never accepts digests for weights.
 KLEIN = {
     'diffusion-model':('models/diffusion_models/aisha_nsfw_beta_v9_6_distilled_bf16.safetensors',18157185168,'BF16'),
     'llm':('models/text_encoders/Qwen_Qwen3-8B-Q8_0.gguf',8709518880,'Q8_0'),
@@ -172,9 +172,15 @@ def web_files(sd):
         raw=f.read_bytes()
         if source.endswith('openapi.json'):raw=web_schema(raw)
         if source.endswith('icon0.png'):require(raw.startswith(b'\x89PNG\r\n\x1a\n'),'SD icon')
+        if source.endswith('PKG-LIBRARY.md'):
+            # The standalone directions require a PC and are inapplicable to this title.
+            raw=Path(__file__).with_name('README-RU.txt').read_bytes()
+        if source.endswith(('MODELS.md','KLEIN-PERF.md')):
+            raw=(b'# PS5 LM Direct\n\nSee PKG-LIBRARY.md for Dump Forge. No standalone downloads, '
+                 b'model hashes or PC inventory are used here.\n\n## Standalone reference\n\n'+raw)
         if source.endswith('API.md'):
             raw=(b'# PS5LM WEB\n\nOnly signed WEB sessions serve this editor. Use the operator key, '
-                 b'not the standalone credentials. The local OpenAPI lists enabled routes. '
+                 b'not the standalone credentials. The local OpenAPI lists enabled routes. Model hash lookup is disabled. '
                  b'Use Return to LM after jobs, saves and downloads finish.\n\n## Standalone reference\n\n'+raw)
         resources[dest]=raw
     return resources
@@ -244,7 +250,12 @@ def layout_tree(root, *, exact):
 
 
 MODULES='ps5lm-modules.v1'
-VERSION='01.021.000'
+def release_version(name):
+    m=re.fullmatch(r'PS5 LM v([1-9][0-9]{1,3})(?:[.]r([1-9][0-9]{0,3}))?',name)
+    require(m and 61<=int(m[1])<=1048 and (not m[2] or 2<=int(m[2])<=1000),'unexpected release')
+    return f'01.{int(m[1])-49:03d}.{int(m[2] or 1)-1:03d}'
+
+
 # The release template is offline. Pin only the public editor defaults.
 def editor_policy():
     return dict(sdPreset='aisha-v9-6-distilled-bf16-ssd-512',
@@ -255,11 +266,14 @@ def no_stale_modules(title):
     require(not any(p.name.casefold()==MODULES for p in title.iterdir()),'stale module declaration')
 
 
-def inventory(title,stamp,rows):
+def inventory(title,stamp):
     files={rel:dict(bytes=(title/rel).stat().st_size,sha256=digest(title/rel))
            for rel in (*BINS,PARAM.as_posix(),*check_profile(title,stamp['webm']))}
-    files.update(rows)
-    return dict(schema=1,pack_id=stamp['pack_id'],profile=PROFILE,mode=stamp['mode'],files=files)
+    for role,(path,size,kind) in KLEIN.items():
+        files[path]=dict(role=role,bytes=size,stored_type=kind,sha256=None)
+    files['loras/'+SD_LORA_DEFAULT]=dict(role='sd-lora',bytes=SD_LORA_DEFAULT_BYTES,
+        stored_type='SAFETENSORS',family=SD_LORA_FAMILY,sha256=None)
+    return dict(schema=2,pack_id=stamp['pack_id'],profile=PROFILE,mode='direct',files=files)
 
 
 def inspect_source(folder):
@@ -284,7 +298,7 @@ def stage(lm, sd, destination):
     p, s = inspect_source(lm), inspect_source(sd)
     layout_tree(lm,exact=False)
     no_stale_modules(lm)
-    require(p['contentVersion']==VERSION,'review integrated version')
+    require(p['contentVersion']==release_version(p['localizedParameters']['en-US']['titleName']),'review integrated version')
     require(p['titleId']==TITLE and p.get('contentId')==CONTENT and s['titleId']=='PPSA99576', 'unexpected source titles')
     require(not (lm/'klein.bin').exists() and not (lm/'klein.json').exists(), 'duplicate editor')
     require(digest(lm/RUNTIME)==digest(sd/RUNTIME), 'different libc.prx, check SDK compatibility')
@@ -342,16 +356,16 @@ def stage(lm, sd, destination):
         (title/sub).mkdir(parents=True,exist_ok=True)
     layout_tree(title,exact=True)
     stamp={'protocol':'SD2-K1','headless':True,'web_ui':'sd-web-v1','preset':PRESET,'profile':PROFILE,'webm':webm,'handoff':HANDOFF,
-           'mode':'layout','approval_sha256':None,
+           'mode':'direct','approval_sha256':None,
            'sha256':{f:digest(title/f) for f in BINS}}
     # Both RADV/GGML implementations are linked into the respective SELF.
     # Each new assembly gets a fresh cache identity even with identical executables.
-    stamp.update(cache_abi='SD2-K1-v1',radv_sha256=driver,settings_sha256=pins['sdSettings'])
+    stamp.update(cache_abi='SD2-K1-direct-v1',radv_sha256=driver,settings_sha256=pins['sdSettings'])
     identity=hashlib.sha256(secrets.token_bytes(32)+json.dumps(stamp,sort_keys=True).encode()).hexdigest()[:32]
     stamp['pack_id']=identity
     with (title/'ps5lm-pack.id').open('xb') as out:
         out.write(b'PS5LM13\n'+identity.encode('ascii')+b'\n')
-    put_json(title/INVENTORY,inventory(title,stamp,{}))
+    put_json(title/INVENTORY,inventory(title,stamp))
     stamp['inventory_sha256']=digest(title/INVENTORY)
     put_json(title/'klein.json',stamp)
     return title,dict(klein=stamp,version=p['contentVersion'],title=p['localizedParameters']['en-US']['titleName'])

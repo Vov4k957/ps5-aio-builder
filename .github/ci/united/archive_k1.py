@@ -26,7 +26,7 @@ def validate(root,variant,binding):
     require(root.name==TITLE==lm_archive.TITLE and CONTENT==lm_archive.CONTENT,'title')
     stage.layout_tree(root,exact=True)
     stage.no_stale_modules(root)
-    require(variant=='v70','unexpected release')
+    expected_version=stage.release_version(lm_archive.release_title(variant))
     entries={}
     for f in sorted(root.rglob('*')):
         plain(f)
@@ -44,7 +44,7 @@ def validate(root,variant,binding):
     p=document((root/PARAM).read_bytes())
     require(p['titleId']==TITLE and p['contentId']==CONTENT and
             p['localizedParameters']['en-US']['titleName']==lm_archive.release_title(variant) and
-            p['masterVersion']=='01.00' and re.fullmatch(r'01\.\d{3}\.\d{3}',p['contentVersion']),'release identity')
+            p['masterVersion']=='01.00' and p['contentVersion']==expected_version and re.fullmatch(r'01\.\d{3}\.\d{3}',p['contentVersion']),'release identity')
     if 'PS5LM_BUILD_NUMBER' in os.environ:
         version=f"01.{11+int(os.environ['PS5LM_BUILD_NUMBER'])-60:03d}.{int(os.environ['PS5LM_BUILD_ATTEMPT'])-1:03d}"
         require(version==p['contentVersion'],'release version')
@@ -52,16 +52,16 @@ def validate(root,variant,binding):
     stamp=document((root/'klein.json').read_bytes())
     require(binding==dict(klein=stamp,version=p['contentVersion'],title=lm_archive.release_title(variant)),
             'desktop binding')
-    require(stamp['handoff']==stage.HANDOFF and stamp['protocol']=='SD2-K1' and stamp['profile']==PROFILE and stamp['preset']==stage.PRESET and
-            stamp.get('web_ui')=='sd-web-v1' and stamp['headless'] is True and stamp['mode']=='layout' and stamp['approval_sha256'] is None and
-            stamp['cache_abi']=='SD2-K1-v1' and re.fullmatch('[a-f0-9]{64}',stamp['radv_sha256']) and
+    require(len(stamp)==15 and stamp['handoff']==stage.HANDOFF and stamp['protocol']=='SD2-K1' and stamp['profile']==PROFILE and stamp['preset']==stage.PRESET and
+            stamp.get('web_ui')=='sd-web-v1' and stamp['headless'] is True and stamp['mode']=='direct' and stamp['approval_sha256'] is None and
+            stamp['cache_abi']=='SD2-K1-direct-v1' and re.fullmatch('[a-f0-9]{64}',stamp['radv_sha256']) and
             re.fullmatch('[a-f0-9]{64}',stamp['settings_sha256']),'editor policy')
     require(stamp['sha256']=={f:digest(root/f) for f in BINS} and
             stamp['sha256']['eboot.bin']!=stamp['sha256']['klein.bin'],'executable digest')
     require(re.fullmatch('[a-f0-9]{32}',stamp['pack_id']) and stamp['pack_id']!='0'*32 and
             (root/'ps5lm-pack.id').read_bytes()==('PS5LM13\n'+stamp['pack_id']+'\n').encode(),'package marker')
     require(stamp['inventory_sha256']==digest(root/INVENTORY) and
-            document((root/INVENTORY).read_bytes())==stage.inventory(root,stamp,{}),'inventory')
+            document((root/INVENTORY).read_bytes())==stage.inventory(root,stamp),'inventory')
     entries[lm_archive.README.name]=lm_archive.README
     exact=set(stage.editor_files()) | set(stage.WEB_FILES) | {
         'licenses/klein/'+n for n in stage.LICENSES+stage.VIDEO_LICENSES}

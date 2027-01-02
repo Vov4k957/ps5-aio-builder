@@ -18,7 +18,7 @@ def context(t):
     t = once(t,a,a+'''
                 if(sd2::bus.enabled){
                     sd2::Bus::Guard lock(sd2::bus.mu);
-                    sd2::bus.tap6={{"id",d.draft_sha},{"mode",d.tap_mode},{"source",d.mean?"hc_mean":"attn_mix"},
+                    sd2::bus.tap6={{"id",d.draft_id},{"mode",d.tap_mode},{"source",d.mean?"hc_mean":"attn_mix"},
                         {"origin",d.origin},{"causal",d.causal},{"mix_mask",unsigned(mix)},{"mean_mask",unsigned(mean)}};
                 }''')
     a = '                task.session15=ps5lm15::session_key(req.headers);'

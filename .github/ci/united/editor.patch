@@ -1118,10 +1118,18 @@ index 0ad157517e95f805d7496c1f5c5442311df9b7b5..2cc5fa0abbb89af4e022310b08840bc1
  // Connects ftp (not connected yet) to 2121, else 2122. The first time 2121
  // answers, one byte is written to kFtpCheckFile through it; when that fails
 diff --git a/ps5/app/klein_condition.cpp b/ps5/app/klein_condition.cpp
-index 72db064c41826e983677078b35632935b2d4403e..4af20d606e606473a20aee0f8952559574410db4 100644
+index 72db064c41826e983677078b35632935b2d4403e..1742144ec438999b3b003cb1749164c0debc7d3e 100644
 --- a/ps5/app/klein_condition.cpp
 +++ b/ps5/app/klein_condition.cpp
-@@ -8,6 +8,7 @@
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #include "klein_condition.hpp"
+ #include "klein_package.hpp"
++#include "klein_visit.hpp"
+ #include "models.hpp"
+ #include "mem_fit.hpp"
+ #include "net_family.hpp"
+@@ -8,6 +9,7 @@
  
  #include <algorithm>
  #include <cstdio>
@@ -1129,7 +1137,7 @@ index 72db064c41826e983677078b35632935b2d4403e..4af20d606e606473a20aee0f89525595
  #include <memory>
  #include <mutex>
  #include <sys/stat.h>
-@@ -15,8 +16,8 @@
+@@ -15,8 +17,8 @@
  
  namespace ps5sd::klein {
  namespace {
@@ -1140,7 +1148,7 @@ index 72db064c41826e983677078b35632935b2d4403e..4af20d606e606473a20aee0f89525595
  constexpr uint64_t max_floats = (64u << 20) / sizeof(float);
  std::mutex mutex;
  bool ready = false;
-@@ -90,7 +91,10 @@ void configure(const std::vector<std::string>& args, const std::vector<std::stri
+@@ -90,7 +92,10 @@ void configure(const std::vector<std::string>& args, const std::vector<std::stri
          Inventory sealed;
          const auto title = pkg::root().parent_path();
          if (title.empty() || !sealed.read(title / "ps5sd-inventory.json") ||
@@ -1152,12 +1160,36 @@ index 72db064c41826e983677078b35632935b2d4403e..4af20d606e606473a20aee0f89525595
          const auto components = weight_files(args);
          for (const auto& file : components) {
              if (!sealed.covers(title, std::filesystem::u8path(file.second))) return;
-@@ -125,7 +129,8 @@ void configure(const std::vector<std::string>& args, const std::vector<std::stri
+@@ -108,24 +113,22 @@ void configure(const std::vector<std::string>& args, const std::vector<std::stri
+             }
+             Key fingerprint{};
+             if (comparison.finish(fingerprint)) {
+-                const auto weights = model_weights(args);
+-                const auto denoiser = weights.file.empty() ? "" : net_precision(weights.file);
+-                std::string encoder;
+-                for (const auto& file : components) {
+-                    if (file.first == "llm") encoder = net_precision(file.second);
+-                }
+-                const bool primary = primary_components(components);
++                // Report the declared profile only. Do not reopen model files for telemetry.
++                const bool primary = direct_components(sealed,title,components);
+                 auto& current = perf::state();
+                 std::lock_guard<std::mutex> hold(current.stamp_mutex);
+                 std::copy(fingerprint.begin(), fingerprint.end(), current.stamp.package);
+                 current.stamp.klein_9b_components = primary;
+-                std::snprintf(current.stamp.denoiser, sizeof(current.stamp.denoiser), "%s", denoiser.c_str());
+-                std::snprintf(current.stamp.encoder, sizeof(current.stamp.encoder), "%s", encoder.c_str());
++                std::snprintf(current.stamp.denoiser, sizeof(current.stamp.denoiser), "%s", primary ? "declared BF16" : "");
++                std::snprintf(current.stamp.encoder, sizeof(current.stamp.encoder), "%s", primary ? "declared Q8_0" : "");
+             }
          }
-         if (!persist) return;
+-        if (!persist) return;
++        if (!persist || klein_visit::token.empty()) return;
          Hash hash;
 -        hash.text("ps5sd/klein/crossattn/1");
-+        hash.text("ps5lm/klein/crossattn/SD2-K1-v1");
++        // A second Dump Forge package may reuse the same marker and sizes.
++        hash.text("ps5lm/klein/crossattn/SD2-K1-direct-v1");
++        hash.text(klein_visit::token);
 +        hash.text(scope_id);
          hash.text(manifest);
          const auto count = args.size();
@@ -1276,21 +1308,25 @@ index 0000000000000000000000000000000000000000..f4dd0878b7ffdd54e226d5d54d3ff7aa
 +std::string resolve(const std::string& relative);
 +}  // namespace ps5sd::klein_lora
 diff --git a/ps5/app/klein_package.hpp b/ps5/app/klein_package.hpp
-index b19e74e992bf5f177c635588ce89db9e4ecefa9f..3ebadd43f6ac9ea7cbd33f04f41f347cc05c1e2c 100644
+index b19e74e992bf5f177c635588ce89db9e4ecefa9f..82b68e35d1ce0541ef5a80fede70b8d4c5f190e3 100644
 --- a/ps5/app/klein_package.hpp
 +++ b/ps5/app/klein_package.hpp
-@@ -2,6 +2,7 @@
+@@ -2,7 +2,9 @@
  #pragma once
  #include "models.hpp"
  #include "package_files.hpp"
 +#include "klein_lora_api.hpp"
  #include "json.hpp"
++#include "menu6.hpp"
  #include <algorithm>
  
-@@ -18,6 +19,52 @@ inline std::string inventory_path(const std::filesystem::path & path) {
+ #include <filesystem>
+@@ -18,8 +20,51 @@ inline std::string inventory_path(const std::filesystem::path & path) {
      return {utf8.begin(), utf8.end()};
  }
  
+-// Hashing the complete weights belongs to the PC. The mounted title is
+-// immutable. Keep its exact inventory bytes for the conditioning cache key.
 +// The package descriptor is read only from app0. Its ID is also used by LM
 +// for module/KV admission and changes on every combined assembly.
 +inline std::string package_scope(const std::filesystem::path& title,const std::string& driver,
@@ -1305,7 +1341,7 @@ index b19e74e992bf5f177c635588ce89db9e4ecefa9f..3ebadd43f6ac9ea7cbd33f04f41f347c
 +        std::ifstream in(path,std::ios::binary);
 +        if(!in.read(raw.data(),size))return {};
 +        const auto j=nlohmann::json::parse(raw,nullptr,false);
-+        if(!j.is_object() || j.at("protocol")!="SD2-K1" || j.at("cache_abi")!="SD2-K1-v1" ||
++        if(!j.is_object() || j.at("protocol")!="SD2-K1" || j.at("cache_abi")!="SD2-K1-direct-v1" ||
 +           j.at("radv_sha256")!=driver || j.at("headless")!=true ||
 +           j.at("preset")!="aisha-v9-6-distilled-bf16-ssd-512")return {};
 +        const auto policy=j.at("settings_sha256").get<std::string>();
@@ -1323,42 +1359,63 @@ index b19e74e992bf5f177c635588ce89db9e4ecefa9f..3ebadd43f6ac9ea7cbd33f04f41f347c
 +        if(!mark.read(marker.data(),marker.size()) || mark.peek()!=EOF ||
 +           marker!="PS5LM13\n"+id+"\n")return {};
 +        const auto selected_profile=j.at("profile").get<std::string>();
-+        if(j.at("web_ui")!="sd-web-v1" || j.at("handoff")!="sd-klein-v3" || !klein_lora::profile(selected_profile))return {};
++        if(j.at("web_ui")!="sd-web-v1" || j.at("handoff")!="sd-klein-v3" || selected_profile!=klein_lora::profile_on)return {};
 +        const auto inv=j.at("inventory_sha256").get<std::string>();
 +        if(inv.size()!=64 || inv.find_first_not_of("0123456789abcdef")!=std::string::npos)return {};
-+        if(j.at("mode")=="bound"){
-+            const auto pin=j.at("approval_sha256").get<std::string>();
-+            if(pin.size()!=64 || pin.find_first_not_of("0123456789abcdef")!=std::string::npos)return {};
-+            inventory_digest=inv;
-+        }else if(j.at("mode")!="layout" || !j.at("approval_sha256").is_null())return {};
++        if(j.size()!=15 || j.at("mode")!="direct" || !j.at("approval_sha256").is_null())return {};
++        inventory_digest=inv;
 +        settings=policy;
 +        if(profile)*profile=selected_profile;
 +        return id;
 +    } catch(...) { return {}; }
 +}
 +
- // Hashing the complete weights belongs to the PC. The mounted title is
- // immutable. Keep its exact inventory bytes for the conditioning cache key.
++// Direct lists only structural expectations for weights. Resources keep
++// their actual digests. A package marker alone cannot identify a repack.
  struct Inventory {
-@@ -52,6 +99,58 @@ struct Inventory {
+     std::string bytes;
+     nlohmann::json doc;
+@@ -33,7 +78,7 @@ struct Inventory {
+         if (!in.read(bytes.data(), n)) return false;
+         doc = nlohmann::json::parse(bytes, nullptr, false);
+         return doc.is_object() && doc.contains("schema") && doc.at("schema").is_number_unsigned() &&
+-               doc.at("schema") == 1 && doc.contains("files") && doc.at("files").is_object();
++               doc.size()==5 && doc.at("schema")==2 && doc.value("mode","")=="direct" && doc.contains("files") && doc.at("files").is_object();
+     }
+
+     bool covers(const std::filesystem::path & title, const std::filesystem::path & file) const {
+@@ -45,13 +90,69 @@ struct Inventory {
+         const auto & files = doc.at("files");
+         const auto row = files.find(inventory_path(name));
+         if (row == files.end() || !row->is_object() || !row->contains("sha256") || !row->contains("bytes") ||
+-            !row->at("bytes").is_number_unsigned() || !row->at("sha256").is_string()) return false;
++            !row->at("bytes").is_number_unsigned() || row->at("bytes")!=n) return false;
++        if (*name.begin()=="models" || *name.begin()=="loras")
++            return menu6::direct_weight(inventory_path(name),*row);
++        if (row->size()!=2 || !row->at("sha256").is_string()) return false;
+         const auto & sha = row->at("sha256").get_ref<const std::string &>();
+-        return row->at("bytes").get<uint64_t>() == n && sha.size() == 64 &&
++        return sha.size() == 64 &&
+                sha.find_first_not_of("0123456789abcdef") == std::string::npos;
      }
  };
  
-+// The layout is deliberately non-runnable. Only the sealed title may use
-+// the model library, and only for the three entries selected by its manifest.
-+inline bool bound_files(const Inventory& inv,const std::filesystem::path& title,
++// No fallback to weights in writable storage or to a previous title.
++inline bool direct_files(const Inventory& inv,const std::filesystem::path& title,
 +                        const std::string& id,const std::string& expected_profile={}) {
 +    try {
 +        const auto selected=inv.doc.at("profile").get<std::string>();
-+        if(inv.doc.at("pack_id")!=id || inv.doc.at("mode")!="bound" || !klein_lora::profile(selected) ||
++        if(inv.doc.at("pack_id")!=id || inv.doc.at("mode")!="direct" || selected!=klein_lora::profile_on ||
 +           (!expected_profile.empty() && selected!=expected_profile))return false;
++        for(const auto& c:menu6::components)
++            if(!inv.covers(title,title/c.path))return false;
 +        for(auto name:{"eboot.bin","klein.bin","sce_module/libc.prx","sce_sys/param.json"})
 +            if(!inv.covers(title,title/name))return false;
 +        return true;
 +    } catch(...) { return false; }
 +}
 +
-+inline bool bound_components(const Inventory& inv,const std::filesystem::path& title,
++inline bool direct_components(const Inventory& inv,const std::filesystem::path& title,
 +                             const std::vector<std::pair<std::string,std::string>>& files) {
 +    try {
 +        if(files.size()!=3)return false;
@@ -1381,7 +1438,7 @@ index b19e74e992bf5f177c635588ce89db9e4ecefa9f..3ebadd43f6ac9ea7cbd33f04f41f347c
 +
 +// A LoRA is a separate immutable inventory role. Check exact relative file,
 +// size and compatible bounded safetensors header; no full adapter read/hash.
-+inline bool bound_lora(const Inventory& inv,const std::filesystem::path& title,
++inline bool direct_lora(const Inventory& inv,const std::filesystem::path& title,
 +                       const std::string& name,bool header=true) {
 +    try {
 +        if(inv.doc.at("profile")!=klein_lora::profile_on || !klein_lora::key(name))return false;
@@ -1399,6 +1456,15 @@ index b19e74e992bf5f177c635588ce89db9e4ecefa9f..3ebadd43f6ac9ea7cbd33f04f41f347c
  inline bool primary_components(const std::vector<std::pair<std::string, std::string>> & files) {
      if (files.size() != 3) return false;
      bool net = false, llm = false, vae = false;
+@@ -97,7 +198,7 @@ inline std::string install_profile(const ModelLibrary & library) noexcept {
+                 return "invalid Klein component path";
+             const auto component = pkg::packaged(name);
+             if (component.empty() || !manifest.covers(title, component))
+-                return std::string("missing or unsealed Klein ") + role;
++                return std::string("missing or incompatible Klein ") + role;
+             text += std::string(role) == "diffusion" ? "--diffusion-model\n" : std::string("--") + role + "\n";
+             // Pin to /app0 even if a future package drops this file and a
+             // download with the same relative name exists in writable storage.
 diff --git a/ps5/app/klein_receipts.hpp b/ps5/app/klein_receipts.hpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..1e9c581622fa95d1ffb1704a0302bf8d9e03009e
@@ -1722,8 +1788,80 @@ index 0000000000000000000000000000000000000000..9504abbd4a9108dadcfff6f7d9507d39
 +        hex(digest,64) && digest==final_digest && change(Phase::saved,Phase::acknowledged);
 +}
 +} // namespace klein_visit
+diff --git a/ps5/app/lora_info.cpp b/ps5/app/lora_info.cpp
+index fca509ab0ffcf51b01651d6deb17b05542ac6914..ba6b48c582e45b756a9abfa61c9ebb845f729201 100644
+--- a/ps5/app/lora_info.cpp
++++ b/ps5/app/lora_info.cpp
+@@ -1788,64 +1788,9 @@ int lookup_impl(const Target & t, const std::string & dir, const std::string & r
+                            "not_found");
+             return 404;
+         }
+-        // Moving weights into the PKG can preserve both size and mtime.
+-        // Bind the stored hash to the resolved file without saving local paths.
+-        struct stat st;
+-        const auto path = pkg::read(dir, rel, !t.model);
+-        const auto weights = path.u8string();
+-        const auto origin = sha256_hex(weights);
+-        if (::stat(weights.c_str(), &st) != 0) {
+-            out = err_json(std::string("no ") + t.noun() + " " + rel, t.model ? "no_model" : "no_lora");
+-            return 404;
+-        }
+-        const uint64_t size   = static_cast<uint64_t>(st.st_size);
+-        const int64_t  mtime  = static_cast<int64_t>(st.st_mtime);
+-        const Json &   ps     = ps5sd_const(sidecar);
+-        std::string    sha    = str_of(ps, "sha256");
+-        const auto     s_it   = ps.find("sha256_size");
+-        const auto     m_it   = ps.find("sha256_mtime");
+-        bool cached = sha.size() == 64 && str_of(ps, "sha256_origin") == origin &&
+-                      s_it != ps.end() && m_it != ps.end() && s_it->is_number_integer() &&
+-                      m_it->is_number_integer() && s_it->get<uint64_t>() == size && m_it->get<int64_t>() == mtime;
+-        if (cached && pkg::inside(weights, !t.model)) {
+-            // Different packages can reuse the same mounted name and time.
+-            // The inventory may confirm a previously computed digest. Never
+-            // use it as a substitute for hashing a new file.
+-            const auto title = pkg::root(!t.model).parent_path();
+-            const auto key = klein::inventory_path(path.lexically_relative(title));
+-            klein::Inventory inventory;
+-            cached = inventory.read(title / "ps5sd-inventory.json") && inventory.covers(title, path) &&
+-                     inventory.doc.at("files").at(key).at("sha256") == lower_of(sha);
+-        }
+-        if (!cached) {
+-            std::string error;
+-            if (!sha256_file(weights, sha, error, io.cancelled)) {
+-                if (stopping()) {
+-                    return stop();
+-                }
+-                out = err_json(error, "server_error");
+-                return 500;
+-            }
+-            if (!update_sidecar(file, [&](Json & sc) {
+-                    Json & p          = ps5sd_of(sc);
+-                    p["sha256"]       = sha;
+-                    p["sha256_size"]  = size;
+-                    p["sha256_mtime"] = mtime;
+-                    p["sha256_origin"] = origin;
+-                    keep_source(sc);
+-                }, error)) {
+-                out = err_json(error, "server_error");
+-                return 500;
+-            }
+-        }
+-        if (stopping()) {
+-            return stop();
+-        }
+-        const Got g = get("https://civitai.com/api/v1/model-versions/by-hash/" + sha, "Civitai", true, version);
+-        if (g == Got::Failed) {
+-            return bad_gateway();
+-        }
+-        via_civitai = g == Got::Ok;
++        // Direct does not import an old sidecar hash or hash a model for lookup.
++        out = err_json("model hash lookup is unavailable in Direct", "forbidden");
++        return 403;
+     }
+
+     const std::string now = iso_utc(static_cast<int64_t>(std::time(nullptr)));
 diff --git a/ps5/app/main.cpp b/ps5/app/main.cpp
-index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef82567ba7 100644
+index 73cf593181fb161c0595db8d0287c57ebd09c58a..c6553463b96621858ec9cdaa298955b28b72e2e3 100644
 --- a/ps5/app/main.cpp
 +++ b/ps5/app/main.cpp
 @@ -1,37 +1,14 @@
@@ -2121,11 +2259,11 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
 +    std::map<std::string,float> adapters;
 +    if (active.size()!=1 || active.front()!=klein_visit::preset ||
 +        !chat_load_preset(library(),active.front(),entry,{},wake_key) ||
-+        !klein::bound_components(g_klein_files,"/app0",weight_files(entry.args)) ||
++        !klein::direct_components(g_klein_files,"/app0",weight_files(entry.args)) ||
 +        model_family(entry)!="FLUX.2 Klein 9B" ||
 +        !preset_loras(entry,adapters,"FLUX.2 Klein 9B") || !ps5sd::klein_lora::defaults_for(g_klein_profile,adapters) ||
-+        std::any_of(adapters.begin(),adapters.end(),[](const auto& a){return !klein::bound_lora(g_klein_files,"/app0",a.first);})) {
-+        error="Klein requires the sealed Aisha v9.6 preset and its packaged graphical adapters";
++        std::any_of(adapters.begin(),adapters.end(),[](const auto& a){return !klein::direct_lora(g_klein_files,"/app0",a.first);})) {
++        error="Klein requires the packaged Aisha v9.6 preset and its packaged graphical adapters";
          return false;
      }
 -    if (!active.empty()) {
@@ -2364,8 +2502,8 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
 +        if (klein_visit::live()) {
 +            const std::string prefix=ps5sd::klein_lora::root;
 +            const auto& file=files.back();
-+            if(file.rfind(prefix,0)!=0 || !klein::bound_lora(g_klein_files,"/app0",file.substr(prefix.size())))
-+                return "Klein requires an approved packaged graphical adapter";
++            if(file.rfind(prefix,0)!=0 || !klein::direct_lora(g_klein_files,"/app0",file.substr(prefix.size())))
++                return "Klein requires the packaged graphical adapter";
 +        }
          if (perf::flag("PS5SD_PKG_ONLY") && (!pkg::inside(files.back(), true) || !regular_file_bytes(files.back()))) {
              return "PS5SD_PKG_ONLY requires all selected LoRAs in /app0/loras/";
@@ -2380,7 +2518,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
 +namespace ps5sd::klein_lora {
 +bool active(){return klein_visit::live();}
 +std::string resolve(const std::string& name){
-+    if(!active() || !klein::bound_lora(g_klein_files,"/app0",name))return {};
++    if(!active() || !klein::direct_lora(g_klein_files,"/app0",name))return {};
 +    return std::string(root)+name;
 +}
 +Json catalog(){
@@ -2418,7 +2556,31 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
  // MOSS Edit is job-local. Never change preset LoRAs or merge into the live model.
  std::string sd::moss_chinoll::capacity_error() {
      // Report only static capacity here. Live availability is checked by /fit and before every edit.
-@@ -2176,23 +2233,18 @@ void show_api_key(const std::string & key, const AppSettings & settings) {
+@@ -2040,21 +2097,8 @@ std::string sd::moss_chinoll::capacity_error() {
+     return memory_error(pool, pool, pool, ps5sd::kRunReserve);
+ }
+
+-std::string sd::moss_chinoll::platform_error(const sd_ctx_params_t & c, const char * adapter, bool verify_content) {
+-    if (!present(adapter) || (ps5sd::perf::flag("PS5SD_PKG_ONLY") && !ps5sd::pkg::inside(adapter, true)))
+-        return "MOSS-Image Edit requires a permitted chinoll LoRA in the selected LoRA directory";
+-    const auto pool = sceKernelGetDirectMemorySize();
+-    const auto free = pool_free(pool);
+-    auto why = memory_error(pool, free.total, free.largest, ps5sd::kRunReserve);
+-    if (!why.empty()) return why;
+-    why = lora_memory_refusal({adapter}, true);
+-    if (!why.empty()) return why;
+-    return file_error(c, adapter, verify_content, regular_file_bytes, [](const char * path) {
+-        std::string hex, error;
+-        if (!ps5sd::sha256_file(path, hex, error, [] { return g_quit_requested || g_switch_pending; }))
+-            return std::string{};
+-        return hex;
+-    });
++std::string sd::moss_chinoll::platform_error(const sd_ctx_params_t &, const char *, bool) {
++    return "MOSS is unavailable in PS5 LM Direct";
+ }
+
+ bool ps5sd_chat_preset(const char * id, std::map<std::string, float> & loras, const std::string & revision) {
+@@ -2176,23 +2220,18 @@ void show_api_key(const std::string & key, const AppSettings & settings) {
      g_status.set_api_key(settings.tv_api_key ? api_key_groups(key) : std::string());
  }
  
@@ -2448,7 +2610,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      std::string key;
      if (on) {
          unsigned char bytes[32];
-@@ -2301,7 +2353,7 @@ bool set_api_key(bool on, std::string & error) {
+@@ -2301,7 +2340,7 @@ bool set_api_key(bool on, std::string & error) {
  //   icon.png, manifest.webmanifest (GET): the title's icon and the web
  //                       manifest (pwa.hpp), open without the API key.
  //   tags (GET)          {"files": [...], "tags": n}: the tag files in
@@ -2457,7 +2619,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
  //                       {"tags": [{"tag", "count", "alias"}]}, the tags that
  //                       start with q (prompt_tags.hpp).
  //   loras (GET)         {"loras": [{"name", "path", "bytes", "family", and where known "trigger",
-@@ -2317,7 +2369,7 @@ bool set_api_key(bool on, std::string & error) {
+@@ -2317,7 +2356,7 @@ bool set_api_key(bool on, std::string & error) {
  //                       models. DELETE models/<id> also deletes the info file and preview of
  //                       each model file it deletes.
  //   upscalers (GET), upscalers/<file> (DELETE): the upscaler models in
@@ -2466,7 +2628,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
  //   settings (GET, POST) the app's settings (AppSettings): {"tv_images": bool,
  //                       "tv_api_key": bool, "image_metadata": bool,
  //                       "usb_copy": "" or "usb0" to "usb7", ...}.
-@@ -2601,7 +2653,7 @@ static int prompts_expand_route(const std::string & m, const std::string & p, co
+@@ -2601,7 +2640,7 @@ static int prompts_expand_route(const std::string & m, const std::string & p, co
      // every installed LoRA, for __lora:NAME__ (read when a prompt needs it)
      source.installed = [triggers_of]() {
          std::vector<LoraEntry> all;
@@ -2475,7 +2637,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
          if (list.is_object() && list.contains("loras") && list["loras"].is_array()) {
              for (const auto & l : list["loras"]) {
                  if (l.is_object() && l.contains("path") && l["path"].is_string()) {
-@@ -2639,10 +2691,84 @@ static int prompts_expand_route(const std::string & m, const std::string & p, co
+@@ -2639,10 +2678,84 @@ static int prompts_expand_route(const std::string & m, const std::string & p, co
      return 200;
  }
  
@@ -2561,7 +2723,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      if (m == "GET" && p.rfind("docs/", 0) == 0) {
          return doc_request(p.substr(5), out_body, out_len, content_type);
      }
-@@ -2660,8 +2786,8 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -2660,8 +2773,8 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
      if (const std::string why = folder_write.enter(m, p); !why.empty()) {
          out    = error_json(why, "conflict");
          status = 409;
@@ -2572,7 +2734,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      }
      // The prompt collections and the expansion (written out so scripts/check-openapi.py sees the routes).
      if (status <= 0 && ((m == "GET" && p == "promptbooks") || (m == "POST" && p == "promptbooks") ||
-@@ -2692,8 +2818,8 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -2692,8 +2805,8 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
                                 : "application/json";
      } else if (m == "GET" && (p == "models" || p == "models/active")) {
          const bool selected = p == "models/active";
@@ -2583,7 +2745,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
              out    = error_json("no active chat visit");
              status = 409;
          } else {
-@@ -2717,8 +2843,15 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -2717,8 +2830,15 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
              status = ask_switch(id, out, revision);
          }
      } else if (m == "GET" && p == "storage") {
@@ -2601,7 +2763,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      } else if (m == "GET" && (p == "storage/move" || p == "storage/copy" || p == "storage/restore")) {
          out    = move_state_json(mover().state());
          status = 200;
-@@ -2754,8 +2887,39 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -2754,8 +2874,39 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
      } else if (m == "GET" && p == "console") {
          out    = g_console.json();
          status = 200;
@@ -2642,7 +2804,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
          status = 200;
      } else if (m == "GET" && p == "compat/sd-models") {
          out    = sd_models_json(library());
-@@ -2951,14 +3115,24 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -2951,14 +3102,24 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
          FitQuery    q;
          std::string error;
          std::map<std::string, float> selected;
@@ -2670,7 +2832,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
              const auto args = loaded_args();
              const auto weights = model_weights(args);
              q.inspected = true;
-@@ -2977,7 +3151,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -2977,7 +3138,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
              for (const auto & name : q.loras) {
                  const auto bundled = pkg::packaged(name, true);
                  const auto file = bundled.empty() ? lora_path_in(loras_dir(), name) : bundled.string();
@@ -2679,7 +2841,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
              }
              q.pool_bytes = sceKernelGetDirectMemorySize();
              const auto free = pool_free(q.pool_bytes);
-@@ -2991,10 +3165,15 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -2991,10 +3152,15 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
                  lora_why = sd::moss_chinoll::memory_error(q.pool_bytes, q.pool_free, q.largest_free, kRunReserve);
              }
              out    = fit_json(q, lora_why.empty() ? check_fit(q) : FitAnswer{ "too_big", lora_why });
@@ -2696,7 +2858,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
          status = 200;
      } else if (m == "GET" && p.rfind("loras/info/", 0) == 0) {
          status = lora_info_get(loras_dir(), p.substr(11), out);
-@@ -3019,7 +3198,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3019,7 +3185,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
          } else if (::unlink((std::string(loras_dir()) + "/" + path).c_str()) == 0) {
              // its info file and preview go with it (lora_info.hpp)
              remove_lora_extras(std::string(loras_dir()) + "/" + path);
@@ -2705,7 +2867,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
              status = 200;
          } else if (errno == ENOENT) {
              out    = error_json("no LoRA " + path);
-@@ -3049,28 +3228,63 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3049,28 +3215,63 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
              status = 500;
          }
      } else if (m == "POST" && p == "gallery") {
@@ -2781,7 +2943,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      } else if (m == "GET" && p == "tags") {
          out    = g_tags.info_json();
          status = 200;
-@@ -3086,7 +3300,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3086,7 +3287,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
              status = 200;
          }
      } else if (m == "GET" && p == "gallery/labels") {
@@ -2790,7 +2952,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
          status = 200;
      } else if (m == "POST" && p == "gallery/labels") {
          const nlohmann::json j = nlohmann::json::parse(body != nullptr ? std::string(body, body_len) : std::string(), nullptr, false);
-@@ -3115,9 +3329,9 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3115,9 +3316,9 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
              const std::string file = j["name"].get<std::string>();
              // a body with "fav" and neither "title" nor "tags" is only the star: the name and tags stay
              const bool only_fav = j.contains("fav") && !j.contains("title") && !j.contains("tags");
@@ -2802,7 +2964,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
              }
              if (!saved) {
                  out    = error_json(error);
-@@ -3181,7 +3395,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3181,7 +3382,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
              std::string missing;
              for (const std::string & n : names) {
                  std::error_code ec;
@@ -2811,7 +2973,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
                      missing = n;
                      break;
                  }
-@@ -3205,7 +3419,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3205,7 +3406,7 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
          if (!j.is_object() || !j.contains("name") || !j["name"].is_string()) {
              out    = error_json("the body must be {\"name\": \"tmp_<file>\"}");
              status = 400;
@@ -2820,7 +2982,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
              out    = error_json(error);
              status = error.rfind("no file", 0) == 0 ? 404 : 409;
          } else {
-@@ -3219,11 +3433,11 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3219,11 +3420,11 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
          if (!gallery_name_ok(name)) {
              out    = error_json("not a gallery file: " + name);
              status = 400;
@@ -2836,7 +2998,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
              out    = "{\"deleted\": \"" + name + "\"}";
              status = 200;
          } else if (errno == ENOENT) {
-@@ -3288,17 +3502,8 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
+@@ -3288,17 +3489,8 @@ extern "C" int sd_app_request(const char * method, const char * path, const char
      return status;
  }
  
@@ -2855,7 +3017,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      log_memory("after a request");
      if (ok && g_job_size > g_largest_ok) {
          g_largest_ok = g_job_size.load();
-@@ -3316,31 +3521,18 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
+@@ -3316,31 +3508,18 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
          if (reason.compare(0, prefix.size(), prefix) == 0) {
              reason.erase(0, prefix.size());
          }
@@ -2889,7 +3051,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
          }
      }
      // A stop or a switch asked for during the job goes on once it ends; not ready then.
-@@ -3356,25 +3548,52 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
+@@ -3356,25 +3535,52 @@ extern "C" void sd_activity_job_end(int ok, const char * output_path) {
      set_phase("Ready", first.empty() ? "image sent" : std::string("saved ") + first);
  }
  
@@ -2921,7 +3083,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
 +    if(scope.empty() || inventory_digest.empty() ||
 +       !g_klein_files.read("/app0/ps5sd-inventory.json") ||
 +       klein_visit::lower(ps5sd::sha256_hex(g_klein_files.bytes))!=inventory_digest ||
-+       !ps5sd::klein::bound_files(g_klein_files,"/app0",scope,g_klein_profile))return 1;
++       !ps5sd::klein::direct_files(g_klein_files,"/app0",scope,g_klein_profile))return 1;
 +    std::string actual,error;
 +    if(!ps5sd::sha256_file("/app0/klein.json",actual,error) ||
 +       klein_visit::lower(actual)!=klein_visit::descriptor)return 1;
@@ -2959,7 +3121,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      // stdout and stderr to a file the PC can fetch over FTP. Both append: with
      // "w", stdout kept its own offset and wrote over what stderr had appended
      // (the start of every error line). The file is emptied first instead.
-@@ -3389,53 +3608,41 @@ int main(int, char **) {
+@@ -3389,53 +3595,41 @@ int main(int, char **) {
          ps5sd::oom::bind(fileno(stderr), ps5sd::perf::state());
      }
      std::printf("ps5sd: version " PS5SD_VERSION ", stable-diffusion.cpp %s (%s)\n", sd_version(), sd_commit());
@@ -3011,7 +3173,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
 -        }
 -        std::printf("ps5sd: env %s%s\n", line.c_str(), known ? "" : " (ignored)");
 -    }
-+    const std::string mesa=std::string(kDir)+"/mesa-k1-"+scope;
++    const std::string mesa=std::string(kDir)+"/mesa-k1-direct-v1-"+scope;
 +    // Use only the packaged K1 policy and compiled APR/memory safeguards.
 +    // No standalone tuning file is imported.
 +    if((::mkdir(mesa.c_str(),0700)!=0 && errno!=EEXIST) ||
@@ -3036,7 +3198,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      sd_set_log_callback(on_log, nullptr);
      sd_set_progress_callback(on_progress, nullptr);
      std::printf("ps5sd: %s\n", sd_get_system_info());
-@@ -3459,7 +3666,7 @@ int main(int, char **) {
+@@ -3459,7 +3653,7 @@ int main(int, char **) {
          g_status.set_port(config.port);
      }
      watch_address();
@@ -3045,7 +3207,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      PadInput pad;  // the DualSense: Triangle opens the gallery's slideshow (slideshow.hpp)
      auto last_frame = std::chrono::steady_clock::now();
      const auto render = [&] {
-@@ -3479,56 +3686,21 @@ int main(int, char **) {
+@@ -3479,56 +3673,21 @@ int main(int, char **) {
      sceSystemServiceHideSplashScreen();
      notify("PS5SD: starting");
  #else
@@ -3109,7 +3271,7 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
      keep_passing_suspend_points();
  
  #ifndef PS5SD_NO_DISPLAY
-@@ -3548,13 +3720,10 @@ int main(int, char **) {
+@@ -3548,13 +3707,10 @@ int main(int, char **) {
          }
      }
  #else
@@ -3127,10 +3289,10 @@ index 73cf593181fb161c0595db8d0287c57ebd09c58a..a9ccdda1f43c7a7665b1913befc52aef
  }
 diff --git a/ps5/app/menu6.hpp b/ps5/app/menu6.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..73b796a2c3936cc4943e974d6a12ebbec5286b49
+index 0000000000000000000000000000000000000000..4dbfd85d733085a93eb44931ce42b92f269ab222
 --- /dev/null
 +++ b/ps5/app/menu6.hpp
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,349 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Shared by the two isolated executables. No client-supplied path.
 +#pragma once
@@ -3337,24 +3499,53 @@ index 0000000000000000000000000000000000000000..73b796a2c3936cc4943e974d6a12ebbe
 +}
 +} // namespace admission
 +
++// Direct never promotes a size match to a verified digest. Only these
++// four fixed paths may have a null SHA. No paths come from a client.
++struct Component {const char *path,*role,*type;uint64_t bytes;};
++inline constexpr Component components[]={
++    {"models/diffusion_models/aisha_nsfw_beta_v9_6_distilled_bf16.safetensors","diffusion-model","BF16",18157185168ULL},
++    {"models/text_encoders/Qwen_Qwen3-8B-Q8_0.gguf","llm","Q8_0",8709518880ULL},
++    {"models/vae/flux2-vae.safetensors","vae","F32",336211292ULL},
++    {"loras/sd/FLUX2_KLEIN_UNLOCKED_V2.safetensors","sd-lora","SAFETENSORS",331378000ULL}
++};
++inline bool direct_weight(const string& name,const J& row){
++    for(const auto& c:components)if(name==c.path){
++        const bool adapter=string(c.role)=="sd-lora";
++        return row.is_object() && row.size()==(adapter?5:4) &&
++            row.contains("role") && row.at("role")==c.role &&
++            row.contains("bytes") && row.at("bytes").is_number_unsigned() && row.at("bytes")==c.bytes &&
++            row.contains("stored_type") && row.at("stored_type")==c.type &&
++            row.contains("sha256") && row.at("sha256").is_null() &&
++            (!adapter || (row.contains("family") && row.at("family")=="FLUX.2 Klein 9B"));
++    }
++    return false;
++}
++inline bool release(const string& version,const string& title){
++    if(version.size()!=10 || version.compare(0,3,"01.") || version[6]!='.' ||
++       version.substr(3,3).find_first_not_of("0123456789")!=string::npos ||
++       version.substr(7).find_first_not_of("0123456789")!=string::npos)return false;
++    const int number=49+std::stoi(version.substr(3,3)),retry=1+std::stoi(version.substr(7));
++    return number>=61 && title=="PS5 LM v"+std::to_string(number)+(retry==1?"":".r"+std::to_string(retry));
++}
++
 +// Validate metadata once. Numbers for weights are declarations checked
 +// against file sizes. Never touch the contents of any model file.
 +inline J package(const string& root,const string& pack,const string& identity,
 +                 const string& run,const string& engine,Hash hash){
 +    try{
-+        if(!hx(pack,32) || !hx(identity,128) || !dec(run) || (engine!="lm" && engine!="sd"))return nullptr;
++        if(!hx(pack,32) || pack==string(32,'0') || !hx(identity,128) || !dec(run) || (engine!="lm" && engine!="sd"))return nullptr;
 +        auto raw=small(root+"/klein.json",2048);
 +        auto d=J::parse(raw);
 +        auto inventory=small(root+"/ps5sd-inventory.json",2u<<20);
 +        if(d.size()!=15 || d.at("protocol")!="SD2-K1" || d.at("web_ui")!="sd-web-v1" ||
-+           d.at("mode")!="bound" || d.at("handoff")!="sd-klein-v3" || d.at("headless")!=true ||
++           d.at("mode")!="direct" || d.at("handoff")!="sd-klein-v3" || d.at("headless")!=true ||
 +           !d.at("webm").is_boolean() ||
-+           (d.at("profile")!="aisha-9.6-prototype-no-lora" && d.at("profile")!="aisha-9.6-prototype-lora") ||
-+           d.at("preset")!="aisha-v9-6-distilled-bf16-ssd-512" || d.at("cache_abi")!="SD2-K1-v1" ||
-+           !hx(d.at("approval_sha256")) || !hx(d.at("radv_sha256")) || d.at("pack_id")!=pack ||
++           d.at("profile")!="aisha-9.6-prototype-lora" ||
++           d.at("preset")!="aisha-v9-6-distilled-bf16-ssd-512" || d.at("cache_abi")!="SD2-K1-direct-v1" ||
++           !d.at("approval_sha256").is_null() || !hx(d.at("radv_sha256")) || d.at("pack_id")!=pack ||
 +           d.at("inventory_sha256")!=hash(inventory))return nullptr;
 +        auto inv=J::parse(inventory);
-+        if(inv.at("pack_id")!=pack || inv.at("schema")!=1 || inv.at("mode")!="bound" ||
++        if(inv.at("pack_id")!=pack || inv.size()!=5 || inv.at("schema")!=2 || inv.at("mode")!="direct" ||
 +           inv.at("profile")!=d.at("profile"))return nullptr;
 +        auto& files=inv.at("files");
 +        const auto& bins=d.at("sha256");
@@ -3373,12 +3564,11 @@ index 0000000000000000000000000000000000000000..73b796a2c3936cc4943e974d6a12ebbe
 +        };
 +        auto param=J::parse(read("sce_sys/param.json",65536));
 +        auto title=param.at("localizedParameters").at("en-US").at("titleName").get<string>();
-+        if(param.at("titleId")!="PPSA99575" || param.at("contentVersion")!="01.021.000" ||
-+           title.empty() || title.size()>128)return nullptr;
-+        const bool sd_lora=d.at("profile")=="aisha-9.6-prototype-lora";
++        if(param.at("titleId")!="PPSA99575" || param.at("masterVersion")!="01.00" ||
++           param.at("contentId")!="UP9000-PPSA99575_00-PS5LMVULKAN00001" ||
++           !release(param.at("contentVersion").get<string>(),title))return nullptr;
 +        const string default_lora="sd/FLUX2_KLEIN_UNLOCKED_V2.safetensors";
 +        J presets,roles,adapters=J::array();
-+        bool default_present=false;
 +        const string preset=d.at("preset");
 +        for(string key:{"model","settings","preset"}){
 +            string file=key=="model"?"klein/model.txt":key=="settings"?"klein/settings.json":
@@ -3388,50 +3578,31 @@ index 0000000000000000000000000000000000000000..73b796a2c3936cc4943e974d6a12ebbe
 +               (key=="settings" && hash(data)!=d.at("settings_sha256").get<string>()))return nullptr;
 +            presets[key]={{"bytes",data.size()},{"sha256",hash(data)}};
 +        }
++        if(!files.is_object())return nullptr;
 +        for(auto it=files.begin();it!=files.end();++it){
-+            const auto& r=it.value();
-+            if(!r.contains("role"))continue;
-+            const string role=r.at("role");
-+            if(role=="lm-main" || role=="lm-module" || role=="lm-vision")continue;
-+            if(role=="sd-lora"){
-+                const string prefix="loras/sd/", name=it.key();
-+                const string leaf=name.rfind(prefix,0)==0?name.substr(prefix.size()):string{};
-+                const string chars="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
-+                struct stat st{};
-+                if(!sd_lora || leaf.size()<13 || leaf.find_first_of(chars)!=0 ||
-+                   leaf.find_first_not_of(chars+".+ -")!=string::npos || leaf.find("..")!=string::npos ||
-+                   leaf.compare(leaf.size()-12,12,".safetensors") ||
-+                   r.size()!=5 || r.at("family")!="FLUX.2 Klein 9B" || r.at("stored_type")!="SAFETENSORS" ||
-+                   !hx(r.at("sha256")) || !r.at("bytes").is_number_unsigned() ||
-+                   ::stat((root+"/"+name).c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0 ||
-+                   r.at("bytes")!=st.st_size)return nullptr;
-+                const string path=name.substr(6);
-+                for(const auto& old:adapters)if(old.at("path")==path)return nullptr;
-+                if(path==default_lora){if(st.st_size!=331378000)return nullptr;default_present=true;}
-+                adapters.push_back({{"path",path},{"bytes",st.st_size},{"sha256",r.at("sha256")},
-+                    {"role",role},{"family",r.at("family")}});
-+                continue;
-+            }
-+            const string type=role=="diffusion-model"?"BF16":role=="llm"?"Q8_0":role=="vae"?"F32":"";
-+            const string prefix=role=="diffusion-model"?"models/diffusion_models/":
-+                role=="llm"?"models/text_encoders/":"models/vae/";
-+            auto name=it.key();
-+            struct stat st{};
-+            if(type.empty() || roles.contains(role) || r.at("stored_type")!=type || !hx(r.at("sha256")) ||
-+               name.rfind(prefix,0) || name.find_first_of("/\\:",prefix.size())!=string::npos ||
-+               name.find("..")!=string::npos || name.find('\0')!=string::npos ||
-+               ::stat((root+"/"+name).c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0 ||
-+               r.at("bytes")!=st.st_size)return nullptr;
-+            roles[role]={{"stored_type",type},{"bytes",st.st_size}};
++            const auto& row=it.value();
++            if(!row.is_object())return nullptr;
++            if(row.contains("role") || !it.key().rfind("models/",0) || !it.key().rfind("loras/",0)){
++                if(!direct_weight(it.key(),row))return nullptr;
++            }else if(row.size()!=2 || !hx(row.at("sha256")) || !row.at("bytes").is_number_unsigned())return nullptr;
 +        }
-+        if(roles.size()!=3 || (sd_lora && !default_present))return nullptr;
-+        J out={{"schema","ps5lm-package-v1"},{"engine",engine},{"run",run},{"visit",nullptr},
++        for(const auto& c:components){
++            const auto& row=files.at(c.path);
++            struct stat st{};
++            if(!direct_weight(c.path,row) || !admission::file(root+"/"+c.path,st) ||
++               uint64_t(st.st_size)!=c.bytes)return nullptr;
++            if(row.at("role")=="sd-lora")
++                adapters.push_back({{"path",default_lora},{"role",c.role},{"family",row.at("family")},
++                    {"bytes",c.bytes},{"sha256",nullptr}});
++            else roles[c.role]={{"stored_type",c.type},{"bytes",c.bytes}};
++        }
++        J out={{"schema","ps5lm-package-v2"},{"engine",engine},{"run",run},{"visit",nullptr},
 +            {"source_run",nullptr},{"title_id",param.at("titleId")},{"content_version",param.at("contentVersion")},
 +            {"title_name",title},{"pack_id",pack},{"package_hash",identity},{"descriptor_sha256",hash(raw)},
 +            {"descriptor",d},{"inventory_sha256",d.at("inventory_sha256")},{"components",roles},{"preset_files",presets},
 +            {"verified",{{"mount_marker",true},{"descriptor_digest",true},{"inventory_digest",true},
 +                         {"preset_files",true},{"editor_self",nullptr},{"editor_self_visit",nullptr},{"weights_full",nullptr}}}};
-+        if(sd_lora)out["sdLoras"]={{"default", J::array({{{"path",default_lora},{"multiplier",1.0}}})},
++        out["sdLoras"]={{"default", J::array({{{"path",default_lora},{"multiplier",1.0}}})},
 +                                  {"available",adapters}};
 +        return current(root,out,hash)?out:J(nullptr);
 +    }catch(...){return nullptr;}
